@@ -134,10 +134,7 @@ Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup` and license
 materials. Linux packages include the systemd installer. Windows packages include
 the native service installer. Verify downloads with `SHA256SUMS`.
 
-All four platform packages use profile-guided optimization (PGO). The
-[release notes](docs/release-notes-1.1.2.md#distribution) describe platform
-validation and the contents of the build information file. GitHub and the
-China download acceleration links provide identical files.
+GitHub and the China download acceleration links provide identical files.
 
 | Platform | GitHub | China download acceleration |
 | --- | --- | --- |
@@ -156,10 +153,6 @@ executable. On macOS or Linux, start it with:
 ```bash
 ./wodenbase --data-dir ./data
 ```
-
-On WSL, prefer a data directory in the distribution's Linux filesystem, such
-as `--data-dir "$HOME/wodenbase-data"`. Windows-mounted drives such as `/mnt/c`
-require enforceable Linux permissions; see the [WSL guide](docs/wsl.md).
 
 On Windows, run the equivalent command in PowerShell:
 
@@ -197,6 +190,22 @@ After starting the server, connect from another terminal with a MySQL 8.0 client
 mysql -h127.0.0.1 -P8738 -uroot -proot test
 ```
 
+Alternatively, open another terminal in the extracted package directory and
+connect with the included `wodenbase-cli`:
+
+```bash
+./wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
+```
+
+On Windows, use PowerShell:
+
+```powershell
+.\wodenbase-cli.exe -h127.0.0.1 -P8738 -uroot -p test
+```
+
+Enter `root` when prompted for the password. See the
+[client manual](docs/wodenbase-cli.md) for scripts and other options.
+
 A fresh data directory creates the `test` database and `root@localhost` with
 password `root`; this account accepts only loopback connections.
 `WB_ROOT_PASSWORD` sets the initial password on first start without changing
@@ -227,9 +236,6 @@ FROM orders
 GROUP BY region
 ORDER BY revenue_rank, region;
 ```
-
-Enter `quit` to exit the client, then press **Ctrl+C** in the server terminal
-to stop it. Restart with the same data directory to reopen your data.
 
 ### Windows service
 
@@ -265,44 +271,35 @@ existing data, installation paths, and service management.
 Uninstall with `sudo bash ./install-systemd.sh --uninstall`; configuration,
 database files, and the service account are preserved for a later reinstall.
 
-### Native Rust client
-
-Build the independent client from a source checkout:
-
-```bash
-cargo build --release --locked --manifest-path clients/wodenbase-cli/Cargo.toml
-./clients/wodenbase-cli/target/release/wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
-```
-
-The client provides interactive editing and completion, SQL scripts, table/TSV/
-vertical output, TLS, and query cancellation. See the [client manual](docs/wodenbase-cli.md).
-
 ### Docker
 
-Use the [Docker Hub quick start](docs/dockerhub.md#quick-start) for a published
-image, or build the current source with the commands below. The local build
-uses the tag `wodenbase:local`. Stop any local instance using port `8738` first.
+With Docker running, pull the published image from
+[Docker Hub](https://hub.docker.com/r/ninedata/wodenbase) and start the database.
+These commands select `linux/amd64`; ARM hosts require x86-64 emulation.
+Replace `change-me` with your own password and ensure port `8738` is available.
 
 ```bash
-docker build -t wodenbase:local .
+docker pull --platform linux/amd64 ninedata/wodenbase:latest
 docker volume create wodenbase-data
 
-docker run -d --name wodenbase \
+docker run -d --platform linux/amd64 --name wodenbase \
   -p 127.0.0.1:8738:8738 \
   -v wodenbase-data:/var/lib/wodenbase \
   -e WB_ROOT_PASSWORD='change-me' \
-  wodenbase:local
+  ninedata/wodenbase:latest
 
-docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl
+docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl test
 ```
 
-Enter `change-me` for the password on a fresh volume. Use `docker stop wodenbase`
+Enter the password set with `WB_ROOT_PASSWORD` on a fresh volume. Use `docker stop wodenbase`
 to stop and `docker start wodenbase` to restart; the named volume retains the data.
 Bridge/NAT connections through the published port do not match `root@localhost` —
 create a dedicated account in that SQL session for host connections. The image
 enables TLS, `fast-alloc`, and the MySQL replication receiver by default.
 See the [Docker deployment guide](docs/docker.md) for certificates, mounted
-configuration, cross-architecture builds, and connecting from the host.
+configuration and connecting from the host, and the
+[Docker Hub quick start](docs/dockerhub.md#choose-an-image-version) for choosing
+an image tag and platform.
 
 ### Platforms and distribution
 

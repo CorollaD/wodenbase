@@ -115,7 +115,7 @@ wodenbase 与 MySQL 的查询结果如下：
 
 下载 [wodenbase 1.1.2](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2)。发布包包含 `wodenbase`、`wodenbase-cli`、`wodenbase-backup` 和许可材料。Linux 包包含 systemd 安装脚本，Windows 包包含原生服务安装脚本。请使用 `SHA256SUMS` 校验下载文件。
 
-四个平台发布包均使用 PGO（基于运行剖面的优化）。平台验证范围和构建信息文件的内容见[发布说明](docs/release-notes-1.1.2.md#distribution)。GitHub 与中国加速下载地址提供相同文件。
+GitHub 与中国加速下载地址提供相同文件。
 
 | 平台或文件 | GitHub | 中国加速下载 |
 | --- | --- | --- |
@@ -133,9 +133,6 @@ wodenbase 与 MySQL 的查询结果如下：
 ```bash
 ./wodenbase --data-dir ./data
 ```
-
-在 WSL 上，建议将数据目录放在发行版的 Linux 文件系统中，例如 `--data-dir "$HOME/wodenbase-data"`。
-`/mnt/c` 等 Windows 挂载盘需要有效的 Linux 文件权限控制，详见 [WSL 指南](docs/wsl.md)。
 
 Windows 上在 PowerShell 中运行对应命令：
 
@@ -171,6 +168,20 @@ WB_DATA_DIR=/tmp/wodenbase/data \
 mysql -h127.0.0.1 -P8738 -uroot -proot test
 ```
 
+也可以在另一个终端进入发布包的解压目录，使用包内的 `wodenbase-cli` 连接：
+
+```bash
+./wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
+```
+
+Windows 上使用 PowerShell：
+
+```powershell
+.\wodenbase-cli.exe -h127.0.0.1 -P8738 -uroot -p test
+```
+
+提示输入密码时输入 `root`。脚本执行及其他选项见[客户端手册](docs/wodenbase-cli.md)。
+
 新的数据目录会创建 `test` 数据库和密码为 `root` 的 `root@localhost` 账户，该账户仅接受回环地址连接。
 `WB_ROOT_PASSWORD` 在首次启动时设置初始密码，不会更改现有账户。
 忘记密码时，参见[离线 root 密码恢复](docs/password-recovery.md)。
@@ -199,9 +210,6 @@ GROUP BY region
 ORDER BY revenue_rank, region;
 ```
 
-输入 `quit` 退出客户端，再在服务器终端按 **Ctrl+C** 停止服务。
-使用同一数据目录重启即可打开已有数据。
-
 ### Windows 服务
 
 从 1.1.2 开始，可使用随 Windows 版本提供的 `install-windows-service.ps1` 安装原生服务。
@@ -223,40 +231,31 @@ sudo bash ./install-systemd.sh
 
 使用 `sudo bash ./install-systemd.sh --uninstall` 卸载，配置、数据和服务账户会保留，便于后续重新安装。
 
-### 原生 Rust 客户端
-
-在源码仓库中构建独立客户端：
-
-```bash
-cargo build --release --locked --manifest-path clients/wodenbase-cli/Cargo.toml
-./clients/wodenbase-cli/target/release/wodenbase-cli -h127.0.0.1 -P8738 -uroot -p test
-```
-
-客户端支持交互编辑和补全、SQL 脚本、表格/TSV/纵向输出、TLS 和查询取消。
-详见[客户端手册](docs/wodenbase-cli.md)。
-
 ### Docker
 
-使用已发布镜像时，可按 [Docker Hub 快速开始](docs/dockerhub.md#quick-start)操作。下面的命令从当前源码构建本地镜像，标签为 `wodenbase:local`。请先停止占用 `8738` 端口的本地实例。
+启动 Docker 后，从 [Docker Hub](https://hub.docker.com/r/ninedata/wodenbase) 拉取已发布镜像并启动数据库。
+以下命令选择 `linux/amd64`，ARM 主机需要 x86-64 模拟支持。
+请将 `change-me` 替换为自己的密码，并确保 `8738` 端口可用。
 
 ```bash
-docker build -t wodenbase:local .
+docker pull --platform linux/amd64 ninedata/wodenbase:latest
 docker volume create wodenbase-data
 
-docker run -d --name wodenbase \
+docker run -d --platform linux/amd64 --name wodenbase \
   -p 127.0.0.1:8738:8738 \
   -v wodenbase-data:/var/lib/wodenbase \
   -e WB_ROOT_PASSWORD='change-me' \
-  wodenbase:local
+  ninedata/wodenbase:latest
 
-docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl
+docker exec -it wodenbase mysql -h127.0.0.1 -P8738 -uroot -p --ssl test
 ```
 
-使用新数据卷时，密码输入 `change-me`。通过 `docker stop wodenbase` 停止，
+使用新数据卷时，输入通过 `WB_ROOT_PASSWORD` 设置的密码。通过 `docker stop wodenbase` 停止，
 通过 `docker start wodenbase` 重启；命名卷会保留数据。
 通过映射端口建立的桥接/NAT 连接不匹配 `root@localhost`，需要在上述 SQL 会话中创建专用账户供宿主机连接。
 镜像默认启用 TLS、`fast-alloc` 和 MySQL 复制接收端。
-证书、挂载配置、跨架构构建及宿主机连接方法见 [Docker 部署指南](docs/docker.md)。
+证书、挂载配置及宿主机连接方法见 [Docker 部署指南](docs/docker.md)；
+镜像标签与平台选择见 [Docker Hub 快速开始](docs/dockerhub.md#choose-an-image-version)。
 
 ### 平台与发行范围
 
