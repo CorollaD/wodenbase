@@ -2,10 +2,13 @@
 
 Public product, SQL, deployment, and operations documentation. Start with the
 [project README](../README.md) for downloads and a first query.
-These guides describe [wodenbase 1.1.2](release-notes-1.1.2.md) as built
-from this checkout. For [1.1.1 packages](release-notes-1.1.1.md#downloads)
-and other published builds, use the matching Git tag's documentation.
-For upgrades, follow [changing versions](changing-versions.md).
+The current release is [wodenbase 1.1.2](release-notes-1.1.2.md), published
+on December 17, 2026, with PGO packages for macOS Apple Silicon, Linux x86_64,
+Linux ARM64 and Windows x64.
+
+These guides describe the current source checkout. For a release package, use
+the matching Git tag's documentation. For upgrades, follow
+[changing versions](changing-versions.md).
 
 ## Getting Started and Deployment
 

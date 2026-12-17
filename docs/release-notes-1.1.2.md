@@ -1,5 +1,9 @@
 # wodenbase 1.1.2
 
+Released on December 17, 2026. See the
+[official release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2)
+for downloads. The release tag identifies source commit `0180a1c8`.
+
 These notes cover changes since [v1.1.1](release-notes-1.1.1.md) through
 source commit `c1497a79`. The MySQL compatibility baseline remains **8.0.46**.
 
