@@ -19350,7 +19350,7 @@ fn visit_repairing_leaf_chunks<F>(
     mut visitor: F,
 ) -> Result<(), QueryError>
 where
-    F: FnMut(&[(&IndexKey, RowId)], u64) -> Result<(), QueryError>,
+    F: FnMut(&[(&IndexKey, RowId)], u64) -> Result<bool, QueryError>,
 {
     loop {
         let (entries, bound) = next()?;
@@ -19359,7 +19359,9 @@ where
         }
         let borrowed: Vec<(&IndexKey, RowId)> =
             entries.iter().map(|(key, row_id)| (key, *row_id)).collect();
-        visitor(&borrowed, bound)?;
+        if !visitor(&borrowed, bound)? {
+            return Ok(());
+        }
     }
 }
 
@@ -20316,6 +20318,22 @@ impl IndexRangeCursor {
     where
         F: FnMut(&[(&IndexKey, RowId)], u64) -> Result<(), QueryError>,
     {
+        self.visit_entries_with_bound_while(|entries, bound| visitor(entries, bound).map(|()| true))
+    }
+
+    /// Stop the range walk when the consumer has enough rows. A stopped
+    /// cursor cannot be resumed in the middle of the borrowed leaf.
+    pub(crate) fn visit_entries_while(
+        mut self,
+        mut visitor: impl FnMut(&[(&IndexKey, RowId)]) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
+        self.visit_entries_with_bound_while(|entries, _| visitor(entries))
+    }
+
+    fn visit_entries_with_bound_while(
+        &mut self,
+        mut visitor: impl FnMut(&[(&IndexKey, RowId)], u64) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
         if self.repairs.is_some() {
             return visit_repairing_leaf_chunks(|| self.next_leaf_chunk(VISIT_LEAF_CHUNK), visitor);
         }
@@ -20337,8 +20355,8 @@ impl IndexRangeCursor {
                 .iter()
                 .map(|entry| (&entry.key, entry.row_id))
                 .collect();
-            if !buf.is_empty() {
-                visitor(&buf, page_bound)?;
+            if !buf.is_empty() && !visitor(&buf, page_bound)? {
+                break;
             }
             if pulled.terminal {
                 self.finished = true;
@@ -20899,6 +20917,21 @@ impl IndexRangeReverseCursor {
     where
         F: FnMut(&[(&IndexKey, RowId)]) -> Result<(), QueryError>,
     {
+        self.visit_entries_inner(|entries| visitor(entries).map(|()| true))
+    }
+
+    /// As for the forward cursor, false discards the remaining range.
+    pub(crate) fn visit_entries_while(
+        mut self,
+        visitor: impl FnMut(&[(&IndexKey, RowId)]) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
+        self.visit_entries_inner(visitor)
+    }
+
+    fn visit_entries_inner(
+        &mut self,
+        mut visitor: impl FnMut(&[(&IndexKey, RowId)]) -> Result<bool, QueryError>,
+    ) -> Result<(), QueryError> {
         if self.repairs.is_some() {
             return visit_repairing_leaf_chunks(
                 || self.next_leaf_chunk(VISIT_LEAF_CHUNK),
@@ -20944,8 +20977,8 @@ impl IndexRangeReverseCursor {
             if self.entry_idx < entry_idx_before {
                 self.resume_before = Some(leaf.entries[self.entry_idx].clone());
             }
-            if !buf.is_empty() {
-                visitor(&buf)?;
+            if !buf.is_empty() && !visitor(&buf)? {
+                break;
             }
             if terminal {
                 self.finished = true;
@@ -21606,6 +21639,47 @@ mod range_cursor_topology_tests {
                     .collect::<Vec<_>>();
                 assert_eq!(actual, expected, "position={position} cap={cap}");
             }
+        }
+    }
+
+    #[test]
+    fn cursor_stops_lending_leaves_when_the_consumer_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(parking_lot::Mutex::new(
+            crate::wal::LogManager::open(&dir.path().join("wal")).unwrap(),
+        ));
+        let file = IndexFile::open(dir.path().join("stop.idx"), log).unwrap();
+        let entries = (0..4096u16)
+            .map(|n| IndexEntry {
+                key: IndexKey::from(vec![KeyPart::Int(i64::from(n))]),
+                row_id: RowId {
+                    page_id: 1,
+                    slot_id: n,
+                },
+            })
+            .collect::<Vec<_>>();
+        file.bulk_load_sorted(txn_id_for_ddl(), entries).unwrap();
+        let index = Arc::new(parking_lot::RwLock::new(file));
+        for reverse in [false, true] {
+            let mut calls = 0;
+            let stop = |batch: &[(&IndexKey, RowId)]| {
+                calls += 1;
+                assert!(batch.len() < 4096);
+                assert_eq!(batch[0].1.slot_id, if reverse { 4095 } else { 0 });
+                Ok(false)
+            };
+            if reverse {
+                IndexRangeReverseCursor::new(index.clone(), true, None, None)
+                    .unwrap()
+                    .visit_entries_while(stop)
+                    .unwrap();
+            } else {
+                IndexRangeCursor::new(index.clone(), true, None, None)
+                    .unwrap()
+                    .visit_entries_while(stop)
+                    .unwrap();
+            }
+            assert_eq!(calls, 1);
         }
     }
 

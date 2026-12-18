@@ -2746,102 +2746,44 @@ fn mark_sources_by_column(col: &str, sources: &[MaterializedSource], mask: &mut 
 }
 
 fn expr_source_mask_walk(expr: &Expr, sources: &[MaterializedSource], mask: &mut u64) {
-    match expr {
-        Expr::Identifier(name) => mark_sources_by_column(name, sources, mask),
-        Expr::CompoundIdentifier(parts) => {
-            let col = parts.last().map(|s| s.as_str()).unwrap_or("");
-            if parts.len() >= 2 {
-                let q = parts[parts.len() - 2].as_str();
-                let mut matched = false;
-                for (i, s) in sources.iter().enumerate() {
-                    let bare = s
-                        .table_name
-                        .rsplit_once('.')
-                        .map(|(_, t)| t)
-                        .unwrap_or(s.table_name.as_str());
-                    if s.alias.eq_ignore_ascii_case(q) || bare.eq_ignore_ascii_case(q) {
-                        *mask |= 1u64 << i;
-                        matched = true;
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            match expr {
+                Expr::Identifier(name) => mark_sources_by_column(name, sources, mask),
+                Expr::CompoundIdentifier(parts) => {
+                    let col = parts.last().map(|s| s.as_str()).unwrap_or("");
+                    if parts.len() >= 2 {
+                        let q = parts[parts.len() - 2].as_str();
+                        let mut matched = false;
+                        for (i, s) in sources.iter().enumerate() {
+                            let bare = s
+                                .table_name
+                                .rsplit_once('.')
+                                .map(|(_, t)| t)
+                                .unwrap_or(s.table_name.as_str());
+                            if s.alias.eq_ignore_ascii_case(q) || bare.eq_ignore_ascii_case(q) {
+                                *mask |= 1u64 << i;
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            mark_sources_by_column(col, sources, mask);
+                        }
+                    } else {
+                        mark_sources_by_column(col, sources, mask);
                     }
                 }
-                if !matched {
-                    mark_sources_by_column(col, sources, mask);
-                }
-            } else {
-                mark_sources_by_column(col, sources, mask);
+                _ => {}
             }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_source_mask_walk(expr, sources, mask),
-        Expr::Binary { left, right, .. } => {
-            expr_source_mask_walk(left, sources, mask);
-            expr_source_mask_walk(right, sources, mask);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_source_mask_walk(expr, sources, mask);
-            expr_source_mask_walk(low, sources, mask);
-            expr_source_mask_walk(high, sources, mask);
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_source_mask_walk(expr, sources, mask);
-            for e in list {
-                expr_source_mask_walk(e, sources, mask);
-            }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_source_mask_walk(expr, sources, mask);
-            expr_source_mask_walk(pattern, sources, mask);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                expr_source_mask_walk(o, sources, mask);
-            }
-            for c in conditions {
-                expr_source_mask_walk(c, sources, mask);
-            }
-            for r in results {
-                expr_source_mask_walk(r, sources, mask);
-            }
-            if let Some(e) = else_result {
-                expr_source_mask_walk(e, sources, mask);
-            }
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            for a in args {
-                expr_source_mask_walk(a, sources, mask);
-            }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            for a in args {
-                expr_source_mask_walk(a, sources, mask);
-            }
-            for p in partition_by {
-                expr_source_mask_walk(p, sources, mask);
-            }
-            for o in order_by {
-                expr_source_mask_walk(&o.expr, sources, mask);
-            }
-        }
-        // Literals, params, user variables, and subquery-bearing nodes
-        // contribute no source dependency here (subquery predicates are
-        // excluded from push-down by the caller).
-        _ => {}
-    }
+            // Subquery predicates are excluded from pushdown by the caller.
+            !matches!(
+                expr,
+                Expr::InSubquery { .. } | Expr::QuantifiedComparison { .. }
+            )
+        },
+        |_| {},
+    );
 }
 
 /// True when `e` is an `=` predicate that cleanly connects the already-joined
@@ -4944,8 +4886,8 @@ fn derived_inner_expr_unsafe(expr: &Expr) -> bool {
 /// assignment once per input row even though the outer aggregate does not
 /// consume the projected value.
 fn expr_has_observable_side_effect(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
+    crate::parser::visit::any_expr(expr, |expr| match expr {
+        Expr::Function { name, .. } => {
             crate::engine::http::is_function(name)
                 || crate::engine::expr::function_has_external_effect(name)
                 || matches!(
@@ -4962,83 +4904,17 @@ fn expr_has_observable_side_effect(expr: &Expr) -> bool {
                         | "RELEASE_ALL_LOCKS"
                         | "LOAD_FILE"
                 )
-                || args.iter().any(expr_has_observable_side_effect)
         }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_has_observable_side_effect(expr),
-        Expr::Binary { left, right, .. }
-        | Expr::Like {
-            expr: left,
-            pattern: right,
+        // Stop before entering another query block.
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedComparison {
+            right: QuantifiedComparisonRight::Subquery(_),
             ..
-        } => expr_has_observable_side_effect(left) || expr_has_observable_side_effect(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_observable_side_effect(expr)
-                || list.iter().any(expr_has_observable_side_effect)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_observable_side_effect(expr)
-                || expr_has_observable_side_effect(low)
-                || expr_has_observable_side_effect(high)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expr_has_observable_side_effect)
-                || conditions.iter().any(expr_has_observable_side_effect)
-                || results.iter().any(expr_has_observable_side_effect)
-                || else_result
-                    .as_deref()
-                    .is_some_and(expr_has_observable_side_effect)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_has_observable_side_effect),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_observable_side_effect(left)
-                || match right {
-                    QuantifiedComparisonRight::List(items) => {
-                        items.iter().any(expr_has_observable_side_effect)
-                    }
-                    QuantifiedComparisonRight::Subquery(_) => true,
-                }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            args.iter()
-                .chain(partition_by)
-                .any(expr_has_observable_side_effect)
-                || order_by
-                    .iter()
-                    .any(|item| expr_has_observable_side_effect(&item.expr))
-                || frame.as_ref().is_some_and(|frame| {
-                    [&frame.start, &frame.end]
-                        .into_iter()
-                        .any(|bound| match bound {
-                            crate::parser::WindowFrameBound::Preceding(expr)
-                            | crate::parser::WindowFrameBound::Following(expr) => {
-                                expr_has_observable_side_effect(expr)
-                            }
-                            _ => false,
-                        })
-                })
-        }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        } => true,
         _ => false,
-    }
+    })
 }
 
 fn select_item_has_window(item: &SelectItem) -> bool {
@@ -5046,46 +4922,12 @@ fn select_item_has_window(item: &SelectItem) -> bool {
 }
 
 pub(super) fn expr_has_window(expr: &Expr) -> bool {
-    match expr {
-        Expr::WindowFunction { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_window(expr)
-        }
-        Expr::Binary { left, right, .. } => expr_has_window(left) || expr_has_window(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_window(expr) || list.iter().any(expr_has_window)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_window(left)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(subquery) => select_has_window(subquery),
-                    QuantifiedComparisonRight::List(list) => list.iter().any(expr_has_window),
-                }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_window(expr) || expr_has_window(low) || expr_has_window(high),
-        Expr::Function { args, .. } => args.iter().any(expr_has_window),
-        Expr::Like { expr, pattern, .. } => expr_has_window(expr) || expr_has_window(pattern),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|expr| expr_has_window(expr))
-                || conditions.iter().any(expr_has_window)
-                || results.iter().any(expr_has_window)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|expr| expr_has_window(expr))
-        }
-        Expr::InSubquery { expr, subquery, .. } => {
-            expr_has_window(expr) || select_has_window(subquery)
-        }
-        Expr::Subquery(subquery) | Expr::Exists { subquery, .. } => select_has_window(subquery),
-        _ => false,
-    }
+    crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| matches!(node, Expr::WindowFunction { .. }),
+        crate::parser::visit::scalar_query_operand_children,
+        select_has_window,
+    )
 }
 
 fn select_has_window(select: &Select) -> bool {
@@ -8188,53 +8030,20 @@ pub(crate) fn execute_const_select(
 /// `SELECT (SELECT SUM(x) FROM t)` is a plain scalar-subquery projection, not
 /// an implicit aggregate over the outer empty row.
 pub(super) fn expr_has_toplevel_aggregate(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
-            planner::is_aggregate_function(name) || args.iter().any(expr_has_toplevel_aggregate)
-        }
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_toplevel_aggregate(expr)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_has_toplevel_aggregate(left) || expr_has_toplevel_aggregate(right)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_has_toplevel_aggregate(expr) || list.iter().any(expr_has_toplevel_aggregate)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_has_toplevel_aggregate),
-        // Only the left operand belongs to this block; the subquery does not.
-        Expr::Subquery(_) => planner::has_aggregate_expr(expr),
-        Expr::InSubquery { expr, .. } => expr_has_toplevel_aggregate(expr),
-        Expr::QuantifiedComparison { left, .. } => expr_has_toplevel_aggregate(left),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_toplevel_aggregate(expr)
-                || expr_has_toplevel_aggregate(low)
-                || expr_has_toplevel_aggregate(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_has_toplevel_aggregate(expr) || expr_has_toplevel_aggregate(pattern)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|e| expr_has_toplevel_aggregate(e))
-                || conditions.iter().any(expr_has_toplevel_aggregate)
-                || results.iter().any(expr_has_toplevel_aggregate)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| expr_has_toplevel_aggregate(e))
-        }
-        // Subquery / Exists and everything else: do not descend into nested
-        // query blocks.
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } => planner::is_aggregate_function(name),
+            Expr::Subquery(_) => planner::has_aggregate_expr(node),
+            // Only the left operand belongs to this aggregate search.
+            Expr::QuantifiedComparison { left, .. } => expr_has_toplevel_aggregate(left),
+            _ => false,
+        },
+        |node| {
+            crate::parser::visit::scalar_expr_children(node)
+                || matches!(node, Expr::Tuple(_) | Expr::InSubquery { .. })
+        },
+    )
 }
 
 /// Evaluate a FROM-less (or `FROM DUAL` / single-row-constant-derived-table)
@@ -8405,74 +8214,12 @@ fn execute_const_aggregate_select(
 }
 
 fn first_column_ref(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Identifier(name) => Some(name.clone()),
-        Expr::CompoundIdentifier(parts) => Some(parts.join(".")),
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            first_column_ref(expr)
-        }
-        Expr::Subquery(_) => None,
-        Expr::Binary { left, right, .. } => {
-            first_column_ref(left).or_else(|| first_column_ref(right))
-        }
-        Expr::InList { expr, list, .. } => {
-            first_column_ref(expr).or_else(|| list.iter().find_map(first_column_ref))
-        }
-        Expr::InSubquery { expr, .. } => first_column_ref(expr),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            first_column_ref(left).or_else(|| match right {
-                QuantifiedComparisonRight::Subquery(_) => None,
-                QuantifiedComparisonRight::List(list) => list.iter().find_map(first_column_ref),
-            })
-        }
-        Expr::Exists { .. } => None,
-        Expr::Between {
-            expr, low, high, ..
-        } => first_column_ref(expr)
-            .or_else(|| first_column_ref(low))
-            .or_else(|| first_column_ref(high)),
-        Expr::Like { expr, pattern, .. } => {
-            first_column_ref(expr).or_else(|| first_column_ref(pattern))
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => operand
-            .as_deref()
-            .and_then(first_column_ref)
-            .or_else(|| conditions.iter().find_map(first_column_ref))
-            .or_else(|| results.iter().find_map(first_column_ref))
-            .or_else(|| else_result.as_deref().and_then(first_column_ref)),
-        Expr::Function { args, .. } => args.iter().find_map(first_column_ref),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-            args.iter()
-                .find_map(first_column_ref)
-                .or_else(|| partition_by.iter().find_map(first_column_ref))
-                .or_else(|| {
-                    order_by
-                        .iter()
-                        .find_map(|order| first_column_ref(&order.expr))
-                })
-        }
-        Expr::Tuple(items) => items.iter().find_map(first_column_ref),
-        Expr::GroupKeyRef { expr, .. } => first_column_ref(expr),
-        Expr::Wildcard
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. }
-        | Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Grouping(_) => None,
-    }
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Identifier(name) => Err(name.clone()),
+        Expr::CompoundIdentifier(parts) => Err(parts.join(".")),
+        _ => Ok(true),
+    })
+    .err()
 }
 
 pub(super) fn execute_system_select(

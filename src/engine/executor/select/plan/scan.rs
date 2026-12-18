@@ -2058,276 +2058,7 @@ pub(super) fn read_plan_table_ids_range_chunked(
     mut high: Option<IndexBound>,
     reverse: bool,
     filter: &Option<Expr>,
-    projection: Option<&[usize]>,
-) -> Result<Vec<PlanRow>, QueryError> {
-    crate::planner::boolean_range::refine_runtime(
-        &table.schema,
-        index,
-        filter.as_ref(),
-        &mut low,
-        &mut high,
-    );
-    if db.has_pending_index_repairs_for(table.schema.id, &index.name) {
-        let ids = range_index_ids_visible_ordered(db, txn, table, index, low, high, reverse)?;
-        return read_plan_table_ids_with_heap(
-            db,
-            txn,
-            table,
-            &index_scan_heap(db, table)?,
-            ids,
-            filter,
-            None,
-            projection,
-        );
-    }
-
-    // ICP: pre-filter index entries before the heap lookup when part
-    // of the residual filter is evaluable on the index key.
-    if let Some(icp) =
-        IndexConditionPushdown::try_new(table, index, low.as_ref(), high.as_ref(), filter)
-    {
-        return read_plan_table_ids_range_icp(
-            db, txn, table, index, low, high, reverse, filter, projection, &icp,
-        );
-    }
-
-    let mrr = MrrWorkArea::new();
-    let mut rows = Vec::new();
-    let mut eval_ctx = EvalQueryContext::default();
-    let mut seen = (!index.unique).then(std::collections::HashSet::new);
-    let heap = index_scan_heap(db, table)?;
-
-    if reverse {
-        let mut cursor = db.range_index_snapshot_reverse_cursor(
-            &table.schema,
-            index,
-            low.clone(),
-            high.clone(),
-            txn,
-        )?;
-        loop {
-            // Non-covering: keys are never consulted — pull bare RowIds.
-            let chunk = cursor.next_chunk_row_ids(mrr.window_rows())?;
-            if chunk.is_empty() {
-                break;
-            }
-            read_visible_row_id_chunk_with_heap(
-                db,
-                txn,
-                table,
-                &heap,
-                filter,
-                &mut eval_ctx,
-                &mut rows,
-                &mut seen,
-                chunk,
-                projection,
-            )?;
-        }
-    } else {
-        let mut cursor =
-            db.range_index_snapshot_cursor(&table.schema, index, low.clone(), high.clone(), txn)?;
-        loop {
-            // Non-covering: the index key is never consulted past this
-            // point, so pull bare RowIds and skip the per-entry
-            // IndexKey clone.
-            let chunk = cursor.next_chunk_row_ids(mrr.window_rows())?;
-            if chunk.is_empty() {
-                break;
-            }
-            read_visible_row_id_chunk_with_heap(
-                db,
-                txn,
-                table,
-                &heap,
-                filter,
-                &mut eval_ctx,
-                &mut rows,
-                &mut seen,
-                chunk,
-                projection,
-            )?;
-        }
-    }
-
-    Ok(rows)
-}
-
-/// Non-covering range scan with index condition pushdown: stream
-/// borrowed entries off the cursor, evaluate the pushed conjuncts on
-/// the projected key, and heap-fetch only the survivors (in index
-/// order, preserving the heap-read batching and prefetch window). The
-/// full filter is re-applied to the heap rows.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn read_plan_table_ids_range_icp(
-    db: &Arc<Database>,
-    txn: TxnView,
-    table: &PlanTable,
-    index: &IndexSchema,
-    low: Option<IndexBound>,
-    high: Option<IndexBound>,
-    reverse: bool,
-    filter: &Option<Expr>,
-    projection: Option<&[usize]>,
-    icp: &IndexConditionPushdown,
-) -> Result<Vec<PlanRow>, QueryError> {
-    let mrr = MrrWorkArea::new();
-    let heap = index_scan_heap(db, table)?;
-    let mut rows = Vec::new();
-    let mut eval_ctx = EvalQueryContext::default();
-    let mut icp_ctx = EvalQueryContext::default();
-    let mut seen = (!index.unique).then(std::collections::HashSet::new);
-    let mut pending: Vec<RowId> = Vec::with_capacity(mrr.window_rows());
-    {
-        let mut consume = |entries: &[(&IndexKey, RowId)]| -> Result<(), QueryError> {
-            for (key, row_id) in entries {
-                if !icp.matches(db, txn, key, &mut icp_ctx)? {
-                    continue;
-                }
-                pending.push(*row_id);
-                if pending.len() >= mrr.window_rows() {
-                    read_visible_row_id_chunk_with_heap(
-                        db,
-                        txn,
-                        table,
-                        &heap,
-                        filter,
-                        &mut eval_ctx,
-                        &mut rows,
-                        &mut seen,
-                        std::mem::take(&mut pending),
-                        projection,
-                    )?;
-                }
-            }
-            Ok(())
-        };
-        if reverse {
-            let mut cursor =
-                db.range_index_snapshot_reverse_cursor(&table.schema, index, low, high, txn)?;
-            cursor.visit_entries(&mut consume)?;
-        } else {
-            let mut cursor =
-                db.range_index_snapshot_cursor(&table.schema, index, low, high, txn)?;
-            cursor.visit_entries(&mut consume)?;
-        }
-    }
-    if !pending.is_empty() {
-        read_visible_row_id_chunk_with_heap(
-            db,
-            txn,
-            table,
-            &heap,
-            filter,
-            &mut eval_ctx,
-            &mut rows,
-            &mut seen,
-            pending,
-            projection,
-        )?;
-    }
-    Ok(rows)
-}
-
-/// LIMIT-aware ICP variant of `read_plan_table_ids_range_icp`. Same
-/// borrowed-entry walk + index-key pre-filter, but stops feeding the
-/// heap-fetch sink once `max_rows` survivors have landed in `rows`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn read_plan_table_ids_range_icp_limited(
-    db: &Arc<Database>,
-    txn: TxnView,
-    table: &PlanTable,
-    index: &IndexSchema,
-    low: Option<IndexBound>,
-    high: Option<IndexBound>,
-    reverse: bool,
-    filter: &Option<Expr>,
-    projection: Option<&[usize]>,
-    max_rows: usize,
-    icp: &IndexConditionPushdown,
-) -> Result<Vec<PlanRow>, QueryError> {
-    let mrr = MrrWorkArea::new();
-    let heap = index_scan_heap(db, table)?;
-    let mut rows = Vec::with_capacity(max_rows.min(64));
-    let mut eval_ctx = EvalQueryContext::default();
-    let mut icp_ctx = EvalQueryContext::default();
-    let mut seen = (!index.unique).then(std::collections::HashSet::new);
-    let mut pending: Vec<RowId> = Vec::with_capacity(mrr.window_rows().min(max_rows.max(1)));
-    let mut stop = false;
-    {
-        let mut consume = |entries: &[(&IndexKey, RowId)]| -> Result<(), QueryError> {
-            if stop {
-                return Ok(());
-            }
-            for (key, row_id) in entries {
-                if rows.len() >= max_rows {
-                    stop = true;
-                    return Ok(());
-                }
-                if !icp.matches(db, txn, key, &mut icp_ctx)? {
-                    continue;
-                }
-                pending.push(*row_id);
-                if pending.len() >= mrr.window_rows() {
-                    read_visible_row_id_chunk_limited_with_heap(
-                        db,
-                        txn,
-                        table,
-                        &heap,
-                        filter,
-                        &mut eval_ctx,
-                        &mut rows,
-                        &mut seen,
-                        std::mem::take(&mut pending),
-                        max_rows,
-                        projection,
-                    )?;
-                    if rows.len() >= max_rows {
-                        stop = true;
-                        return Ok(());
-                    }
-                }
-            }
-            Ok(())
-        };
-        if reverse {
-            let mut cursor =
-                db.range_index_snapshot_reverse_cursor(&table.schema, index, low, high, txn)?;
-            cursor.visit_entries(&mut consume)?;
-        } else {
-            let mut cursor =
-                db.range_index_snapshot_cursor(&table.schema, index, low, high, txn)?;
-            cursor.visit_entries(&mut consume)?;
-        }
-    }
-    if !pending.is_empty() && rows.len() < max_rows {
-        read_visible_row_id_chunk_limited_with_heap(
-            db,
-            txn,
-            table,
-            &heap,
-            filter,
-            &mut eval_ctx,
-            &mut rows,
-            &mut seen,
-            pending,
-            max_rows,
-            projection,
-        )?;
-    }
-    Ok(rows)
-}
-
-pub(super) fn read_plan_table_ids_range_chunked_limited(
-    db: &Arc<Database>,
-    txn: TxnView,
-    table: &PlanTable,
-    index: &IndexSchema,
-    mut low: Option<IndexBound>,
-    mut high: Option<IndexBound>,
-    reverse: bool,
-    filter: &Option<Expr>,
-    max_rows: usize,
+    limit: Option<usize>,
     projection: Option<&[usize]>,
     allow_icp: bool,
 ) -> Result<Vec<PlanRow>, QueryError> {
@@ -2338,7 +2069,7 @@ pub(super) fn read_plan_table_ids_range_chunked_limited(
         &mut low,
         &mut high,
     );
-    if max_rows == 0 {
+    if limit == Some(0) {
         return Ok(Vec::new());
     }
     if db.has_pending_index_repairs_for(table.schema.id, &index.name) {
@@ -2350,98 +2081,95 @@ pub(super) fn read_plan_table_ids_range_chunked_limited(
             &index_scan_heap(db, table)?,
             ids,
             filter,
-            Some(max_rows),
+            limit,
             projection,
         );
     }
 
-    // ICP: pre-filter index entries before the heap lookup when part
-    // of the residual filter is evaluable on the index key. Symmetric
-    // with the unbounded sibling `read_plan_table_ids_range_chunked`
-    // — a LIMIT cap doesn't change the pre-filter's correctness
-    // (every entry the ICP rejects could never satisfy the filter
-    // anyway), and the pruning is strictly cheaper than paying the
-    // heap fetch + full filter on each non-matching row.
-    if let Some(icp) = allow_icp
+    let icp = allow_icp
         .then(|| IndexConditionPushdown::try_new(table, index, low.as_ref(), high.as_ref(), filter))
-        .flatten()
-    {
-        return read_plan_table_ids_range_icp_limited(
-            db, txn, table, index, low, high, reverse, filter, projection, max_rows, &icp,
-        );
-    }
-
+        .flatten();
     let mrr = MrrWorkArea::new();
-    const MIN_CHUNK: usize = 64;
-    let mut rows = Vec::with_capacity(max_rows.min(64));
+    let heap = index_scan_heap(db, table)?;
+    let mut cursor = AnyRangeCursor::open(db, txn, &table.schema, index, low, high, reverse)?;
+    let mut rows = Vec::with_capacity(limit.unwrap_or(0).min(64));
     let mut eval_ctx = EvalQueryContext::default();
     let mut seen = (!index.unique).then(std::collections::HashSet::new);
-    let heap = index_scan_heap(db, table)?;
+    let max_rows = limit.unwrap_or(usize::MAX);
 
-    if reverse {
-        let mut cursor = db.range_index_snapshot_reverse_cursor(
-            &table.schema,
-            index,
-            low.clone(),
-            high.clone(),
+    // Only visible, distinct RowIds passing the full predicate spend the limit.
+    let mut fetch = |chunk| -> Result<usize, QueryError> {
+        read_visible_row_id_chunk_with_heap(
+            db,
             txn,
+            table,
+            &heap,
+            filter,
+            &mut eval_ctx,
+            &mut rows,
+            &mut seen,
+            chunk,
+            projection,
+            max_rows,
         )?;
-        loop {
-            let remaining = max_rows.saturating_sub(rows.len());
-            if remaining == 0 {
-                break;
-            }
-            let chunk_size = remaining.max(MIN_CHUNK).min(mrr.window_rows());
-            // Non-covering: keys are never consulted — pull bare RowIds.
-            let chunk = cursor.next_chunk_row_ids(chunk_size)?;
-            if chunk.is_empty() {
-                break;
-            }
-            read_visible_row_id_chunk_limited_with_heap(
-                db,
-                txn,
-                table,
-                &heap,
-                filter,
-                &mut eval_ctx,
-                &mut rows,
-                &mut seen,
-                chunk,
-                max_rows,
-                projection,
-            )?;
-        }
+        Ok(max_rows - rows.len())
+    };
+    if let Some(icp) = icp {
+        read_plan_table_ids_range_icp(db, txn, cursor, &icp, &mrr, max_rows, fetch)?;
     } else {
-        let mut cursor =
-            db.range_index_snapshot_cursor(&table.schema, index, low.clone(), high.clone(), txn)?;
-        loop {
-            let remaining = max_rows.saturating_sub(rows.len());
-            if remaining == 0 {
-                break;
-            }
-            let chunk_size = remaining.max(MIN_CHUNK).min(mrr.window_rows());
-            // Non-covering: keys are never consulted — pull bare RowIds.
-            let chunk = cursor.next_chunk_row_ids(chunk_size)?;
+        let mut remaining = max_rows;
+        while remaining > 0 {
+            // Avoid cloning keys when no index predicate needs them.
+            let size = remaining.max(64).min(mrr.window_rows());
+            let chunk = match &mut cursor {
+                AnyRangeCursor::Forward(c) => c.next_chunk_row_ids(size)?,
+                AnyRangeCursor::Reverse(c) => c.next_chunk_row_ids(size)?,
+            };
             if chunk.is_empty() {
                 break;
             }
-            read_visible_row_id_chunk_limited_with_heap(
-                db,
-                txn,
-                table,
-                &heap,
-                filter,
-                &mut eval_ctx,
-                &mut rows,
-                &mut seen,
-                chunk,
-                max_rows,
-                projection,
-            )?;
+            remaining = fetch(chunk)?;
         }
     }
-
     Ok(rows)
+}
+
+/// Evaluate pushed conjuncts on borrowed keys, then fetch surviving RowIds
+/// in index order. Stop the cursor itself as soon as a batch fills the limit.
+fn read_plan_table_ids_range_icp(
+    db: &Arc<Database>,
+    txn: TxnView,
+    cursor: AnyRangeCursor,
+    icp: &IndexConditionPushdown,
+    mrr: &MrrWorkArea,
+    mut remaining: usize,
+    mut fetch: impl FnMut(Vec<RowId>) -> Result<usize, QueryError>,
+) -> Result<(), QueryError> {
+    let mut icp_ctx = EvalQueryContext::default();
+    let mut pending = Vec::with_capacity(mrr.window_rows().min(remaining.max(64)));
+    let consume = |entries: &[(&IndexKey, RowId)]| -> Result<bool, QueryError> {
+        for (key, row_id) in entries {
+            if !icp.matches(db, txn, key, &mut icp_ctx)? {
+                continue;
+            }
+            pending.push(*row_id);
+            if pending.len() >= remaining.max(64).min(mrr.window_rows()) {
+                remaining = fetch(std::mem::take(&mut pending))?;
+                if remaining == 0 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+    match cursor {
+        AnyRangeCursor::Forward(c) => c.visit_entries_while(consume)?,
+        AnyRangeCursor::Reverse(c) => c.visit_entries_while(consume)?,
+    }
+    if !pending.is_empty() {
+        fetch(pending)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2607,6 +2335,7 @@ pub(in crate::engine::executor::select) fn read_visible_row_id_chunk_with_heap(
     seen: &mut Option<std::collections::HashSet<RowId>>,
     mut chunk: Vec<RowId>,
     projection: Option<&[usize]>,
+    max_rows: usize,
 ) -> Result<(), QueryError> {
     if let Some(seen) = seen.as_mut() {
         chunk.retain(|row_id| seen.insert(*row_id));
@@ -2628,50 +2357,6 @@ pub(in crate::engine::executor::select) fn read_visible_row_id_chunk_with_heap(
 
     // Storage sorts the missing-page subset for one pin/decode per page;
     // materialization maps it back to `chunk` order, preserving index order.
-    for row in materialize_row_ids_in_order(db, txn, table, heap, &chunk, projection)? {
-        if filter
-            .as_ref()
-            .map(|expr| eval_plan_bool_with_db(db, txn, expr, &row, eval_ctx))
-            .transpose()?
-            .unwrap_or(true)
-        {
-            rows.push(row);
-        }
-    }
-    Ok(())
-}
-
-/// Limited (max_rows-capped) variant of `read_visible_row_id_chunk_with_heap`.
-pub(super) fn read_visible_row_id_chunk_limited_with_heap(
-    db: &Arc<Database>,
-    txn: TxnView,
-    table: &PlanTable,
-    heap: &HeapHandle,
-    filter: &Option<Expr>,
-    eval_ctx: &mut EvalQueryContext,
-    rows: &mut Vec<PlanRow>,
-    seen: &mut Option<std::collections::HashSet<RowId>>,
-    mut chunk: Vec<RowId>,
-    max_rows: usize,
-    projection: Option<&[usize]>,
-) -> Result<(), QueryError> {
-    if let Some(seen) = seen.as_mut() {
-        chunk.retain(|row_id| seen.insert(*row_id));
-    }
-    if chunk.is_empty() {
-        return Ok(());
-    }
-    record_mrr_window(&chunk);
-    if crate::engine::executor::select::analyze_stats::is_recording() {
-        let mut pages: Vec<u32> = chunk.iter().map(|row_id| row_id.page_id).collect();
-        pages.sort_unstable();
-        pages.dedup();
-        crate::engine::executor::select::analyze_stats::add_range_scan_work(
-            chunk.len() as u64,
-            chunk.len() as u64,
-            pages.len() as u64,
-        );
-    }
     for row in materialize_row_ids_in_order(db, txn, table, heap, &chunk, projection)? {
         if rows.len() >= max_rows {
             break;
@@ -2801,6 +2486,7 @@ pub(super) fn read_plan_table_entries_with_visibility_bound(
         &heap,
         entries,
         page_max_trx_id,
+        None,
         filter,
         projection,
     )
@@ -2817,7 +2503,7 @@ pub(super) fn read_plan_table_entries_with_heap(
     projection: Option<&[usize]>,
 ) -> Result<Vec<PlanRow>, QueryError> {
     read_plan_table_entries_with_heap_and_bound(
-        db, txn, table, index, heap, entries, None, filter, projection,
+        db, txn, table, index, heap, entries, None, None, filter, projection,
     )
 }
 
@@ -2829,10 +2515,12 @@ pub(super) fn read_plan_table_entries_with_heap_and_bound(
     heap: &HeapHandle,
     entries: Vec<(IndexKey, RowId)>,
     page_max_trx_id: Option<u64>,
+    limit: Option<usize>,
     filter: &Option<Expr>,
     projection: Option<&[usize]>,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    let mut rows = Vec::with_capacity(entries.len());
+    let max_rows = limit.unwrap_or(usize::MAX);
+    let mut rows = Vec::with_capacity(entries.len().min(max_rows));
     let mut eval_ctx = EvalQueryContext::default();
     let projector = IndexEntryProjector::new(table, index, projection);
     let mut compiled_filter = None;
@@ -2854,16 +2542,25 @@ pub(super) fn read_plan_table_entries_with_heap_and_bound(
             txn,
         )?,
     };
-    let float_rows = projector.prepare_float_rows(
-        db,
-        txn,
-        entries
-            .iter()
-            .zip(visible_mask.iter())
-            .filter_map(|((key, id), visible)| (*visible).then_some((key, *id))),
-        || Ok(heap.clone()),
-    )?;
+    // Bounded walks resolve floating values on demand, without reading
+    // rows beyond the last match. Bulk scans retain batched preparation.
+    let float_rows = if limit.is_some() {
+        None
+    } else {
+        projector.prepare_float_rows(
+            db,
+            txn,
+            entries
+                .iter()
+                .zip(visible_mask.iter())
+                .filter_map(|((key, id), visible)| (*visible).then_some((key, *id))),
+            || Ok(heap.clone()),
+        )?
+    };
     for ((key, row_id), visible) in entries.into_iter().zip(visible_mask.into_iter()) {
+        if rows.len() >= max_rows {
+            break;
+        }
         if !visible {
             continue;
         }
@@ -3004,73 +2701,7 @@ pub(super) fn read_plan_table_ids_with_heap(
     Ok(rows)
 }
 
-pub(super) fn read_plan_table_entries_limited_with_heap(
-    db: &Arc<Database>,
-    txn: TxnView,
-    table: &PlanTable,
-    index: &IndexSchema,
-    heap: &HeapHandle,
-    entries: Vec<(IndexKey, RowId)>,
-    filter: &Option<Expr>,
-    projection: Option<&[usize]>,
-    max_rows: usize,
-) -> Result<Vec<PlanRow>, QueryError> {
-    let mut rows = Vec::with_capacity(max_rows.min(entries.len()));
-    let mut eval_ctx = EvalQueryContext::default();
-    let projector = IndexEntryProjector::new(table, index, projection);
-    let mut compiled_filter = None;
-    let visible_mask = db.filter_visible_index_entries_mask_with_handle(
-        heap,
-        &table.schema,
-        index,
-        &entries,
-        txn,
-    )?;
-    for ((key, row_id), visible) in entries.into_iter().zip(visible_mask.into_iter()) {
-        if rows.len() >= max_rows {
-            break;
-        }
-        if !visible {
-            continue;
-        }
-        let Some(row) = projector.project_visible(db, txn, row_id, &key, None)? else {
-            continue;
-        };
-        if eval_covering_filter(db, txn, filter, &row, &mut eval_ctx, &mut compiled_filter)? {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
-}
-
-pub(super) fn read_plan_table_entries_chunked(
-    db: &Arc<Database>,
-    txn: TxnView,
-    table: &PlanTable,
-    index: &IndexSchema,
-    low: Option<IndexBound>,
-    high: Option<IndexBound>,
-    filter: &Option<Expr>,
-    projection: Option<&[usize]>,
-) -> Result<Vec<PlanRow>, QueryError> {
-    const CHUNK: usize = 4096;
-    let mut rows = Vec::new();
-    let heap = index_scan_heap(db, table)?;
-    let mut cursor =
-        db.range_index_snapshot_cursor(&table.schema, index, low.clone(), high.clone(), txn)?;
-    loop {
-        let entries = cursor.next_chunk(CHUNK)?;
-        if entries.is_empty() {
-            break;
-        }
-        rows.extend(read_plan_table_entries_with_heap(
-            db, txn, table, index, &heap, entries, filter, projection,
-        )?);
-    }
-    Ok(rows)
-}
-
-/// Direction-agnostic chunk source for LIMIT-bounded index scans.
+/// Direction-agnostic chunk source for index range scans.
 pub(in crate::engine::executor::select) enum AnyRangeCursor {
     Forward(crate::storage::IndexRangeCursor),
     Reverse(crate::storage::IndexRangeReverseCursor),
@@ -3138,7 +2769,7 @@ impl AnyRangeCursor {
     }
 }
 
-pub(super) fn read_plan_table_entries_chunked_limited(
+pub(super) fn read_plan_table_entries_chunked(
     db: &Arc<Database>,
     txn: TxnView,
     table: &PlanTable,
@@ -3148,10 +2779,11 @@ pub(super) fn read_plan_table_entries_chunked_limited(
     reverse: bool,
     filter: &Option<Expr>,
     projection: Option<&[usize]>,
-    max_rows: usize,
+    limit: Option<usize>,
 ) -> Result<Vec<PlanRow>, QueryError> {
     const MAX_CHUNK: usize = 4096;
-    let mut rows = Vec::with_capacity(max_rows.min(64));
+    let max_rows = limit.unwrap_or(usize::MAX);
+    let mut rows = Vec::with_capacity(limit.unwrap_or(0).min(64));
     // Each pull checks heap visibility for every entry it returns. Start
     // near the requested window (an ordered LIMIT 1 used to verify 64 rows)
     // and widen geometrically when invisible or filtered entries fall short.
@@ -3165,16 +2797,17 @@ pub(super) fn read_plan_table_entries_chunked_limited(
             break;
         }
         chunk = chunk.saturating_mul(4).min(MAX_CHUNK);
-        rows.extend(read_plan_table_entries_limited_with_heap(
+        rows.extend(read_plan_table_entries_with_heap_and_bound(
             db,
             txn,
             table,
             index,
             &heap,
             entries,
+            None,
+            limit.map(|_| remaining),
             filter,
             projection,
-            max_rows - rows.len(),
         )?);
     }
     Ok(rows)
@@ -3328,8 +2961,10 @@ pub(in crate::engine::executor::select) fn read_plan_table_entries_chunked_for_p
         index,
         low,
         high,
+        false,
         &filter.cloned(),
         projection,
+        None,
     )
 }
 
@@ -3477,11 +3112,8 @@ pub(super) fn filtered_index_min_max_value(
     } else {
         filter.clone()
     };
-    // Do not split this residual into ICP + heap predicates. A limited ICP
-    // deliberately batches a large MRR window before evaluating heap-only
-    // conjuncts, while an aggregate edge walk must evaluate each small leading
-    // window so it can stop immediately.
-    let rows = read_plan_table_ids_range_chunked_limited(
+    // Keep the aggregate edge walk on its ordered heap predicate path.
+    let rows = read_plan_table_ids_range_chunked(
         db,
         txn,
         table,
@@ -3490,7 +3122,7 @@ pub(super) fn filtered_index_min_max_value(
         high,
         reverse,
         &Some(filter),
-        1,
+        Some(1),
         None,
         false,
     )?;
@@ -5166,6 +4798,24 @@ pub(in crate::engine::executor::select) fn execute_index_in_lookup_ids(
     Ok((row_ids, charge))
 }
 
+/// Preserve the first occurrence of each row across overlapping probes.
+fn ordered_multi_lookup<T>(
+    keys: &[IndexKey],
+    mut lookup: impl FnMut(IndexKey) -> Result<Vec<T>, QueryError>,
+    row_id: impl Fn(&T) -> RowId,
+) -> Result<Vec<T>, QueryError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for key in runtime_ordered_multi_lookup_keys(keys)?.as_ref() {
+        for item in lookup(key.clone())? {
+            if seen.insert(row_id(&item)) {
+                out.push(item);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(in crate::engine::executor::select) fn execute_index_multi_lookup_ids(
     db: &Arc<Database>,
     txn: TxnView,
@@ -5174,22 +4824,17 @@ pub(in crate::engine::executor::select) fn execute_index_multi_lookup_ids(
     keys: &[IndexKey],
     exact: bool,
 ) -> Result<Vec<RowId>, QueryError> {
-    let mut row_ids = Vec::new();
-    let mut seen = HashSet::new();
-    let ordered_keys = runtime_ordered_multi_lookup_keys(keys)?;
-    for key in ordered_keys.as_ref() {
-        let ids = if exact {
-            db.lookup_index_visible(table, index, key.clone(), txn)?
-        } else {
-            db.prefix_index_visible(table, index, key.clone(), txn)?
-        };
-        for row_id in ids {
-            if seen.insert(row_id) {
-                row_ids.push(row_id);
+    ordered_multi_lookup(
+        keys,
+        |key| {
+            if exact {
+                db.lookup_index_visible(table, index, key, txn)
+            } else {
+                db.prefix_index_visible(table, index, key, txn)
             }
-        }
-    }
-    Ok(row_ids)
+        },
+        |id| *id,
+    )
 }
 
 fn append_lookup_row_ids(
@@ -5346,22 +4991,17 @@ pub(in crate::engine::executor::select) fn execute_index_multi_lookup_entries(
     keys: &[IndexKey],
     exact: bool,
 ) -> Result<Vec<(IndexKey, RowId)>, QueryError> {
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    let ordered_keys = runtime_ordered_multi_lookup_keys(keys)?;
-    for key in ordered_keys.as_ref() {
-        let key_entries = if exact {
-            db.lookup_index_entries_visible(table, index, key.clone(), txn)?
-        } else {
-            db.prefix_index_entries_visible(table, index, key.clone(), txn)?
-        };
-        for entry in key_entries {
-            if seen.insert(entry.1) {
-                entries.push(entry);
+    ordered_multi_lookup(
+        keys,
+        |key| {
+            if exact {
+                db.lookup_index_entries_visible(table, index, key, txn)
+            } else {
+                db.prefix_index_entries_visible(table, index, key, txn)
             }
-        }
-    }
-    Ok(entries)
+        },
+        |entry| entry.1,
+    )
 }
 
 /// Return multi-lookup probes in index-key order after resolving prepared
@@ -8476,5 +8116,56 @@ mod spatial_cursor_regression_tests {
             );
             assert_eq!(rows[0].fields[0].value, Value::Int(1));
         }
+    }
+}
+
+#[test]
+fn index_range_icp_stops_after_the_last_surviving_batch() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine =
+        crate::engine::StorageQueryEngine::open_with_storage_config_without_background_workers(
+            dir.path(),
+            crate::engine::executor::tests::memory_test_storage_config(),
+        )
+        .unwrap();
+    engine
+        .execute("CREATE TABLE probes(id INT PRIMARY KEY, k INT, flag INT)")
+        .unwrap();
+    // A standalone index has an empty expression vector, as required by ICP.
+    engine.execute("CREATE INDEX ix ON probes(k,flag)").unwrap();
+    let values = (0..1024)
+        .map(|id| format!("({id},{id},{})", id % 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO probes VALUES {values}"))
+        .unwrap();
+    let db = engine.db_for_tests();
+    let schema = db.snapshot_table_schema("test.probes").unwrap();
+    let table = PlanTable::new(schema.id, schema.clone(), None);
+    let index = schema
+        .indexes
+        .iter()
+        .find(|index| index.name == "ix")
+        .unwrap();
+    let txn = TxnView::read_only(
+        db.visible_scn(),
+        crate::storage::IsolationLevel::ReadCommitted,
+    );
+    let filter = Some(crate::parser::parse_expr_fragment("flag=1").unwrap());
+    let icp = IndexConditionPushdown::try_new(&table, index, None, None, &filter).unwrap();
+    for reverse in [false, true] {
+        let cursor = AnyRangeCursor::open(db, txn, &schema, index, None, None, reverse).unwrap();
+        let mut batches = 0;
+        let mut fetched = 0;
+        read_plan_table_ids_range_icp(db, txn, cursor, &icp, &MrrWorkArea::new(), 1, |chunk| {
+            batches += 1;
+            fetched += chunk.len();
+            // The first batch is rejected by the residual predicate.
+            Ok(usize::from(batches == 1))
+        })
+        .unwrap();
+        assert_eq!(batches, 2);
+        assert!(fetched < 512, "must stop before draining the index");
     }
 }
