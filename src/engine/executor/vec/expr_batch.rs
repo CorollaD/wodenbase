@@ -115,6 +115,14 @@ struct TruthMask {
 }
 
 impl BatchExprProgram {
+    pub(crate) fn single_column_range(&self) -> Option<(usize, BinaryOp, usize)> {
+        let BatchPredicateNode::Leaf { program, .. } = &self.root else {
+            return None;
+        };
+        program.as_column_column_cmp()?;
+        program.leading_column_range()
+    }
+
     pub(crate) fn leading_column_range(&self) -> Option<(usize, BinaryOp, usize)> {
         let mut node = &self.root;
         while let BatchPredicateNode::And(left, _) = node {

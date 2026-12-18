@@ -640,6 +640,24 @@ impl<'a> BatchOperator for ComputeColumnsBatchStream<'a> {
         self.inner.properties()
     }
 
+    fn install_integer_join_key(
+        &mut self,
+        key: IntegerJoinKey,
+        domain: &Arc<crate::engine::executor::select::bloom::ExactIntKeySet>,
+    ) -> bool {
+        let IntegerJoinKey::Column(index) = key else {
+            return false;
+        };
+        if index != self.inner.schema().len() || self.programs.len() != 1 {
+            return false;
+        }
+        let Some((a, op, b)) = self.programs[0].checked_column_sum_or_difference() else {
+            return false;
+        };
+        self.inner
+            .install_integer_join_key(IntegerJoinKey::Arithmetic(a, op, b), domain)
+    }
+
     fn install_runtime_filter(&mut self, filter: crate::planner::RuntimeFilter) -> bool {
         self.inner.install_runtime_filter(filter)
     }

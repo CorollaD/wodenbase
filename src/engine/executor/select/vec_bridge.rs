@@ -26,7 +26,7 @@ use crate::engine::executor::vec::{
     sort as vec_sort,
     stream::{
         BatchOperator, BatchOrdering, BatchPartitioning, BatchProperties, BatchSortKey,
-        MaterializedBatchOperator,
+        IntegerJoinKey, MaterializedBatchOperator,
     },
     topn as vec_topn,
 };
@@ -2791,6 +2791,14 @@ impl BatchOperator for AnalyzedBatchOperator<'_> {
         self.inner.benefits_from_runtime_key_components(keys)
     }
 
+    fn install_integer_join_key(
+        &mut self,
+        key: IntegerJoinKey,
+        domain: &Arc<crate::engine::executor::select::bloom::ExactIntKeySet>,
+    ) -> bool {
+        self.inner.install_integer_join_key(key, domain)
+    }
+
     fn install_runtime_filter(&mut self, mut filter: crate::planner::RuntimeFilter) -> bool {
         // ANALYZE is observational only and must never form an execution
         // boundary. In particular, a parent hash join installs its build-side
@@ -4691,6 +4699,26 @@ struct ProjectColumnsBatchStream<'a> {
 }
 
 impl BatchOperator for ProjectColumnsBatchStream<'_> {
+    fn install_integer_join_key(
+        &mut self,
+        key: IntegerJoinKey,
+        domain: &Arc<crate::engine::executor::select::bloom::ExactIntKeySet>,
+    ) -> bool {
+        let Some(key) = (match key {
+            IntegerJoinKey::Column(index) => {
+                self.columns.get(index).copied().map(IntegerJoinKey::Column)
+            }
+            IntegerJoinKey::Arithmetic(a, op, b) => self
+                .columns
+                .get(a)
+                .zip(self.columns.get(b))
+                .map(|(&a, &b)| IntegerJoinKey::Arithmetic(a, op, b)),
+        }) else {
+            return false;
+        };
+        self.upstream.install_integer_join_key(key, domain)
+    }
+
     fn restrict_output_prefix(&mut self, rows: usize) {
         self.upstream.restrict_output_prefix(rows);
     }

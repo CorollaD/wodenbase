@@ -2507,36 +2507,14 @@ pub(super) fn estimate_index_nlj_operator_cost(
     let table_pages = table_heap_pages_for_cost(&right_table.schema);
     let height = index_cost_height(&right_table.schema, right_index, right_total_rows);
     let unique_exact = right_index.unique && eq_prefix_len >= right_index.columns.len();
-    let per_match = estimate_index_lookup_rows(
-        &right_table.schema,
-        right_index,
-        eq_prefix_len,
-        unique_exact,
-        right_total_rows,
-    );
-    // Same outer-NDV clamp as `estimate_index_nlj_rows`: matched-rows
-    // here must agree with the operator's output-row estimate, or the
-    // cost and cardinality drift apart on sampled-NDV bias.
-    let per_match = clamp_index_lookup_rows_with_outer_ndv(
-        per_match,
+    let per_match = index_nlj_matches_per_probe(
         left,
         right_table,
         right_index,
+        eq_prefix_len,
         condition,
-        right_total_rows,
-    );
-    let per_match =
-        dense_filtered_domain_rows_for_inlj(left, right_table, right_index, condition, left_rows)
-            .map(|rows| (rows / left_rows.max(1.0)).max(per_match))
-            .unwrap_or(per_match);
-    let per_match = (per_match
-        * index_nlj_dependent_range_fraction(
-            left,
-            right_table,
-            right_index,
-            eq_prefix_len,
-            condition,
-        ))
+        left_rows,
+    )
     .max(1.0);
     let probe_keys = estimate_index_nlj_probe_keys(
         left,
@@ -3465,7 +3443,49 @@ pub(super) fn estimate_index_nlj_rows(
         };
         return (left_rows * kept_rate).max(1.0);
     }
+    let rows_per_lookup = index_nlj_matches_per_probe(
+        left,
+        right_table,
+        right_index,
+        eq_prefix_len,
+        condition,
+        left_rows,
+    );
+    let matched = (left_rows * rows_per_lookup).max(1.0);
+    // A LEFT join emits every outer (preserved) row at least once, even
+    // when the inner index lookup is selective enough that
+    // `rows_per_lookup < 1`. Floor the estimate at `left_rows` so the
+    // outer-join output never collapses below its preserved side — mirrors
+    // the hash-join path. Inner joins keep the raw matched estimate.
+    if matches!(join_type, JoinType::Left) {
+        matched.max(left_rows)
+    } else {
+        matched
+    }
+}
+
+/// Keep probe cost and output cardinality on the same fanout estimate.
+fn index_nlj_matches_per_probe(
+    left: &PhysicalPlan,
+    right_table: &PlanTable,
+    right_index: &IndexSchema,
+    eq_prefix_len: usize,
+    condition: Option<&Expr>,
+    left_rows: f64,
+) -> f64 {
     let right_total_rows = right_table.schema.stats.row_count.max(1) as f64;
+    // A leading range has no equality prefix. Its population is the whole
+    // index, not the fallback estimate for a key with unknown cardinality.
+    let fraction = index_nlj_dependent_range_fraction(
+        left,
+        right_table,
+        right_index,
+        eq_prefix_len,
+        condition,
+    );
+    if eq_prefix_len == 0 {
+        return right_total_rows * fraction;
+    }
     let rows_per_lookup = estimate_index_lookup_rows(
         &right_table.schema,
         right_index,
@@ -3485,25 +3505,7 @@ pub(super) fn estimate_index_nlj_rows(
         dense_filtered_domain_rows_for_inlj(left, right_table, right_index, condition, left_rows)
             .map(|rows| (rows / left_rows.max(1.0)).max(rows_per_lookup))
             .unwrap_or(rows_per_lookup);
-    let rows_per_lookup = rows_per_lookup
-        * index_nlj_dependent_range_fraction(
-            left,
-            right_table,
-            right_index,
-            eq_prefix_len,
-            condition,
-        );
-    let matched = (left_rows * rows_per_lookup).max(1.0);
-    // A LEFT join emits every outer (preserved) row at least once, even
-    // when the inner index lookup is selective enough that
-    // `rows_per_lookup < 1`. Floor the estimate at `left_rows` so the
-    // outer-join output never collapses below its preserved side — mirrors
-    // the hash-join path. Inner joins keep the raw matched estimate.
-    if matches!(join_type, JoinType::Left) {
-        matched.max(left_rows)
-    } else {
-        matched
-    }
+    rows_per_lookup * fraction
 }
 
 /// PG-style semi/anti selectivity for the INLJ shape. Estimates the

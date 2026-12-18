@@ -1639,6 +1639,32 @@ impl ExprProgram {
         Some((*index, *collation_id))
     }
 
+    /// Expose only the bound, checked signed operation. Neither implicit
+    /// coercions nor nested expressions can be moved across the join.
+    pub(crate) fn checked_column_sum_or_difference(&self) -> Option<(usize, BinaryOp, usize)> {
+        let ExprNode::Binary {
+            left,
+            op,
+            right,
+            semantics,
+            ..
+        } = &self.root
+        else {
+            return None;
+        };
+        match (&**left, &**right) {
+            (ExprNode::Column(a), ExprNode::Column(b))
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                    && semantics.checked_integer_tree()
+                    && !semantics.unsigned_operands
+                    && !semantics.unsigned_subtraction =>
+            {
+                Some((*a, *op, *b))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_batch_numeric_expr(&self) -> Option<CompiledNumericExpr> {
         fn lower(node: &ExprNode) -> Option<CompiledNumericExpr> {
             match node {
