@@ -2430,6 +2430,32 @@ fn mrr_bounds_cache_allocates_only_after_scalar_insert_and_keeps_policy() {
 /// After inlining, the common shape allocates nothing; overflowing multi-value keys still fall back to the heap.
 pub(super) type LeftIndexList = smallvec::SmallVec<[usize; 1]>;
 
+/// Compile once against the batch schema. NULL keys have no matches, but
+/// retain the original row ordinals for outer and anti join output.
+fn prepare_inlj_keys(
+    plan: &IndexLookupPlan,
+    left_rows: &[PlanRow],
+) -> Result<(Vec<IndexKey>, Vec<LeftIndexList>), QueryError> {
+    use crate::engine::executor::select::eval::{input_schema_for_plan_row, CompiledPlanExpr};
+
+    let Some(first) = left_rows.first() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let schema = input_schema_for_plan_row(first);
+    let compiled: Vec<_> = plan
+        .eq_exprs
+        .iter()
+        .map(|expr| CompiledPlanExpr::compile_once(expr, &schema))
+        .collect();
+    let mut keyed = Vec::with_capacity(left_rows.len());
+    for (idx, row) in left_rows.iter().enumerate() {
+        if let Some(key) = build_eq_prefix_from_plan_compiled(plan, Some(&compiled), row)? {
+            keyed.push((key, idx));
+        }
+    }
+    Ok(group_sorted_inlj_keys(keyed))
+}
+
 /// Build the sorted, distinct probe-key array and its parallel outer-row
 /// adjacency lists in one pass over a sorted `(key, left-row)` vector.
 ///
@@ -2510,33 +2536,8 @@ pub(super) fn execute_batched_inlj_covering(
     _right_runtime_filters: &[RuntimeFilter],
 ) -> Result<Vec<PlanRow>, QueryError> {
     let index_handle = db.cached_index_handle(right_table.schema.id, &right_index.name)?;
-    // Covering scans project values straight out of the index entry,
-    // so the materialised `IndexKey` per match is still required.
-    // eq prefix expressions are compiled once per batch (same as the non-covering path),
-    // replacing the per-row legacy name-based resolution.
-    let compiled_eq_exprs: Option<Vec<crate::engine::executor::select::eval::CompiledPlanExpr>> =
-        left_rows.first().map(|first_row| {
-            let schema =
-                crate::engine::executor::select::eval::input_schema_for_plan_row(first_row);
-            plan.eq_exprs
-                .iter()
-                .map(|expr| {
-                    crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(
-                        expr, &schema,
-                    )
-                })
-                .collect()
-        });
-    let mut keyed_left = Vec::with_capacity(left_rows.len());
-    for (idx, left_row) in left_rows.iter().enumerate() {
-        let Some(key) =
-            build_eq_prefix_from_plan_compiled(plan, compiled_eq_exprs.as_deref(), left_row)?
-        else {
-            continue;
-        };
-        keyed_left.push((key, idx));
-    }
-    if keyed_left.is_empty() {
+    let (mut lookup_keys, mut left_for_key) = prepare_inlj_keys(plan, left_rows)?;
+    if lookup_keys.is_empty() {
         return Ok(unmatched_batched_inlj_rows(
             left_rows,
             right_table,
@@ -2544,11 +2545,6 @@ pub(super) fn execute_batched_inlj_covering(
             right_projected_columns,
         ));
     }
-    // The B-tree router requires sorted keys. Sort `(key, outer-row)` once and
-    // build the parallel adjacency lists directly instead of building a hash
-    // table, cloning all of its keys into a second vector, and sorting again.
-    // This is the same representation used by the non-covering batch path.
-    let (mut lookup_keys, mut left_for_key) = group_sorted_inlj_keys(keyed_left);
     let eq_len = plan.eq_exprs.len();
     let semi_or_anti = matches!(
         join_type,
@@ -4128,35 +4124,14 @@ pub(super) fn execute_fused_semi_anti_inlj(
         ));
     }
 
-    let compiled_eq_exprs: Vec<crate::engine::executor::select::eval::CompiledPlanExpr> = {
-        let schema =
-            crate::engine::executor::select::eval::input_schema_for_plan_row(&left_rows[0]);
-        plan.eq_exprs
-            .iter()
-            .map(|expr| {
-                crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(expr, &schema)
-            })
-            .collect()
-    };
-
-    // Group left rows by key (same as the unfused batched path).
-    let mut keyed_left = Vec::with_capacity(left_rows.len());
-    for (idx, left_row) in left_rows.iter().enumerate() {
-        let Some(key) =
-            build_eq_prefix_from_plan_compiled(plan, Some(&compiled_eq_exprs), left_row)?
-        else {
-            continue;
-        };
-        keyed_left.push((key, idx));
-    }
-    if keyed_left.is_empty() {
+    let (lookup_keys, left_for_key) = prepare_inlj_keys(plan, left_rows)?;
+    if lookup_keys.is_empty() {
         return Ok(unmatched_fused_semi_anti_inlj_rows(
             left_rows,
             inner_join_type,
             outer_join_type,
         ));
     }
-    let (lookup_keys, left_for_key) = group_sorted_inlj_keys(keyed_left);
     let mut left_to_key = vec![usize::MAX; left_rows.len()];
     for (key_idx, left_indices) in left_for_key.iter().enumerate() {
         for &left_idx in left_indices {
@@ -4550,38 +4525,8 @@ pub(super) fn execute_batched_inlj_noncovering(
     right_runtime_filters: &[RuntimeFilter],
     force_serial_filter: bool,
 ) -> Result<Vec<PlanRow>, QueryError> {
-    // Pre-compile the equality-prefix expressions once per batch. The
-    // legacy `eval_plan_expr` path resolves identifiers via a per-row
-    // `FieldLookup` hash lookup; for the Q3-shape INLJ that's ~728K
-    // `o_orderkey` lookups in the key-builder loop alone. Pre-compiling
-    // against the first left row's schema collapses each per-row eval
-    // to either an `Option<&Value>` borrow (simple field ref — the
-    // common case for INLJ join keys) or a single `ExprNode::eval`
-    // call.
-    let compiled_eq_exprs: Option<Vec<crate::engine::executor::select::eval::CompiledPlanExpr>> =
-        left_rows.first().map(|first_row| {
-            let schema =
-                crate::engine::executor::select::eval::input_schema_for_plan_row(first_row);
-            plan.eq_exprs
-                .iter()
-                .map(|expr| {
-                    crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(
-                        expr, &schema,
-                    )
-                })
-                .collect()
-        });
-
-    let mut keyed_left = Vec::with_capacity(left_rows.len());
-    for (idx, left_row) in left_rows.iter().enumerate() {
-        let Some(key) =
-            build_eq_prefix_from_plan_compiled(plan, compiled_eq_exprs.as_deref(), left_row)?
-        else {
-            continue;
-        };
-        keyed_left.push((key, idx));
-    }
-    if keyed_left.is_empty() {
+    let (mut lookup_keys, mut left_for_key) = prepare_inlj_keys(plan, left_rows)?;
+    if lookup_keys.is_empty() {
         return Ok(unmatched_batched_inlj_rows(
             left_rows,
             right_table,
@@ -4589,7 +4534,6 @@ pub(super) fn execute_batched_inlj_noncovering(
             right_projected_columns,
         ));
     }
-    let (mut lookup_keys, mut left_for_key) = group_sorted_inlj_keys(keyed_left);
     let index_handle = db.cached_index_handle(right_table.schema.id, &right_index.name)?;
 
     // INLJ probe-side bloom (P0-B): same idea as the covering path. After the bloom

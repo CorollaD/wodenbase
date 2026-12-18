@@ -143,6 +143,30 @@ pub enum ControlledMemoryCategory {
     PerformanceSchema,
 }
 
+impl ControlledMemoryCategory {
+    /// Whether statement diagnostics count these bytes as controlled.
+    /// Long-lived caches and process-wide buffers use only global instruments.
+    fn statement_controlled(self) -> Option<bool> {
+        match self {
+            Self::Executor
+            | Self::StorageScratch
+            | Self::ParserTransient
+            | Self::PartitionDmlBatch
+            | Self::PartitionDdl => Some(true),
+            Self::DdlCopy | Self::ProtocolTransient => Some(false),
+            Self::BufferRaw
+            | Self::DerivedCache
+            | Self::SystemMetadata
+            | Self::PartitionStats
+            | Self::TemporalHistory
+            | Self::PerformanceSchema
+            | Self::DdlOnlineLog
+            | Self::BinlogTransient
+            | Self::NativeReplicationTransient => None,
+        }
+    }
+}
+
 // Mixed reads and writes update different categories. Keep the busiest
 // counters off each other's cache lines and away from read-mostly limits.
 static CONTROLLED_MEMORY_USED: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
@@ -1281,33 +1305,9 @@ impl ControlledMemoryCharge {
         if bytes != 0 {
             record_owner_start(category);
         }
-        let controlled = matches!(
-            category,
-            ControlledMemoryCategory::Executor
-                | ControlledMemoryCategory::StorageScratch
-                | ControlledMemoryCategory::ParserTransient
-                | ControlledMemoryCategory::PartitionDmlBatch
-                | ControlledMemoryCategory::PartitionDdl
-        );
-        // Process-wide caches and raw pages outlive their allocating query.
-        // Keep their existing global memory instruments; do not pin a query's
-        // diagnostic allocation through a long-lived cache's weak references.
-        let observation = if matches!(
-            category,
-            ControlledMemoryCategory::BufferRaw
-                | ControlledMemoryCategory::DerivedCache
-                | ControlledMemoryCategory::SystemMetadata
-                | ControlledMemoryCategory::PartitionStats
-                | ControlledMemoryCategory::TemporalHistory
-                | ControlledMemoryCategory::PerformanceSchema
-                | ControlledMemoryCategory::DdlOnlineLog
-                | ControlledMemoryCategory::BinlogTransient
-                | ControlledMemoryCategory::NativeReplicationTransient
-        ) {
-            None
-        } else {
+        let observation = category.statement_controlled().and_then(|controlled| {
             crate::engine::perf_events::StatementMemoryObserver::capture(bytes, controlled)
-        };
+        });
         Self {
             category,
             bytes,
@@ -1431,29 +1431,15 @@ impl ControlledMemoryCharge {
             return Ok(());
         }
         charge_controlled(self.category, extra)?;
+        self.record_growth(extra);
+        Ok(())
+    }
+
+    fn record_growth(&mut self, extra: usize) {
         if self.bytes == 0 {
             record_owner_start(self.category);
         }
-        if !matches!(
-            self.category,
-            ControlledMemoryCategory::BufferRaw
-                | ControlledMemoryCategory::DerivedCache
-                | ControlledMemoryCategory::SystemMetadata
-                | ControlledMemoryCategory::PartitionStats
-                | ControlledMemoryCategory::TemporalHistory
-                | ControlledMemoryCategory::PerformanceSchema
-                | ControlledMemoryCategory::DdlOnlineLog
-                | ControlledMemoryCategory::BinlogTransient
-                | ControlledMemoryCategory::NativeReplicationTransient
-        ) {
-            let controlled = matches!(
-                self.category,
-                ControlledMemoryCategory::Executor
-                    | ControlledMemoryCategory::StorageScratch
-                    | ControlledMemoryCategory::ParserTransient
-                    | ControlledMemoryCategory::PartitionDmlBatch
-                    | ControlledMemoryCategory::PartitionDdl
-            );
+        if let Some(controlled) = self.category.statement_controlled() {
             crate::engine::perf_events::StatementMemoryObserver::grow(
                 &mut self.observation,
                 extra,
@@ -1461,7 +1447,6 @@ impl ControlledMemoryCharge {
             );
         }
         self.bytes = self.bytes.saturating_add(extra);
-        Ok(())
     }
 
     /// Transfer ownership without releasing/reacquiring global admission.
@@ -1518,36 +1503,7 @@ impl ControlledMemoryCharge {
         if charge_controlled_impl(self.category, extra, false, false).is_err() {
             return false;
         }
-        if self.bytes == 0 {
-            record_owner_start(self.category);
-        }
-        if !matches!(
-            self.category,
-            ControlledMemoryCategory::BufferRaw
-                | ControlledMemoryCategory::DerivedCache
-                | ControlledMemoryCategory::SystemMetadata
-                | ControlledMemoryCategory::PartitionStats
-                | ControlledMemoryCategory::TemporalHistory
-                | ControlledMemoryCategory::PerformanceSchema
-                | ControlledMemoryCategory::DdlOnlineLog
-                | ControlledMemoryCategory::BinlogTransient
-                | ControlledMemoryCategory::NativeReplicationTransient
-        ) {
-            let controlled = matches!(
-                self.category,
-                ControlledMemoryCategory::Executor
-                    | ControlledMemoryCategory::StorageScratch
-                    | ControlledMemoryCategory::ParserTransient
-                    | ControlledMemoryCategory::PartitionDmlBatch
-                    | ControlledMemoryCategory::PartitionDdl
-            );
-            crate::engine::perf_events::StatementMemoryObserver::grow(
-                &mut self.observation,
-                extra,
-                controlled,
-            );
-        }
-        self.bytes = self.bytes.saturating_add(extra);
+        self.record_growth(extra);
         true
     }
 }
@@ -4498,6 +4454,26 @@ mod spill_capacity_overlap_tests {
 #[cfg(test)]
 mod memory_review_1213 {
     use super::*;
+
+    #[test]
+    fn statement_memory_tracks_initial_and_grown_charges_by_category() {
+        use crate::engine::perf_events::{self, WorkField};
+        use ControlledMemoryCategory::{DdlOnlineLog, Executor, ProtocolTransient};
+
+        perf_events::start_statement_rows_examined();
+        let mut controlled = ControlledMemoryCharge::try_new(Executor, 0).unwrap();
+        controlled.try_grow_recoverable(11).unwrap();
+        assert!(controlled.try_grow_optional(13));
+        let mut protocol = ControlledMemoryCharge::try_new(ProtocolTransient, 17).unwrap();
+        assert!(protocol.try_grow_optional(19));
+        let mut global = ControlledMemoryCharge::try_new(DdlOnlineLog, 23).unwrap();
+        global.try_grow_recoverable(29).unwrap();
+        let work = perf_events::take_statement_work();
+        perf_events::clear_statement_rows_examined();
+        assert_eq!(work.get(WorkField::MaxControlledMemory), 24);
+        assert_eq!(work.get(WorkField::MaxTotalMemory), 60);
+        assert_eq!(work.get(WorkField::MemoryAllocated), 60);
+    }
 
     #[test]
     fn balanced_bytes_and_counts_after_grow() {

@@ -43,6 +43,45 @@ pub(crate) fn equality_fixes_order_value(
     }
     super::index_in_lookup_preserves_comparison(target, std::slice::from_ref(value))
 }
+
+/// Match the remaining index order after removing columns fixed by equality.
+/// Callers resolve ORDER BY expressions and filter constants in their own scope.
+pub(crate) fn covers_order_by<'a>(
+    table: &TableSchema,
+    index: &IndexSchema,
+    mut equalities: HashMap<String, ConstraintValue>,
+    order_columns: impl Iterator<Item = Option<&'a str>>,
+) -> bool {
+    equalities.retain(|column, value| equality_fixes_order_value(table, column, value));
+    let mut remaining = index
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !equalities.contains_key(&normalize_expr_column(name)));
+    for column in order_columns {
+        let Some(column) = column else {
+            return false;
+        };
+        let column = normalize_expr_column(column);
+        if equalities.contains_key(&column) {
+            continue;
+        }
+        let Some((pos, name)) = remaining.next() else {
+            return false;
+        };
+        if !name.eq_ignore_ascii_case(&column)
+            || index.column_prefix_len(pos).is_some()
+            || !table
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&column))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a known operand stays in DECIMAL's exact comparison domain.
 /// None denotes an unbound template parameter, not proof of a safe key.
 pub(super) fn exact_decimal_comparison(
