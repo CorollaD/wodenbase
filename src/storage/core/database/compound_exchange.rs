@@ -288,7 +288,7 @@ impl Database {
         strict: bool,
         warnings: &mut Vec<crate::engine::api::SqlWarning>,
         deadline: Option<Instant>,
-    ) -> Result<BTreeSet<u64>, QueryError> {
+    ) -> Result<(BTreeSet<u64>, usize), QueryError> {
         let snapshot = StorageReadSnapshot::new(self);
         let outputs = jobs[0]
             .compound_outputs
@@ -327,6 +327,7 @@ impl Database {
                 }
             }
         }
+        let mut indexes = CopyReplayIndexes::new(&jobs[0], deadline);
         for (origin, batch) in ready.iter().enumerate() {
             for (storage, row_id) in &batch.rows {
                 Self::check_alter_copy_cancelled(&jobs[0])?;
@@ -357,6 +358,7 @@ impl Database {
                     txn,
                     values,
                     true,
+                    &mut indexes,
                     destination,
                 )?;
                 maps.get_mut(storage)
@@ -366,10 +368,12 @@ impl Database {
                 dirty.insert(destination);
             }
         }
+        indexes.flush(self, txn.txn_id)?;
+        check_online_copy_deadline(deadline)?;
         for job in jobs {
             Self::set_alter_copy_job_replay_watermark(job, snapshot.txn.snapshot_scn);
         }
-        Ok(dirty)
+        Ok((dirty, ready.iter().map(|batch| batch.deferred).sum()))
     }
 
     fn run_compound_exchange_generations(
@@ -655,6 +659,9 @@ impl Database {
             Self::set_alter_copy_job_state(&job, "CATCH_UP");
             let mut _held = None;
             let mut drains = Vec::new();
+            // A captured row can move between outputs. Use the most
+            // expensive target until replay resolves its destination.
+            let tail_target = targets.iter().map(online_copy_tail_target).min().unwrap_or(0);
             for attempt in 0..=ONLINE_COPY_WRITABLE_PASSES {
                 for capture in &jobs {
                     Self::check_alter_copy_cancelled(capture)?;
@@ -668,7 +675,7 @@ impl Database {
                     None
                 };
                 job.changes.catch_up_passes.fetch_add(1, Ordering::Relaxed);
-                self.replay_compound_generations(
+                let (replayed, deferred) = self.replay_compound_generations(
                     &sources,
                     &targets,
                     &jobs,
@@ -680,15 +687,10 @@ impl Database {
                     &mut warnings,
                     None,
                 )?;
+                let retry = (attempt != 0).then_some(&replayed);
                 for target in &targets {
                     for storage in target.storage_ids() {
-                        let mut leaf = target.clone();
-                        leaf.id = storage;
-                        self.flush_online_copy_shadow(&leaf)?;
-                        self.flush_online_copy_vectors(target, storage)?;
-                        if let Some(guard) = &mut sync_guard {
-                            guard.retain_storage(target, storage)?;
-                        }
+                        self.prepare_copy_leaf(target, storage, sync_guard.as_mut(), retry)?;
                     }
                     for index in target.iter_public_indexes().filter(|i| i.is_global()) {
                         self.with_index_read(target.id, &index.name, |f| f.flush())?;
@@ -699,6 +701,11 @@ impl Database {
                                 &index.name,
                             ))?;
                         }
+                    }
+                }
+                if retry.is_some() && !replayed.is_empty() {
+                    if let Some(guard) = &sync_guard {
+                        guard.sync_retained_files()?;
                     }
                 }
                 for map in maps.values_mut() {
@@ -724,22 +731,20 @@ impl Database {
                         hook.pause();
                     }
                 }
-                if drain.is_none()
-                    && jobs.iter().map(|j| j.changes.len()).sum::<usize>() > ONLINE_COPY_MAX_FINAL_ENTRIES
-                {
+                let pending = jobs.iter().map(|j| j.changes.len()).sum::<usize>();
+                if drain.is_none() && online_copy_needs_catch_up(pending, deferred, tail_target) {
                     continue;
                 }
                 self.constraint_barrier(&names, owner, MdlLockType::Exclusive, false)?;
                 let held = drain.unwrap_or_else(|| OnlineCopyHoldTimer(Instant::now()));
                 self.try_online_index_data_barrier(txn.txn_id, &lock_ids)?;
                 let tail = jobs.iter().map(|j| j.changes.len()).sum::<usize>();
-                if tail <= ONLINE_COPY_MAX_FINAL_ENTRIES
-                    && certification.as_ref().is_none_or(|c| c.stable(&job))
-                {
+                let certified = certification.as_ref().is_none_or(|c| c.stable(&job));
+                if certified && online_copy_tail_fits(tail, tail_target, attempt == ONLINE_COPY_WRITABLE_PASSES) {
                     if let Some(c) = certification {
                         c.result?;
                     }
-                    let dirty = self.replay_compound_generations(
+                    let (dirty, _) = self.replay_compound_generations(
                         &sources,
                         &targets,
                         &jobs,
@@ -782,7 +787,7 @@ impl Database {
                         "compound EXCHANGE inputs changed during write exclusion",
                     ));
                 }
-                if drains.is_empty() {
+                if drains.is_empty() && (!certified || tail > ONLINE_COPY_MAX_FINAL_ENTRIES) {
                     for source in &sources {
                         drains.push(self.retain_online_reader_drain(source, owner)?);
                     }

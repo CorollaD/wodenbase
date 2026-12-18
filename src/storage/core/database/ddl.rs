@@ -9572,6 +9572,7 @@ impl Database {
                     .iter()
                     .any(IndexSchema::is_fulltext)
                     .then_some(&candidate);
+                let tail_target = online_copy_tail_target(&shadow_table);
                 for attempt in 0..=ONLINE_COPY_WRITABLE_PASSES {
                     Self::check_alter_copy_cancelled(&job)?;
                     // Drain a persistent backlog with readers still admitted.
@@ -9584,7 +9585,7 @@ impl Database {
                     } else {
                         None
                     };
-                    self.replay_online_copy_rows(
+                    let deferred = self.replay_online_copy_rows(
                         &old_table,
                         &shadow_table,
                         statistics,
@@ -9595,7 +9596,15 @@ impl Database {
                         &mut warnings,
                         None,
                     )?;
-                    self.flush_online_copy_shadow(&shadow_table)?;
+                    // Retries write the same private files. Group their
+                    // durability barrier after binding any newly created
+                    // LOBs, before certification and exclusive admission.
+                    let retry_sync = attempt != 0 && prepared_files.is_some() && sync_guard.is_some();
+                    if retry_sync {
+                        self.flush_copy_pages_without_sync(&shadow_table)?;
+                    } else {
+                        self.flush_online_copy_shadow(&shadow_table)?;
+                    }
                     self.flush_online_copy_shadow(&old_table)?;
                     if let (Some(files), Some(guard)) = (&mut prepared_files, &mut sync_guard) {
                         files.prepare(self, guard)?;
@@ -9607,6 +9616,9 @@ impl Database {
                             for path in self.owned_vector_files(&shadow_table, index, shadow_id)? {
                                 guard.retain_file(&path)?;
                             }
+                        }
+                        if retry_sync {
+                            guard.sync_retained_files()?;
                         }
                     }
                     let certification = self.certify_compound_foreign_keys(
@@ -9624,7 +9636,7 @@ impl Database {
                         }
                     }
                     mapping.prepare_final_tail()?;
-                    if drain.is_none() && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
+                    if drain.is_none() && online_copy_needs_catch_up(job.changes.len(), deferred, tail_target) {
                         continue;
                     }
                     let barrier_started = Instant::now();
@@ -9640,7 +9652,9 @@ impl Database {
                     self.try_online_index_data_barrier(ddl_txn_id, &cohort_ids)?;
                     let tail = job.changes.len();
                     let certified = certification.as_ref().is_none_or(|c| c.stable(&job));
-                    if certified && tail <= ONLINE_COPY_MAX_FINAL_ENTRIES {
+                    // Recheck after admission: an in-flight writer may have
+                    // committed an entire batch while we waited for X.
+                    if certified && online_copy_tail_fits(tail, tail_target, attempt == ONLINE_COPY_WRITABLE_PASSES) {
                         if let Some(certification) = certification {
                             certification.result?;
                         }

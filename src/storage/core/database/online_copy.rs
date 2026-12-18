@@ -9,6 +9,38 @@ const ONLINE_COPY_MAX_FINAL_ENTRIES: usize = 100_000;
 const ONLINE_COPY_MAX_FINAL_MIB: usize = 16;
 const ONLINE_COPY_WRITABLE_PASSES: usize = 3;
 
+// Scheduling hint only. A row with postings, R-tree updates or graph
+// maintenance can cost many ordinary index writes. Prefer a writable pass
+// over doing a large batch of that work while excluding readers. The hard
+// entry, byte and time limits still apply independently at publication.
+fn online_copy_tail_target(table: &TableSchema) -> usize {
+    const WORK_UNITS: usize = 8 * 1024;
+    let expensive = table.indexes.iter().filter(|index| {
+        index.is_fulltext() || index.is_spatial() || index.is_vector()
+            || index.has_multi_valued_parts()
+    }).count();
+    // Ordinary scalar B-trees have no fan-out or specialized maintenance
+    // to amortize another catch-up and file barrier. Keep their old policy.
+    if expensive == 0 {
+        return ONLINE_COPY_MAX_FINAL_ENTRIES;
+    }
+    // One unit per heap or scalar index and eight per expensive index.
+    let weight = 1 + table.indexes.len() + 7 * expensive;
+    (WORK_UNITS / weight).max(1)
+}
+
+// Invisible versions have been put back into the capture queue. Replaying
+// the same uncommitted transaction repeatedly cannot advance the watermark.
+// Wait for the normal admission barrier instead, then recheck the entire
+// queue under X. The hard cap always counts even these deferred entries.
+fn online_copy_needs_catch_up(entries: usize, deferred: usize, target: usize) -> bool {
+    entries > ONLINE_COPY_MAX_FINAL_ENTRIES || entries.saturating_sub(deferred) > target
+}
+
+fn online_copy_tail_fits(entries: usize, target: usize, draining: bool) -> bool {
+    entries <= ONLINE_COPY_MAX_FINAL_ENTRIES && (draining || entries <= target)
+}
+
 struct OnlineCopyHoldTimer(Instant);
 impl Drop for OnlineCopyHoldTimer {
     fn drop(&mut self) {
@@ -588,6 +620,7 @@ impl Database {
             count.saturating_mul(std::mem::size_of::<(u64, RowId)>()),
         )?;
         let mut ready = Vec::with_capacity(count);
+        let mut deferred = 0;
         for batch in batches {
             batch.visit(|(txn_id, storage_id, row)| {
                 let status = self.slot_status_cache.lookup(txn_id).or_else(|| {
@@ -603,6 +636,7 @@ impl Database {
                     ready.push((storage_id, row));
                 } else {
                     job.changes.record(txn_id, storage_id, [row])?;
+                    deferred += 1;
                 }
                 Ok(())
             })?;
@@ -610,11 +644,13 @@ impl Database {
         ready.sort_unstable();
         ready.dedup();
         Ok(OnlineCopyReadyRows {
+            deferred,
             rows: ready,
             _charge: charge,
         })
     }
 
+    // Return the number of deferred log records for the next admission check.
     fn replay_online_copy_rows(
         &self,
         source: &TableSchema,
@@ -667,6 +703,7 @@ impl Database {
                 }
             }
         }
+        let mut indexes = CopyReplayIndexes::new(job, deadline);
         for (storage_id, source_id) in rows.rows {
             Self::check_alter_copy_cancelled(job)?;
             check_online_copy_deadline(deadline)?;
@@ -686,13 +723,14 @@ impl Database {
                 auto_values.remove(&(storage_id, source_id)),
             )?;
             check_online_copy_tail_value(&values, deadline, &mut tail_bytes)?;
-            let location = self.insert_online_copy_value(shadow, statistics, ddl_txn, values, false)?;
+            let location = self.insert_online_copy_value(shadow, statistics, ddl_txn, values, false, &mut indexes)?;
             mapping.insert(source_id, location)?;
         }
+        indexes.flush(self, ddl_txn.txn_id)?;
         check_online_copy_deadline(deadline)?;
         Self::set_alter_copy_job_replay_watermark(job, read.snapshot_scn);
         job.progress.lock().unwrap_or_else(|p| p.into_inner()).replayed_rows += count as u64;
-        Ok(count)
+        Ok(rows.deferred)
     }
 
     fn insert_online_copy_batch(
@@ -710,6 +748,34 @@ impl Database {
         self.with_heap_read(storage_id, |heap| {
             heap.insert_mvcc_batch(txn_id, headers, rows, &external)
         })
+    }
+
+    // Initial preparation flushes all leaves. A subsequent pass can use
+    // the exact write set from replay. The caller synchronizes retained
+    // handles together before certification, still outside exclusive MDL.
+    fn prepare_copy_leaf(
+        &self,
+        target: &TableSchema,
+        storage: u64,
+        guard: Option<&mut CopyPublicationGuard<'_>>,
+        retry: Option<&BTreeSet<u64>>,
+    ) -> Result<(), QueryError> {
+        let mut guard = guard;
+        if let (Some(guard), Some(dirty)) = (guard.as_deref_mut(), retry) {
+            if dirty.contains(&storage) {
+                self.flush_copy_storage_pages_without_sync(target, storage)?;
+                guard.retain_storage(target, storage)?;
+            }
+        } else {
+            let mut leaf = target.clone();
+            leaf.id = storage;
+            self.flush_online_copy_shadow(&leaf)?;
+            self.flush_online_copy_vectors(target, storage)?;
+            if let Some(guard) = guard {
+                guard.retain_storage(target, storage)?;
+            }
+        }
+        Ok(())
     }
 
     fn flush_online_copy_shadow(&self, shadow: &TableSchema) -> Result<(), QueryError> {
@@ -952,6 +1018,130 @@ mod online_copy_mapping_tests {
     }
 }
 
+// Only non-unique local indexes on private COPY generations can be
+// deferred. Keep uniqueness checks and all row/locator changes in order.
+// One batch belongs to one physical leaf and one replay snapshot.
+struct CopyIndexBatch<'a> {
+    target: &'a TableSchema,
+    statistics: Option<&'a TableSchema>,
+    storage_id: u64,
+    documents: Vec<Vec<Value>>,
+    postings: FulltextWriteBatch,
+    entries: BTreeMap<usize, Vec<(IndexKey, RowId)>>,
+    charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+struct CopyReplayIndexes<'a> {
+    job: &'a AlterCopyJob,
+    before_exclusive: bool,
+    pending: Option<CopyIndexBatch<'a>>,
+}
+
+impl<'a> CopyReplayIndexes<'a> {
+    fn new(job: &'a AlterCopyJob, deadline: Option<Instant>) -> Self {
+        Self {
+            job,
+            before_exclusive: deadline.is_none(),
+            pending: None,
+        }
+    }
+
+    fn flush(&mut self, db: &Database, txn_id: u64) -> Result<(), QueryError> {
+        let Some(batch) = self.pending.take() else {
+            return Ok(());
+        };
+        Database::check_alter_copy_cancelled(self.job)?;
+        if let Some(table) = batch.statistics {
+            db.maintain_fulltext_batch(
+                batch.postings,
+                txn_id,
+                table,
+                if table.is_partitioned() {
+                    batch.storage_id
+                } else {
+                    table.id
+                },
+                batch
+                    .documents
+                    .iter()
+                    .map(|row| (None, Some(row.as_slice()))),
+            )?;
+        }
+        for (pos, entries) in batch.entries {
+            Database::check_alter_copy_cancelled(self.job)?;
+            db.insert_index_batch_deferred_at(
+                txn_id,
+                batch.storage_id,
+                &batch.target.indexes[pos],
+                entries,
+            )?;
+        }
+        Ok(())
+    }
+
+    // Reserve the retained row and key payloads before moving them into
+    // the batch. A large document or memory pressure uses scalar replay.
+    fn admit(
+        &mut self,
+        db: &Database,
+        txn_id: u64,
+        target: &'a TableSchema,
+        statistics: Option<&'a TableSchema>,
+        storage_id: u64,
+        values: &Vec<Value>,
+        indexes: &[(usize, Vec<IndexKey>)],
+    ) -> Result<bool, QueryError> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        const MAX_BYTES: usize = 1024 * 1024;
+        const MAX_ROWS: usize = 128;
+        let mut bytes = values
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Value>());
+        for value in values {
+            bytes = bytes.saturating_add(value.heap_capacity());
+        }
+        // Allow for geometric Vec growth, inline tuples and map nodes.
+        bytes = bytes.saturating_add(4 * std::mem::size_of::<Vec<Value>>());
+        for (_, keys) in indexes {
+            let slots = keys.len().max(2).saturating_mul(2);
+            bytes = bytes
+                .saturating_add(128)
+                .saturating_add(slots.saturating_mul(std::mem::size_of::<(IndexKey, RowId)>()));
+            for key in keys {
+                bytes = bytes.saturating_add(key.heap_capacity_bytes());
+            }
+        }
+        if let Some(batch) = &mut self.pending {
+            if batch.storage_id == storage_id
+                && std::ptr::eq(batch.target, target)
+                && batch.documents.len() < MAX_ROWS
+                && batch.charge.bytes().saturating_add(bytes) <= MAX_BYTES
+                && batch.charge.try_grow_optional(bytes)
+            {
+                return Ok(true);
+            }
+            self.flush(db, txn_id)?;
+        }
+        let mut charge =
+            ControlledMemoryCharge::try_new(ControlledMemoryCategory::DdlOnlineLog, 0)?;
+        if bytes > MAX_BYTES || !charge.try_grow_optional(bytes) {
+            return Ok(false);
+        }
+        self.pending = Some(CopyIndexBatch {
+            target,
+            statistics,
+            storage_id,
+            charge,
+            documents: Vec::new(),
+            postings: FulltextWriteBatch::default(),
+            entries: BTreeMap::new(),
+        });
+        Ok(true)
+    }
+}
+
 impl Database {
     fn delete_online_copy_value(
         &self,
@@ -1011,13 +1201,14 @@ impl Database {
             .and_then(|idx| old.values.get(idx).cloned()))
     }
 
-    fn insert_online_copy_value(
+    fn insert_online_copy_value<'a>(
         &self,
-        target: &TableSchema,
-        statistics: Option<&TableSchema>,
+        target: &'a TableSchema,
+        statistics: Option<&'a TableSchema>,
         txn: TxnView,
         values: Vec<Value>,
         private_global: bool,
+        batch: &mut CopyReplayIndexes<'a>,
     ) -> Result<crate::storage::DmlRowRef, QueryError> {
         let storage_id = if target.is_partitioned() {
             target.route_row_to_partition(&values)?.storage_id
@@ -1030,22 +1221,32 @@ impl Database {
             txn,
             values,
             private_global,
+            batch,
             storage_id,
         )
     }
 
-    fn insert_online_copy_value_at(
+    fn insert_online_copy_value_at<'a>(
         &self,
-        target: &TableSchema,
-        statistics: Option<&TableSchema>,
+        target: &'a TableSchema,
+        statistics: Option<&'a TableSchema>,
         txn: TxnView,
         values: Vec<Value>,
         private_global: bool,
+        batch: &mut CopyReplayIndexes<'a>,
         storage_id: u64,
     ) -> Result<crate::storage::DmlRowRef, QueryError> {
         let mut keys = Vec::new();
-        for index in &target.indexes {
-            for key in target.index_keys(index, &values)? {
+        let mut deferred = Vec::new();
+        for (pos, index) in target.indexes.iter().enumerate() {
+            let generated = target.index_keys(index, &values)?;
+            if batch.before_exclusive && !index.unique && !index.is_global()
+                && (index.is_fulltext() || index.is_spatial())
+            {
+                deferred.push((pos, generated));
+                continue;
+            }
+            for key in generated {
                 // The live tree enforces the unchanged constraint while a
                 // reorganization copies the rows to their new locators.
                 if (!index.is_global() || private_global) && index.unique
@@ -1087,17 +1288,35 @@ impl Database {
             &[RowHeader::visible(txn.txn_id)],
             &rows,
         )?[0];
-        if let Some(statistics) = statistics {
-            self.maintain_fulltext_statistics(
-                txn.txn_id,
-                statistics,
-                if statistics.is_partitioned() {
-                    storage_id
-                } else {
-                    statistics.id
-                },
-                rows.iter().map(|row| (None, Some(row.as_slice()))),
-            )?;
+        let buffered = !deferred.is_empty()
+            && batch.admit(self, txn.txn_id, target, statistics, storage_id, &rows[0], &deferred)?;
+        if buffered {
+            let pending = batch.pending.as_mut().expect("admitted COPY batch");
+            for (pos, generated) in deferred {
+                pending.postings.observe(&target.indexes[pos], &generated, 1)?;
+                if !generated.is_empty() {
+                    pending.entries.entry(pos).or_default()
+                        .extend(generated.into_iter().map(|key| (key, row_id)));
+                }
+            }
+            let [values] = rows;
+            pending.documents.push(values);
+        } else {
+            for (pos, generated) in deferred {
+                keys.extend(generated.into_iter().map(|key| (storage_id, &target.indexes[pos].name, key)));
+            }
+            if let Some(statistics) = statistics {
+                self.maintain_fulltext_statistics(
+                    txn.txn_id,
+                    statistics,
+                    if statistics.is_partitioned() {
+                        storage_id
+                    } else {
+                        statistics.id
+                    },
+                    rows.iter().map(|row| (None, Some(row.as_slice()))),
+                )?;
+            }
         }
         for (owner, name, key) in keys {
             self.with_index_dml(owner, name, |file| {
@@ -1164,7 +1383,7 @@ impl Database {
         strict: bool,
         warnings: &mut Vec<crate::engine::api::SqlWarning>,
         deadline: Option<Instant>,
-    ) -> Result<std::collections::BTreeSet<u64>, QueryError> {
+    ) -> Result<(std::collections::BTreeSet<u64>, usize), QueryError> {
         let _elapsed = OnlineIndexTimer(&job.changes.replay_us, Instant::now());
         if deadline.is_none() {
             job.changes.catch_up_passes.fetch_add(1, Ordering::Relaxed);
@@ -1223,6 +1442,7 @@ impl Database {
                 *counts.entry(old.storage_id).or_default() -= 1;
             }
         }
+        let mut indexes = CopyReplayIndexes::new(job, deadline);
         for (storage_id, row_id) in rows.rows {
             if !maps.contains_key(&storage_id) {
                 if let Some(stats) = retained.stats.get_mut(&storage_id) {
@@ -1298,6 +1518,7 @@ impl Database {
                 txn,
                 values,
                 target.id != source.id,
+                &mut indexes,
                 target_id,
             )?;
             dirty.insert(location.storage_id);
@@ -1306,11 +1527,12 @@ impl Database {
                 .insert(row_id, location)?;
             *counts.entry(location.storage_id).or_default() += 1;
         }
+        indexes.flush(self, txn.txn_id)?;
         check_online_copy_deadline(deadline)?;
         Self::set_alter_copy_job_replay_watermark(job, read.snapshot_scn);
         retained.watermark = read;
         job.progress.lock().unwrap_or_else(|p| p.into_inner()).replayed_rows += count as u64;
-        Ok(dirty)
+        Ok((dirty, rows.deferred))
     }
 
     /// Establish exact retained-leaf counts outside the publication barrier.
@@ -1799,6 +2021,7 @@ impl Database {
             let mut _held = None;
             let mut reader_drain = None;
             if let Some(owner) = owner {
+                let tail_target = online_copy_tail_target(&target);
                 for attempt in 0..=ONLINE_COPY_WRITABLE_PASSES {
                     let drain = if attempt == ONLINE_COPY_WRITABLE_PASSES {
                         drop(reader_drain.take());
@@ -1812,7 +2035,7 @@ impl Database {
                     } else {
                         None
                     };
-                    self.replay_partitioned_type_copy(
+                    let (replayed, deferred) = self.replay_partitioned_type_copy(
                         &source,
                         &target,
                         txn,
@@ -1824,14 +2047,20 @@ impl Database {
                         &mut warnings,
                         None,
                     )?;
-                    for id in source_ids.iter().filter(|_| source.id == target.id).chain(&build_ids) {
+                    for id in source_ids.iter().filter(|_| source.id == target.id) {
                         let mut leaf = target.clone();
                         leaf.id = *id;
                         self.flush_online_copy_shadow(&leaf)?;
                         self.flush_online_copy_vectors(&target, *id)?;
                     }
-                    if let Some(guard) = &mut sync_guard {
-                        for id in &build_ids { guard.retain_storage(&target, *id)?; }
+                    let retry = (attempt != 0).then_some(&replayed);
+                    for id in &build_ids {
+                        self.prepare_copy_leaf(&target, *id, sync_guard.as_mut(), retry)?;
+                    }
+                    if retry.is_some() && !replayed.is_empty() {
+                        if let Some(guard) = &sync_guard {
+                            guard.sync_retained_files()?;
+                        }
                     }
                     if private_globals {
                         for index in target.iter_public_indexes().filter(|index| index.is_global()) {
@@ -1860,7 +2089,7 @@ impl Database {
                             hook.pause();
                         }
                     }
-                    if drain.is_none() && job.changes.len() > ONLINE_COPY_MAX_FINAL_ENTRIES {
+                    if drain.is_none() && online_copy_needs_catch_up(job.changes.len(), deferred, tail_target) {
                         Self::check_alter_copy_cancelled(&job)?;
                         continue;
                     }
@@ -1891,12 +2120,12 @@ impl Database {
                     self.try_online_index_data_barrier(txn.txn_id, &lock_ids)?;
                     let tail = job.changes.len();
                     let certified = certification.as_ref().is_none_or(|c| c.stable(&job));
-                    if certified && tail <= ONLINE_COPY_MAX_FINAL_ENTRIES {
+                    if certified && online_copy_tail_fits(tail, tail_target, attempt == ONLINE_COPY_WRITABLE_PASSES) {
                         if let Some(certification) = certification {
                             certification.result?;
                         }
                         DDL_COPY_FINAL_TAIL_ROWS.fetch_add(tail as u64, Ordering::Relaxed);
-                        let dirty_targets = self.replay_partitioned_type_copy(
+                        let (dirty_targets, _) = self.replay_partitioned_type_copy(
                             &source,
                             &target,
                             txn,
@@ -1935,7 +2164,9 @@ impl Database {
                             "partition COPY inputs changed during write exclusion",
                         ));
                     }
-                    if reader_drain.is_none() {
+                    // A cost-only retry must let readers back in during
+                    // the potentially expensive writable replay.
+                    if reader_drain.is_none() && (!certified || tail > ONLINE_COPY_MAX_FINAL_ENTRIES) {
                         reader_drain = Some(self.retain_online_reader_drain(&source, owner)?);
                     }
                     for id in &lock_ids {
@@ -2234,6 +2465,7 @@ impl Database {
 }
 
 struct OnlineCopyReadyRows {
+    deferred: usize,
     rows: Vec<(u64, RowId)>,
     _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
@@ -2621,6 +2853,19 @@ mod online_copy_tail_reservation_tests {
             online_copy_replay_budget(Some("60001")),
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn online_copy_deferred_entries_never_bypass_publication_limits() {
+        let soft = 32;
+        assert!(online_copy_needs_catch_up(65, 32, soft));
+        assert!(!online_copy_needs_catch_up(64, 32, soft));
+        assert!(!online_copy_tail_fits(64, soft, false));
+        assert!(online_copy_tail_fits(soft, soft, false));
+        let excess = ONLINE_COPY_MAX_FINAL_ENTRIES + 1;
+        assert!(online_copy_needs_catch_up(excess, excess, soft));
+        assert!(!online_copy_tail_fits(excess, soft, true));
+        assert_eq!(check_online_copy_deadline(Some(Instant::now())).unwrap_err().code(), 1205);
     }
 
     #[test]
