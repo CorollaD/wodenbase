@@ -1,6 +1,7 @@
 pub(crate) mod aggregate;
 pub(super) mod analyze_stats;
 pub(crate) mod bloom;
+pub(in crate::engine::executor) mod distinct_count;
 pub(crate) mod eval;
 pub(in crate::engine::executor) mod execution_context;
 pub(crate) mod sampling;
@@ -3603,6 +3604,7 @@ pub(super) fn prepare_select_for_planning(
     prune_grouped_derived_order(db, stmt)?;
     fold_select_constants(stmt);
     if let Some(mut flattened) = try_flatten_locking_derived_select(db, stmt)
+        .or_else(|| distinct_count::flatten(stmt))
         .or_else(|| try_flatten_simple_derived_select(stmt))
     {
         crate::planner::normalize_select_predicates(db, &mut flattened);
@@ -3615,6 +3617,7 @@ pub(super) fn prepare_select_for_planning(
         fold_select_constants(&mut flattened);
         *stmt = flattened;
     }
+    distinct_count::simplify_series(stmt);
     Ok(())
 }
 

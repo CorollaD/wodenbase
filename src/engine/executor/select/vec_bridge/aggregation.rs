@@ -596,7 +596,19 @@ impl DeferredHashAggBatchOperator<'_> {
         self.started = analyze_stats::is_recording().then(std::time::Instant::now);
         self.io_start = self.started.map(|_| self.db.buffer_stats_counts());
 
-        let mut input = match try_native_vec_input_stream(self.db, self.txn, self.input_plan)? {
+        // Only the immediate child can drop the ordinal restoration sort.
+        // Never propagate through a LIMIT, filter, or order-sensitive operator.
+        let source = if matches!(
+            self.input_plan,
+            PhysicalPlan::Projection { distinct: true, .. }
+        ) && self.group_by.is_empty()
+            && matches!(self.aggregates.as_slice(),[expr] if crate::planner::is_count_star_expr(expr))
+        {
+            try_native_vec_input_stream_checked(self.db, self.txn, self.input_plan, true)?
+        } else {
+            try_native_vec_input_stream(self.db, self.txn, self.input_plan)?
+        };
+        let mut input = match source {
             Some(input) => input,
             None => row_batch_input(self.db, self.txn, self.input_plan)?,
         };

@@ -197,6 +197,14 @@ DISTINCT uses `StreamingDistinct` when the input is already sorted by the
 projection keys; otherwise `Projection { distinct: true }` uses spillable
 hash-deduplication semantics.
 
+For a simple derived table, `SELECT COUNT(x) FROM (SELECT DISTINCT v AS x
+FROM t) d` can use `COUNT(DISTINCT v)` directly. Both forms ignore NULL.
+The rewrite requires a single projected column and preserves the inner
+filter. Computed keys, multiple keys, grouping, and inner pagination keep
+their query boundary. A scalar `COUNT(*)` can consume distinct rows directly,
+including the NULL representative, without restoring their original order
+after a spill. Consumers that depend on order retain the stable path.
+
 ### Sorting and LIMIT
 
 | Operator | Selection condition | Complexity/characteristics |

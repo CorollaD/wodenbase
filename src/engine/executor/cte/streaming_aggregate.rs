@@ -1,4 +1,4 @@
-//! Fuse a single aggregate consumer with a native set-operation producer.
+//! Fuse an aggregate consumer with a native set operation or DISTINCT producer.
 //! No partial AVG rewrite: the canonical accumulator sees the original rows.
 use super::*;
 use crate::planner::PhysicalPlan;
@@ -96,9 +96,16 @@ pub(crate) fn try_plan(
     db: &Arc<Database>,
     select: &Select,
 ) -> Result<Option<PhysicalPlan>, QueryError> {
-    let Some(crate::parser::SubQuery::SetOp(source)) = &select.derived else {
+    let Some(source) = select.derived.as_ref() else {
         return Ok(None);
     };
+    // COUNT(*) needs every representative (including the NULL key), but
+    // never reads its payload. Keep the inner DISTINCT and skip the spool.
+    if !matches!(source, crate::parser::SubQuery::SetOp(_))
+        && !super::super::select::distinct_count::can_stream_count_star(select)
+    {
+        return Ok(None);
+    }
     if select.from.len() != 1
         || select
             .from

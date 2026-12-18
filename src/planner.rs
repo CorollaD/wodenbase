@@ -8867,7 +8867,7 @@ fn count_star_predicate_keeps_every_group(expr: &Expr) -> bool {
     }
 }
 
-fn is_count_star_expr(expr: &Expr) -> bool {
+pub(crate) fn is_count_star_expr(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::Function {
@@ -11365,7 +11365,7 @@ fn decimal_precision_for(start: i128, stop: i128, scale: u8) -> u8 {
 }
 
 /// True when `expr` is a desugared `INTERVAL ...` literal (`__INTERVAL(..)`).
-fn expr_is_interval(expr: &Expr) -> bool {
+pub(crate) fn expr_is_interval(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("__INTERVAL"))
 }
 
