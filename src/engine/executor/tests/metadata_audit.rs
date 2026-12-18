@@ -960,3 +960,261 @@ fn metadata_session_profiling_is_bounded_and_private() {
     };
     assert!(list.rows.is_empty());
 }
+
+fn restart_fk_fixture() -> tempfile::TempDir {
+    std::fs::create_dir_all("/tmp/mydb/restart-metadata-fix").unwrap();
+    let dir = tempfile::tempdir_in("/tmp/mydb/restart-metadata-fix").unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE md_parent(id INT PRIMARY KEY AUTO_INCREMENT, v INT, KEY vi(v), CONSTRAINT ck CHECK(v>=0)) COMMENT='parent metadata'",
+        "CREATE TABLE md_child(id INT PRIMARY KEY, pid INT, CONSTRAINT md_fk FOREIGN KEY(pid) REFERENCES md_parent(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        "INSERT INTO md_parent VALUES(1,10)",
+        "INSERT INTO md_child VALUES(1,1),(2,NULL)",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    engine.shutdown().unwrap();
+    dir
+}
+
+#[test]
+fn metadata_restart_show_full_tables_with_foreign_keys() {
+    let dir = restart_fk_fixture();
+    for round in 0..3 {
+        let engine = open_strict_test_engine(dir.path());
+        let before = engine.database().catalog().tables["test.md_parent"].clone();
+        assert!(before.columns.is_empty(), "fixture must start cold");
+        let rows = result(&engine, "SHOW FULL TABLES");
+        let parent = rows
+            .iter()
+            .find(|r| r[0] == Value::String("md_parent".into()))
+            .unwrap();
+        assert_eq!(parent[1], Value::String("BASE TABLE".into()));
+        assert_eq!(parent[2], Value::Int(1));
+        assert_eq!(parent[6], Value::String("parent metadata".into()));
+        let after = engine.database().table("test.md_parent").unwrap();
+        assert_eq!(after.schema_version, before.schema_version, "round {round}");
+        assert_eq!(after.system_time_epoch_us, before.system_time_epoch_us);
+        assert_eq!(after.fk_referenced_by.len(), 1);
+        assert_eq!(result(&engine, "SHOW FULL TABLES"), rows);
+        engine.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn metadata_restart_related_queries_with_foreign_keys() {
+    let dir = restart_fk_fixture();
+    // Each query gets a separate reopen: a successful earlier query must not
+    // warm the descriptor and mask a failure in another metadata surface.
+    let queries = [
+        "SHOW TABLES",
+        "SHOW TABLE STATUS LIKE 'md_parent'",
+        "SHOW COLUMNS FROM md_parent",
+        "SHOW INDEX FROM md_parent",
+        "SHOW CREATE TABLE md_parent",
+        "SELECT table_name,table_comment FROM information_schema.tables WHERE table_schema='test' ORDER BY table_name",
+        "SELECT table_name,table_comment FROM information_schema.tables WHERE table_schema='test' AND table_name='md_parent'",
+        "SELECT table_name,column_name,is_nullable FROM information_schema.columns WHERE table_schema='test' ORDER BY table_name,ordinal_position",
+        "SELECT column_name FROM information_schema.columns WHERE table_schema='test' AND table_name='md_parent' ORDER BY ordinal_position",
+        "SELECT table_name,index_name,column_name FROM information_schema.statistics WHERE table_schema='test' ORDER BY table_name,index_name,seq_in_index",
+        "SELECT index_name,column_name FROM information_schema.statistics WHERE table_schema='test' AND table_name='md_parent' ORDER BY index_name,seq_in_index",
+        "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema='test' AND table_name='md_parent'",
+        "SELECT table_name,constraint_name,constraint_type FROM information_schema.table_constraints WHERE table_schema='test' ORDER BY table_name,constraint_name",
+        "SELECT table_name,column_name,referenced_table_name FROM information_schema.key_column_usage WHERE table_schema='test' ORDER BY table_name,constraint_name,ordinal_position",
+        "SELECT constraint_name,update_rule,delete_rule FROM information_schema.referential_constraints WHERE constraint_schema='test'",
+        "SELECT constraint_name,check_clause FROM information_schema.check_constraints WHERE constraint_schema='test'",
+        "SELECT table_name,partition_name FROM information_schema.partitions WHERE table_schema='test' ORDER BY table_name",
+        "SELECT * FROM information_schema.columns_extensions WHERE table_schema='test' ORDER BY table_name,column_name",
+        "SELECT * FROM information_schema.table_constraints_extensions WHERE constraint_schema='test' ORDER BY table_name,constraint_name",
+        "SELECT * FROM information_schema.st_geometry_columns WHERE table_schema='test'",
+        "SELECT name FROM information_schema.innodb_tables WHERE name LIKE 'test/md_%' ORDER BY name",
+        "SELECT name FROM information_schema.innodb_columns ORDER BY table_id,pos",
+        "SELECT * FROM information_schema.innodb_virtual ORDER BY table_id,pos",
+        "SELECT name FROM information_schema.innodb_indexes ORDER BY table_id,name",
+        "SELECT name FROM information_schema.innodb_fields ORDER BY index_id,pos",
+        "SELECT id FROM information_schema.innodb_foreign ORDER BY id",
+        "SELECT id,for_col_name,ref_col_name FROM information_schema.innodb_foreign_cols ORDER BY id,pos",
+        "SELECT name FROM information_schema.innodb_tablespaces ORDER BY name",
+        "SELECT name FROM information_schema.innodb_tablestats ORDER BY name",
+        "SELECT table_name FROM information_schema.files WHERE table_schema='test' ORDER BY table_name,file_name",
+        "SELECT * FROM information_schema.innodb_cached_indexes ORDER BY index_id",
+        "SELECT table_name FROM information_schema.wb_stats_health WHERE table_schema='test' ORDER BY table_name",
+        "SELECT * FROM information_schema.wb_vector_indexes WHERE table_schema='test'",
+        "SELECT table_name,index_name FROM information_schema.wb_indexes WHERE table_schema='test' ORDER BY table_name,index_name",
+        "SELECT db,object_type,count FROM sys.schema_object_overview WHERE db='test' ORDER BY object_type",
+        "SELECT table_name,column_name FROM sys.schema_auto_increment_columns WHERE table_schema='test'",
+        "SELECT table_name,index_name FROM sys.`x$schema_flattened_keys` WHERE table_schema='test' ORDER BY table_name,index_name",
+        "SELECT * FROM sys.schema_redundant_indexes WHERE table_schema='test'",
+        "SELECT object_name,index_name FROM sys.schema_unused_indexes WHERE object_schema='test' ORDER BY object_name,index_name",
+        "SELECT object_name FROM sys.innodb_buffer_stats_by_table WHERE object_schema='test' ORDER BY object_name",
+    ];
+    let mut failures = Vec::new();
+    for sql in queries {
+        let engine = open_strict_test_engine(dir.path());
+        let before = engine.database().catalog().tables["test.md_parent"].clone();
+        assert!(before.columns.is_empty(), "fixture must start cold: {sql}");
+        match engine.execute(sql) {
+            Err(error) => failures.push(format!("{sql}: {error}")),
+            Ok(QueryResponse::ResultSet(rows)) => {
+                // The explicit projections contain stable definition values;
+                // storage statistics and buffer residency can change on read.
+                if !sql.starts_with("SHOW TABLE STATUS")
+                    && !sql.contains("buffer_stats")
+                    && !sql.contains("cached_indexes")
+                {
+                    assert_eq!(rows.rows, result(&engine, sql), "cold/warm: {sql}");
+                }
+            }
+            Ok(other) => panic!("expected rows for {sql}: {other:?}"),
+        }
+        let after = engine.database().table("test.md_parent").unwrap();
+        if (after.schema_version, after.system_time_epoch_us)
+            != (before.schema_version, before.system_time_epoch_us)
+        {
+            failures.push(format!(
+                "{sql}: loading changed definition version or historical boundary"
+            ));
+        }
+        engine.shutdown().unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn metadata_restart_composite_and_self_foreign_keys_preserve_versions_and_actions() {
+    std::fs::create_dir_all("/tmp/mydb/restart-metadata-fix").unwrap();
+    let dir = tempfile::tempdir_in("/tmp/mydb/restart-metadata-fix").unwrap();
+    {
+        let engine = open_strict_test_engine(dir.path());
+        for sql in [
+            "CREATE TABLE p(a INT,b VARCHAR(20),PRIMARY KEY(a,b))",
+            "CREATE TABLE c(id INT PRIMARY KEY,a INT,b VARCHAR(20),CONSTRAINT fk FOREIGN KEY(a,b) REFERENCES p(a,b) ON UPDATE CASCADE ON DELETE SET NULL)",
+            "CREATE TABLE tree(id INT PRIMARY KEY,pid INT,CONSTRAINT self_fk FOREIGN KEY(pid) REFERENCES tree(id) ON DELETE CASCADE)",
+            "INSERT INTO p VALUES(1,'one')",
+            "INSERT INTO c VALUES(1,1,'one'),(2,NULL,'absent')",
+            "INSERT INTO tree VALUES(1,NULL),(2,1)",
+        ] {
+            engine.execute(sql).unwrap();
+        }
+        engine.shutdown().unwrap();
+    }
+    let engine = open_strict_test_engine(dir.path());
+    let catalog = engine.database().catalog();
+    // Both initial page-in and repeated cache misses must be read-only with
+    // respect to definition revisions and historical schema boundaries.
+    engine.database().set_catalog_cache_mb(0);
+    for _ in 0..3 {
+        for key in ["test.p", "test.c", "test.tree"] {
+            let before = &catalog.tables[key];
+            assert!(before.columns.is_empty());
+            let loaded = engine.database().metadata_descriptor(before).unwrap();
+            assert_eq!(loaded.schema_version, before.schema_version, "{key}");
+            assert_eq!(
+                loaded.system_time_epoch_us, before.system_time_epoch_us,
+                "{key}"
+            );
+        }
+    }
+    assert_eq!(
+        engine
+            .execute("INSERT INTO c VALUES(3,9,'missing')")
+            .unwrap_err()
+            .code(),
+        1452
+    );
+    let mut session = SessionContext::default();
+    for sql in ["BEGIN", "UPDATE p SET a=2,b='two' WHERE a=1", "ROLLBACK"] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    assert_eq!(
+        result(&engine, "SELECT a,b FROM c WHERE id=1"),
+        vec![vec![Value::Int(1), Value::String("one".into())]]
+    );
+    engine
+        .execute("UPDATE p SET a=2,b='two' WHERE a=1")
+        .unwrap();
+    assert_eq!(
+        result(&engine, "SELECT a,b FROM c WHERE id=1"),
+        vec![vec![Value::Int(2), Value::String("two".into())]]
+    );
+    engine.execute("DELETE FROM p WHERE a=2").unwrap();
+    assert_eq!(
+        result(&engine, "SELECT a,b FROM c WHERE id=1"),
+        vec![vec![Value::Null, Value::Null]]
+    );
+    assert_eq!(
+        result(&engine, "SELECT a,b FROM c WHERE id=2"),
+        vec![vec![Value::Null, Value::String("absent".into())]]
+    );
+    engine.execute("DELETE FROM tree WHERE id=1").unwrap();
+    assert_eq!(
+        result(&engine, "SELECT COUNT(*) FROM tree"),
+        vec![vec![Value::Int(0)]]
+    );
+    engine.shutdown().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    assert_eq!(
+        result(&engine, "SELECT a,b FROM c WHERE id=1"),
+        vec![vec![Value::Null, Value::Null]]
+    );
+    assert_eq!(
+        result(&engine, "SELECT COUNT(*) FROM tree"),
+        vec![vec![Value::Int(0)]]
+    );
+}
+
+#[test]
+fn metadata_fk_ddl_still_invalidates_parent_definition() {
+    std::fs::create_dir_all("/tmp/mydb/restart-metadata-fix").unwrap();
+    let dir = tempfile::tempdir_in("/tmp/mydb/restart-metadata-fix").unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE p(id INT PRIMARY KEY)")
+        .unwrap();
+    engine.execute("INSERT INTO p VALUES(1),(2)").unwrap();
+    let mut session = SessionContext::default();
+    for sql in [
+        "PREPARE d FROM 'DELETE FROM p WHERE id=?'",
+        "SET @id=1",
+        "EXECUTE d USING @id",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let before = engine.database().table("test.p").unwrap();
+    engine.execute("CREATE TABLE c(id INT PRIMARY KEY,pid INT,FOREIGN KEY(pid) REFERENCES p(id) ON DELETE CASCADE)").unwrap();
+    let after = engine.database().table("test.p").unwrap();
+    assert!(after.schema_version > before.schema_version);
+    assert_eq!(after.fk_referenced_by.len(), 1);
+    engine.execute("INSERT INTO c VALUES(1,2)").unwrap();
+    for sql in ["SET @id=2", "EXECUTE d USING @id"] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    assert_eq!(
+        result(&engine, "SELECT COUNT(*) FROM c"),
+        vec![vec![Value::Int(0)]]
+    );
+    let before_drop = engine.database().table("test.p").unwrap();
+    engine.execute("DROP TABLE c").unwrap();
+    let after_drop = engine.database().table("test.p").unwrap();
+    assert!(after_drop.schema_version > before_drop.schema_version);
+    assert!(after_drop.fk_referenced_by.is_empty());
+}
+
+#[test]
+fn metadata_restart_stale_header_still_rejects_concurrent_ddl() {
+    let dir = restart_fk_fixture();
+    let engine = open_strict_test_engine(dir.path());
+    let before = engine.database().catalog().tables["test.md_parent"].clone();
+    assert!(before.columns.is_empty());
+    engine
+        .execute("ALTER TABLE md_parent ADD COLUMN extra INT")
+        .unwrap();
+    assert_eq!(
+        engine
+            .database()
+            .metadata_descriptor(&before)
+            .unwrap_err()
+            .code(),
+        1412
+    );
+}
