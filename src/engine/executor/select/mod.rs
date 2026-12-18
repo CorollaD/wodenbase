@@ -6940,10 +6940,11 @@ fn bridge_join_derived_to_ctes(
             .alias
             .clone()
             .unwrap_or_else(|| join.table.name.clone());
-        let cte_result = std::sync::Arc::new(materialize_response_with_spill(
-            inner,
-            db.data_dir().to_path_buf(),
-        )?);
+        let mut result = materialize_response_with_spill(inner, db.data_dir().to_path_buf())?;
+        if let SubQuery::Select(body) = &derived {
+            result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
+        }
+        let cte_result = Arc::new(result);
         // Rewrite the join target so the planner's case-insensitive CTE lookup
         // (`try_plan_cte_scan`) resolves it to the registered rows. The alias
         // is preserved so `alias.col` references in the outer query still bind.
@@ -7564,10 +7565,13 @@ fn execute_derived_select(
             None => execute_select(db, txn, stmt, registry),
         });
     }
-    let cte_result = std::sync::Arc::new(materialize_response_with_spill(
-        inner_response,
-        db.data_dir().to_path_buf(),
-    )?);
+    let mut result = materialize_response_with_spill(inner_response, db.data_dir().to_path_buf())?;
+    if !stmt.joins.is_empty() {
+        if let SubQuery::Select(body) = &derived {
+            result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
+        }
+    }
+    let cte_result = Arc::new(result);
 
     if let Some(table) = stmt.from.first_mut() {
         table.name = alias.clone();

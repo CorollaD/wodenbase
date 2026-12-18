@@ -31,7 +31,8 @@ pub use explain_fmt::{explain_result_columns, explain_rows, explain_rows_to_valu
 mod estimate;
 use estimate::*;
 pub(crate) use estimate::{
-    estimate_equijoin_rows, estimate_filter_rows, estimate_group_by_rows_for_plan,
+    derived_join_keys, estimate_equijoin_rows, estimate_filter_rows,
+    estimate_group_by_rows_for_plan,
 };
 #[cfg(test)]
 mod expr_visit_tests;
