@@ -1,5 +1,6 @@
 //! Checked numeric composition with a diagnostic-free declared-domain proof.
 use super::*;
+use crate::engine::expr::math::MathFunction;
 
 #[derive(Clone, Copy)]
 struct Exact {
@@ -39,7 +40,9 @@ impl<'a> Arithmetic<'a> {
         ) && !matches!(
             node,
             ExprNode::Function {
-                kernel: FunctionKernel::Coalesce | FunctionKernel::IfNull,
+                kernel: FunctionKernel::Coalesce
+                    | FunctionKernel::IfNull
+                    | FunctionKernel::Math(MathFunction::Pow | MathFunction::Power),
                 ..
             }
         ) {
@@ -64,6 +67,47 @@ impl<'a> Arithmetic<'a> {
     }
     pub(super) fn evaluate(&self, batch: &Batch) -> Option<ColumnVector> {
         match self.node {
+            ExprNode::Function {
+                kernel: FunctionKernel::Math(MathFunction::Pow | MathFunction::Power),
+                args,
+                ..
+            } => {
+                let left = operand(&args[0], batch)?;
+                let right = operand(&args[1], batch)?;
+                let a = describe(&args[0], batch.schema())?.kind;
+                let b = describe(&args[1], batch.schema())?.kind;
+                let rows = batch.num_rows();
+                let mut data = crate::engine::executor::mem_budget::try_vec_with_capacity(
+                    rows,
+                    "power output",
+                )
+                .ok()?;
+                let mut valid = Bitmap::new_all_valid(rows);
+                let mut nullable = false;
+                for row in 0..rows {
+                    if row % 1024 == 0 {
+                        crate::engine::cancel::check_cancelled().ok()?;
+                    }
+                    if left.is_null(row) || right.is_null(row) {
+                        valid.set(row, false);
+                        nullable = true;
+                        data.push(0.0);
+                    } else {
+                        let x = float_at(&left, row, a, false)?;
+                        let y = float_at(&right, row, b, false)?;
+                        let result = x.powf(y);
+                        if !result.is_finite() {
+                            // Let ordered evaluation raise the SQL error with its operands.
+                            return None;
+                        }
+                        data.push(result);
+                    }
+                }
+                Some(ColumnVector::F64 {
+                    data,
+                    nulls: nullable.then_some(valid),
+                })
+            }
             ExprNode::Function { args, .. } => evaluate_coalesce(args, self.proof, batch),
             ExprNode::Unary { expr, .. } => {
                 let column = operand(expr, batch)?;
@@ -288,6 +332,28 @@ fn describe(node: &ExprNode, schema: &BatchSchema) -> Option<Proof> {
     };
     match node {
         ExprNode::Function {
+            kernel: FunctionKernel::Math(MathFunction::Pow | MathFunction::Power),
+            args,
+            ..
+        } if args.len() == 2 => {
+            for arg in args {
+                let Kind::Exact(value) = describe(arg, schema)?.kind else {
+                    return None;
+                };
+                if value.decimal || value.unsigned {
+                    return None;
+                }
+            }
+            Some(Proof {
+                kind: Kind::Approximate {
+                    min: -f64::MAX,
+                    max: f64::MAX,
+                    finite: false,
+                },
+                parallel: false,
+            })
+        }
+        ExprNode::Function {
             kernel: FunctionKernel::Coalesce | FunctionKernel::IfNull,
             args,
             result_coercion,
@@ -450,11 +516,17 @@ fn describe(node: &ExprNode, schema: &BatchSchema) -> Option<Proof> {
                 let min = *values.iter().min()?;
                 let max = *values.iter().max()?;
                 let unsigned = !decimal && (a_kind.unsigned || b_kind.unsigned);
-                if !decimal
-                    && ((unsigned && (min < 0 || max > u64::MAX as i128))
-                        || (!unsigned && (min < i64::MIN as i128 || max > i64::MAX as i128)))
-                {
+                if unsigned && (min < 0 || max > u64::MAX as i128) {
                     return None;
+                }
+                if !decimal && !unsigned && (min < i64::MIN as i128 || max > i64::MAX as i128) {
+                    // The declared domain can overflow. Keep the checked i64
+                    // conversion in evaluate_binary, but never schedule ahead
+                    // of diagnostics. A single miss declines the entire column.
+                    return Some(Proof {
+                        kind: Kind::Exact(integer(i64::MIN as i128, i64::MAX as i128, false)),
+                        parallel: false,
+                    });
                 }
                 return Some(Proof {
                     kind: Kind::Exact(Exact {

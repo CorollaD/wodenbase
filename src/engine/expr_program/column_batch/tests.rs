@@ -5714,3 +5714,32 @@ fn case_slice_preserves_selected_offsets_and_unicode_fallback() {
         }
     }
 }
+
+#[test]
+fn signed_power_composition_preserves_nulls_selection_and_diagnostic_order() {
+    for sql in ["POWER(-3,x)", "POW(x,3)", "(x+1)*POW(2,x)+x"] {
+        parity(
+            sql,
+            ColumnType::LongLong,
+            vec![Value::Null, Value::Int(-2), Value::Int(0), Value::Int(7)],
+        );
+    }
+    for (sql, bad) in [("POW(2,x)", 1024), ("POWER(x,-1)", 0), ("x+1", i64::MAX)] {
+        let (program, schema) = compile(sql, ColumnType::LongLong);
+        assert!(!program.column_parallel_safe(&schema));
+        let batch = Batch::new(
+            schema,
+            vec![ColumnVector::from_values(vec![
+                Value::Int(3),
+                Value::Int(bad),
+            ])],
+        );
+        assert!(program.try_eval_column(&batch).is_none(), "{sql}");
+        let selected = batch.with_selection(
+            crate::engine::executor::vec::batch::Selection::Indices(vec![0, 0]),
+        );
+        let output = program.try_eval_column(&selected).unwrap();
+        assert_eq!(output.value_at(1), Value::Null);
+        assert_ne!(output.value_at(0), Value::Null);
+    }
+}

@@ -7064,3 +7064,66 @@ fn derived_input_join_estimates_preserve_selective_lookups_without_ndv() {
     assert_eq!(estimate(Some(capped)), default_eq_rows(80_000.0));
     assert_eq!(estimate(None), default_eq_rows(80_000.0));
 }
+
+#[test]
+fn leading_range_has_no_equality_discount_in_index_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE ranges_in (k INT, v INT, INDEX kr(k,v))")
+        .unwrap();
+    engine.execute("CREATE TABLE ranges_out (k INT)").unwrap();
+    engine
+        .execute("INSERT INTO ranges_in SELECT n,n FROM generate_series(1,200) g(n)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE ranges_in").unwrap();
+    let db = engine.db_for_tests();
+    let table = |name, rows| {
+        let schema = db.table(name).unwrap();
+        PhysicalPlan::SeqScan {
+            table: PlanTable::new(schema.id, schema, None),
+            filter: None,
+            estimated_rows: rows,
+            access_rows: rows,
+            cost: crate::engine::cbo::Cost::scalar(1.0),
+            possible_keys: vec![],
+            runtime_filters: vec![],
+            hint_note: None,
+            projected_columns: None,
+        }
+    };
+    let left = table("ranges_out", 200.0);
+    let right = table("ranges_in", 200.0);
+    for predicate in ["ranges_in.k>ranges_out.k", "ranges_out.k>=ranges_in.k"] {
+        let expr = parsed_filter(&format!("SELECT 1 WHERE {predicate}"));
+        let (inner, index, prefix, range, _) =
+            dependent_range_join_index(&left, &right, Some(&expr), &[]).unwrap();
+        assert!(range && prefix == 0);
+        let rows = estimate_index_nlj_rows(
+            &left,
+            &inner,
+            &index,
+            prefix,
+            200.0,
+            JoinType::Inner,
+            Some(&expr),
+        );
+        let expected = 200.0 * 200.0 * crate::engine::cbo::cbo_consts().default_range_selectivity();
+        assert!(
+            (rows - expected).abs() < 1e-6,
+            "{predicate}: {rows} != {expected}"
+        );
+        let plan = choose_join_with_hints(
+            &crate::engine::cbo::CboContext::defaults_for_test(),
+            table("ranges_out", 100_000.0),
+            table("ranges_in", 200.0),
+            JoinType::Inner,
+            Some(expr),
+            &[],
+        );
+        assert!(
+            matches!(plan, PhysicalPlan::NestedLoopJoin { .. }),
+            "repeated broad probes must compete with a single scan: {plan:?}"
+        );
+    }
+}

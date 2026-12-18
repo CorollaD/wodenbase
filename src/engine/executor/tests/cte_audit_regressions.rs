@@ -697,3 +697,61 @@ fn recursive_bitmap_continues_when_frontier_exceeds_workspace() {
         );
     }
 }
+
+#[test]
+fn recursive_join_delta_preserves_anchor_assignment_with_fanout() {
+    let (_dir, e) = engine();
+    let result = rows(
+        &e,
+        "WITH RECURSIVE steps(i) AS (VALUES (0),(1)), paths(depth,x) AS (\
+         SELECT 0,1 UNION ALL SELECT depth+1,2*x+i FROM steps,paths WHERE depth<10) \
+         SELECT COUNT(*),MIN(x),MAX(x),SUM(x) FROM paths",
+    );
+    assert_eq!(
+        result[0]
+            .iter()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>(),
+        ["2047", "1", "2047", "2096128"]
+    );
+    let result = rows(
+        &e,
+        "WITH RECURSIVE steps(i) AS (VALUES (0),(1)), paths(depth,x) AS (\
+         SELECT 0,1 UNION ALL SELECT depth+1,IF(i=0,NULL,POW(2,depth)+x) \
+         FROM steps,paths WHERE depth<6) SELECT COUNT(*),COUNT(x),MAX(x) FROM paths",
+    );
+    assert_eq!(
+        result[0]
+            .iter()
+            .map(Value::to_display_string)
+            .collect::<Vec<_>>(),
+        ["127", "7", "64"]
+    );
+}
+
+#[test]
+fn integer_join_key_preserves_range_results_and_overflow() {
+    let (_dir, e) = engine();
+    let query = "WITH t AS (SELECT i, i*i*i AS v FROM generate_series(1,100) g(i)), \
+        triples AS (SELECT a.i ai, b.i bi, c.i ci, a.v+b.v+c.v v \
+                    FROM t a, t b, t c WHERE a.i<b.i AND b.i<c.i) \
+        SELECT ai, bi, ci, d.i, e.i FROM triples s, t d, t e \
+        WHERE d.i<e.i AND e.v=s.v+d.v AND s.ci<d.i ORDER BY ai,bi,ci,d.i,e.i";
+    // The optimizer places the triples on different sides of the
+    // range join at these two cardinalities.
+    for (size, count) in [(36, 22), (100, 264)] {
+        let sql = query.replace("1,100", &format!("1,{size}"));
+        let expected = rows(&e, &sql.replace("e.v=s.v+d.v", "s.v=e.v-d.v"));
+        assert_eq!(expected.len(), count);
+        assert_eq!(rows(&e, &sql), expected);
+        assert_eq!(rows(&e, &sql.replace("s.v+d.v", "d.v+s.v")), expected);
+        assert_eq!(rows(&e, &format!("{sql} LIMIT 5 OFFSET 2")), expected[2..7]);
+    }
+
+    // All triple sums fit BIGINT. The four-term sum does not, even
+    // though no value of e can equal it.
+    for value in ["i+2305843009213693950", "-i-2305843009213693950"] {
+        let sql = query.replace("i*i*i", value);
+        assert_eq!(e.execute(&sql).unwrap_err().code(), 1690);
+    }
+}

@@ -20931,7 +20931,21 @@ pub(crate) fn choose_join_with_hints(
         })
         .map(adaptive_candidate_choice)
         .unwrap_or(AdaptiveJoinChoice::NestedLoop);
-    let preferred = if adaptive_enabled {
+    // A leading range can revisit a large fraction of the same inner
+    // index per outer row. Let a single scan and batched comparison compete
+    // on cost even without adaptive execution. Exact/prefix lookups and
+    // hash alternatives keep their existing preference; hints ran above.
+    let compare_range_scan = join_type == JoinType::Inner
+        && hj_data.is_none()
+        && matches!(inlj_candidate, Some((_, _, 0, true, _)))
+        && matches!(
+            condition,
+            Some(Expr::Binary {
+                op: BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                ..
+            })
+        );
+    let preferred = if adaptive_enabled || compare_range_scan {
         cost_preferred
     } else if let Some(non_nlj_preferred) = candidates
         .iter()

@@ -405,7 +405,7 @@ impl<'a> HashJoinBatchOperator<'a> {
             probe_estimated_rows: 0,
             build_keys: build_keys.to_vec(),
             probe_keys: probe_keys.to_vec(),
-            probe_key_exprs: Vec::new(),
+            probe_key_source: ProbeKeySource::Equality(Vec::new()),
             key_collations: key_collations.to_vec(),
             null_safe: vec![false; build_keys.len()],
             join_type: match join_type {
