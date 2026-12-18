@@ -3449,6 +3449,11 @@ fn execute_explain_formatted(
     format: ExplainFormat,
     analyze: bool,
 ) -> Result<QueryResponse, QueryError> {
+    let fused = if super::distinct_count::can_stream_count_star(select) {
+        super::cte::streaming_aggregate::try_plan(db, select)?
+    } else {
+        None
+    };
     // Inline derived tables (anywhere in FROM/JOIN, possibly nested) can't be
     // handed straight to `plan_select` — it would resolve each alias against
     // the catalog and fail with 1146 ("table '<alias>' does not exist").
@@ -3459,7 +3464,8 @@ fn execute_explain_formatted(
     // during EXPLAIN), matching the traditional multi-source path.
     let has_inline_derived =
         select.derived.is_some() || select.joins.iter().any(|j| j.derived.is_some());
-    if has_inline_derived
+    if fused.is_none()
+        && has_inline_derived
         && !select
             .joins
             .iter()
@@ -3471,7 +3477,9 @@ fn execute_explain_formatted(
         return explain_join_derived_formatted(db, select, format);
     }
     let prepared_derived;
-    let select = if let Some(sub) = &select.derived {
+    let select = if fused.is_some() {
+        select
+    } else if let Some(sub) = &select.derived {
         // LATERAL / FULL-join case fell through: plan its leftmost SELECT as
         // a representative subplan.
         let mut prepared = sub
@@ -3523,7 +3531,13 @@ fn execute_explain_formatted(
     // Keep the static plan contract identical to ordinary EXPLAIN.  This is
     // outside the measured execution interval below.
     refresh_stale_stats_for_select(db, select)?;
-    let planned = Box::new(planner::plan_select(db, select)?);
+    let planned = Box::new(match fused {
+        Some(physical) => planner::PlannedSelect {
+            physical,
+            hint_warnings: vec![],
+        },
+        None => planner::plan_select(db, select)?,
+    });
     let analyze_compiled = analyze.then(|| {
         crate::engine::cache::CompiledSelectPlan::new(
             Arc::new(select.clone()),
