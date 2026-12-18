@@ -22,6 +22,12 @@ rows scanned or probed. A scan can read a million rows and return only one
 hundred. Join fanout, skew, stale statistics, and missing correlation information
 can make estimates differ from observations.
 
+When statistics are missing for a materialized derived table, the optimizer
+can use a projected primary key, unique key, or complete grouping key to
+estimate equality join fanout. Matching just part of a composite key does
+not establish uniqueness. These estimates affect plan costs only. The
+executor still checks each match and preserves duplicates.
+
 Costs rank alternative plans; they are not elapsed milliseconds. JSON EXPLAIN
 exposes cost, memory, and spill estimates for diagnosis. Inspect cost settings
 with `SHOW VARIABLES LIKE 'cbo_%'`; global changes can invalidate cached plans
@@ -80,6 +86,12 @@ cost is higher.
 | `SpatialScan` | MBR candidates from persistent R-tree pages | The R-tree returns a superset; exact spatial predicates must be rechecked |
 | `VectorIndexScan` | HNSW/IVF vector KNN | After candidates are generated, re-ranks using MVCC-visible heap vectors; the approximate index affects recall but never relaxes visibility |
 | `VectorBruteScan` | Exact brute-force KNN | Scans all visible vectors with a bounded Top-K; materializes only the winners |
+
+On selective scans with wide output, the executor can evaluate leading
+simple conditions in an AND expression before decoding the remaining
+columns. Only a definite false result rejects a row at this stage. The
+full filter still runs for surviving rows, including those with an unknown
+result, so later expressions retain their SQL warning and NULL behavior.
 
 Covering access still respects heap MVCC visibility. A partition's local
 index order is not automatically a global order; cross-partition results can

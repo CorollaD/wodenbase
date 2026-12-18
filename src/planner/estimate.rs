@@ -3226,6 +3226,114 @@ pub(crate) fn estimate_join_existence_match_rate(
     }
 }
 
+/// Preserve key domains for costing without collecting distinct sets or
+/// representing a materialized input as an indexable base table. Even a
+/// nullable unique tuple is useful for ordinary equality: NULLs do not match.
+/// These are estimates only, never proof for eliminating joins or duplicates.
+pub(crate) fn derived_join_keys(db: &Database, query: &Select, width: usize) -> Vec<Vec<usize>> {
+    let [source] = query.from.as_slice() else {
+        return vec![];
+    };
+    if query.derived.is_some()
+        || !query.joins.is_empty()
+        || query.group_by_modifier != crate::parser::GroupByModifier::None
+        || !query.grouping_sets.is_empty()
+        || source.has_table_function()
+        || query.json_table.is_some()
+        || query.values.is_some()
+        || crate::engine::executor::cte::lookup_cte(&source.name).is_some()
+    {
+        return vec![];
+    }
+    let Ok(table) = db.table(&source.name) else {
+        return vec![];
+    };
+    let column = |expr: &Expr| {
+        let expr = match expr {
+            Expr::GroupKeyRef { expr, .. } => expr.as_ref(),
+            _ => expr,
+        };
+        let name = expr_column_name(expr)?;
+        table.column_index(name).ok()
+    };
+    // Slots survive both SELECT aliases and a derived column alias list.
+    let mut output = Vec::with_capacity(width);
+    for item in &query.projection {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                output.extend(table.iter_select_columns().map(|(i, _)| Some(i)))
+            }
+            SelectItem::Expr { expr, .. } => output.push(column(expr)),
+        }
+    }
+    if output.len() != width {
+        return vec![];
+    }
+    let projected = |index: usize| output.iter().position(|c| *c == Some(index));
+    if !query.group_by.is_empty() {
+        let key: Option<Vec<_>> = query
+            .group_by
+            .iter()
+            .map(|expr| projected(column(expr)?))
+            .collect();
+        return key.into_iter().collect();
+    }
+    let mut keys = Vec::new();
+    let mut add = |columns: &[String]| {
+        if columns.is_empty() || columns.len() > width {
+            return;
+        }
+        if let Some(key) = columns
+            .iter()
+            .map(|name| projected(table.column_index(name).ok()?))
+            .collect::<Option<Vec<_>>>()
+        {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    };
+    add(&table.primary_key);
+    for index in table.iter_queryable_indexes() {
+        if index.unique
+            && index.predicate.is_none()
+            && !index.has_prefix_columns()
+            && !index.has_expression_parts()
+            && !index.has_multi_valued_parts()
+        {
+            add(&index.columns);
+        }
+    }
+    keys
+}
+
+fn derived_join_covers_key(plan: &PhysicalPlan, keys: &[Expr]) -> bool {
+    let PhysicalPlan::CteScan {
+        name,
+        alias,
+        columns,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    let Some(source) = crate::engine::executor::cte::lookup_cte(name) else {
+        return false;
+    };
+    source.join_keys.iter().any(|key| {
+        key.iter().all(|slot| {
+            keys.iter().any(|expr| {
+                if let Expr::CompoundIdentifier(parts) = expr {
+                    if parts.len() != 2 || !matches_table(&parts[0], name, alias.as_deref()) {
+                        return false;
+                    }
+                }
+                cte_col_index(expr, columns) == Some(*slot)
+            })
+        })
+    })
+}
+
 pub(crate) fn estimate_equijoin_rows(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
@@ -3369,13 +3477,21 @@ pub(crate) fn estimate_equijoin_rows(
             .max(dense_domain_rows.unwrap_or(0.0))
             .clamp(0.0, left_rows * right_rows);
     }
-    // No stats anywhere — use the documented and tunable fallback.
-    dense_domain_rows
+    // A materialized key is more informative than a fixed fraction of
+    // the Cartesian product. Do not infer a key from a partial match.
+    let mut fallback = dense_domain_rows
         .unwrap_or_else(|| {
             left_rows * right_rows * crate::engine::cbo::cbo_consts().default_join_selectivity()
         })
         .max(keyset_floor)
-        .clamp(0.0, left_rows * right_rows)
+        .clamp(0.0, left_rows * right_rows);
+    if fallback > left_rows && derived_join_covers_key(right, right_keys) {
+        fallback = left_rows;
+    }
+    if fallback > right_rows && derived_join_covers_key(left, left_keys) {
+        fallback = right_rows;
+    }
+    fallback
 }
 
 pub(super) fn estimate_dense_filtered_domain_join_rows(

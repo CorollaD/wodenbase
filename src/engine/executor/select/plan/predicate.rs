@@ -2523,6 +2523,103 @@ pub(super) fn parse_fixed_u32(bytes: &[u8]) -> Option<u32> {
     parse_fixed_i32(bytes).and_then(|v| u32::try_from(v).ok())
 }
 
+/// A leading, total conjunct can reject wide rows before decoding the payload,
+/// even when the complete predicate needs the batch expression interpreter.
+/// Keep UNKNOWN: SQL may still evaluate a later conjunct (including warnings)
+/// on that row. Never look beyond the first unsupported conjunct.
+pub(in crate::engine::executor::select) fn storage_rejection_prefix(
+    filter: &Expr,
+    schema: &TableSchema,
+) -> Option<Expr> {
+    use DataTypeKind as T;
+    fn guard(term: &Expr, schema: &TableSchema) -> Option<Expr> {
+        let column = |expr: &Expr| simple_column_index_of(expr, schema);
+        let null_test = |expr: &Expr, negated| {
+            let Expr::Function {
+                name,
+                args,
+                distinct: false,
+            } = expr
+            else {
+                return None;
+            };
+            let [arg] = args.as_slice() else { return None };
+            if !name.eq_ignore_ascii_case("ISNULL") {
+                return None;
+            }
+            column(arg)?;
+            let value = Box::new(arg.clone());
+            Some(if negated {
+                Expr::IsNotNull(value)
+            } else {
+                Expr::IsNull(value)
+            })
+        };
+        match term {
+            Expr::IsNull(arg) | Expr::IsNotNull(arg) => {
+                column(arg)?;
+                Some(term.clone())
+            }
+            Expr::Function { .. } => null_test(term, false),
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => null_test(expr, true),
+            Expr::Binary { left, op, right }
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                ) =>
+            {
+                let (arg, constant) = if column(left).is_some() {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let col = &schema.columns[column(arg)?];
+                match (&col.data_type, constant.as_ref()) {
+                    (
+                        T::Char { .. } | T::VarChar { .. } | T::Text { .. },
+                        Expr::Literal(Literal::String(_))
+                        | Expr::BoundValue(Value::String(_) | Value::SmallString(_)),
+                    ) => {}
+                    (
+                        T::TinyInt | T::SmallInt | T::MediumInt | T::Int | T::BigInt,
+                        Expr::Literal(Literal::Int(_) | Literal::UInt(_))
+                        | Expr::BoundValue(Value::Int(_) | Value::UInt(_)),
+                    ) => {}
+                    _ => return None,
+                }
+                Some(if col.nullable {
+                    Expr::Binary {
+                        left: Box::new(term.clone()),
+                        op: BinaryOp::Or,
+                        right: Box::new(Expr::IsNull(arg.clone())),
+                    }
+                } else {
+                    term.clone()
+                })
+            }
+            _ => None,
+        }
+    }
+    let mut terms = Vec::new();
+    crate::parser::boolean::collect_expr_conjuncts(filter, &mut terms);
+    let guards = terms
+        .iter()
+        .map_while(|term| guard(term, schema))
+        .collect::<Vec<_>>();
+    if guards.len() == terms.len() || guards.is_empty() {
+        return None;
+    }
+    crate::parser::boolean::combine_conjuncts_left(guards)
+}
+
 pub(in crate::engine::executor::select) fn should_use_predicate_first_projected_scan(
     estimated_rows: f64,
     access_rows: f64,

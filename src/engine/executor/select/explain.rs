@@ -3846,10 +3846,11 @@ fn plan_select_with_inline_derived_for_explain(
         )?;
         let est = planner::estimated_rows(&inner_plan);
         if let Some(existing) = super::cte::lookup_cte(&key) {
-            super::cte::set_cte_result(
-                &key,
-                Arc::new(CteResult::stub_for_explain(existing.columns.clone(), est)),
-            );
+            let mut stub = CteResult::stub_for_explain(existing.columns.clone(), est);
+            if let SubQuery::Select(body) = &sub {
+                stub.join_keys = planner::derived_join_keys(db, body, stub.columns.len());
+            }
+            super::cte::set_cte_result(&key, Arc::new(stub));
         }
         cte_plans.insert(key.clone(), inner_plan);
         // Capture the prepared inner SELECT alongside its plan so EXPLAIN

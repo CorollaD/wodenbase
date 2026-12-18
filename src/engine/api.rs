@@ -3759,6 +3759,9 @@ pub struct CteResult {
     /// Defaults to 1 (no sharing) for results built outside the
     /// materialisation path (EXPLAIN stubs, recursive bodies).
     pub consumer_count: usize,
+    /// Output slot sets for join cardinality estimation only. Not an
+    /// execution constraint (nullable keys, coercions and collation changes).
+    pub(crate) join_keys: Vec<Vec<usize>>,
 }
 
 impl CteResult {
@@ -3779,6 +3782,7 @@ impl CteResult {
             stats: None,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         })
     }
 
@@ -3799,6 +3803,7 @@ impl CteResult {
             estimated_rows,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3820,6 +3825,7 @@ impl CteResult {
             estimated_rows,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3844,6 +3850,7 @@ impl CteResult {
             estimated_rows,
             spill: Some(spill),
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3860,6 +3867,7 @@ impl CteResult {
             estimated_rows,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
