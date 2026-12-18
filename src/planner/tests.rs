@@ -7064,3 +7064,59 @@ fn derived_input_join_estimates_preserve_selective_lookups_without_ndv() {
     assert_eq!(estimate(Some(capped)), default_eq_rows(80_000.0));
     assert_eq!(estimate(None), default_eq_rows(80_000.0));
 }
+
+#[test]
+fn alias_shadowing_keeps_unsafe_and_unkeyed_exists_in_their_scope() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE a(id INT, outer_only INT)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE b(id INT, flag INT, txt VARCHAR(10))")
+        .unwrap();
+    let db = engine.db_for_tests();
+    let assignment = normalized_select(
+        db,
+        "SELECT p.id FROM a p JOIN a x ON p.id=x.id
+         WHERE (@seen:=@seen+1)>0 AND NOT EXISTS (SELECT 1 FROM b x WHERE x.id=p.id)",
+    );
+    assert_eq!(assignment.joins.len(), 1);
+    for projection in [
+        "CAST(x.txt AS SIGNED)",
+        "1 / x.flag",
+        "JSON_LENGTH(x.txt)",
+        "x.txt = 0",
+    ] {
+        let sql = format!(
+            "SELECT p.id FROM a p JOIN a x ON p.id=x.id
+             WHERE EXISTS (SELECT {projection} FROM b x WHERE x.id=p.id)"
+        );
+        let select = normalized_select(db, &sql);
+        assert!(
+            matches!(select.selection, Some(Expr::Exists { .. })),
+            "{sql}"
+        );
+    }
+    for predicate in [
+        "x.id > p.id",
+        "x.id = p.id AND 1 / x.flag > 0",
+        "x.id = p.id AND CAST(x.txt AS SIGNED) = 0",
+        "x.id = p.id AND x.txt = 0",
+        "x.txt = p.id",
+        "x.id = 7",
+        "x.id = p.id AND RAND() > 0.1",
+        "x.id = p.id AND (@seen:=@seen+1)>0",
+        "x.id = p.id AND EXISTS (SELECT 1 FROM a x WHERE x.id=p.id)",
+        "x.id = p.id AND x.outer_only = 3",
+        "x.id = p.id LIMIT 0",
+    ] {
+        let sql = format!("SELECT p.id FROM a p JOIN a x ON p.id=x.id WHERE NOT EXISTS (SELECT 1 FROM b x WHERE {predicate})");
+        let select = normalized_select(db, &sql);
+        assert_eq!(select.joins.len(), 1, "{sql}");
+        assert!(
+            matches!(select.selection, Some(Expr::Exists { negated: true, .. })),
+            "{sql}"
+        );
+    }
+}

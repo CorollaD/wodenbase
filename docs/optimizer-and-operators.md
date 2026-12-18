@@ -125,6 +125,13 @@ The optimizer compares legal join orders and algorithms using cardinality,
 available indexes, ordering, memory, and hints. Outer joins, SEMI/ANTI joins,
 and correlated Apply operators constrain reordering to preserve SQL semantics.
 
+A correlated `EXISTS` or `NOT EXISTS` can become a semi or anti join even
+when an inner table reuses an outer alias. For eligible equality predicates
+the optimizer resolves references in their original scopes and assigns
+private aliases to conflicting inputs. The optimizer keeps the subquery boundary when it
+cannot prove the binding or when moving the predicate could change
+warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
+
 ### Join Algorithm Selection
 
 | Operator | Applicable shape | Execution characteristics |
