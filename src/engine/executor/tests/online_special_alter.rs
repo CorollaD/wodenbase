@@ -14,6 +14,11 @@ fn create_mixed(engine: &StorageQueryEngine) {
     engine.execute("INSERT INTO t VALUES(1,10,'quartz amber',ST_GeomFromText('POINT(1 1)')),(2,20,'silver quartz',ST_GeomFromText('POINT(2 2)'))").unwrap();
 }
 
+fn create_mixed_partitioned(engine: &StorageQueryEngine) {
+    engine.execute("CREATE TABLE t(id INT PRIMARY KEY,n INT,body TEXT,g GEOMETRY NOT NULL,INDEX ni(n),FULLTEXT ft(body),SPATIAL sp(g)) PARTITION BY HASH(id) PARTITIONS 3").unwrap();
+    engine.execute("INSERT INTO t VALUES(1,10,'quartz amber',ST_GeomFromText('POINT(1 1)')),(2,20,'silver quartz',ST_GeomFromText('POINT(2 2)'))").unwrap();
+}
+
 fn assert_derivatives(engine: &StorageQueryEngine) {
     let db = engine.database();
     let table = db.table("test.t").unwrap();
@@ -216,6 +221,14 @@ fn special_alter_renames_columns_replays_statistics_savepoints_and_final_tail() 
     changes.unwrap();
     tail.unwrap();
     result.unwrap();
+    // A small tail must still take the bounded final-replay path.
+    let snapshot = engine
+        .database()
+        .alter_copy_job_snapshots()
+        .into_iter()
+        .find(|job| job.table == "t")
+        .unwrap();
+    assert_eq!(snapshot.catch_up_passes, 1);
     assert_derivatives(&engine);
     assert_eq!(
         rows(
@@ -365,7 +378,11 @@ fn special_alter_crash_child() {
     };
     let directory = std::env::var("WB_SPECIAL_ALTER_CRASH_DIR").unwrap();
     let engine = Arc::new(open_strict_test_engine(std::path::Path::new(&directory)));
-    create_mixed(&engine);
+    if phase.starts_with("batch_partition_") {
+        create_mixed_partitioned(&engine);
+    } else {
+        create_mixed(&engine);
+    }
     if phase == "cleanup" {
         let point = rows(&engine, "SELECT ST_GeomFromText('POINT(8 8)')")[0][0].clone();
         insert_fixture_rows(
@@ -386,7 +403,7 @@ fn special_alter_crash_child() {
         engine
             .database()
             .install_fulltext_copy_statistics_test_hook()
-    } else if phase == "before" {
+    } else if phase == "before" || phase.starts_with("batch_") {
         engine.database().install_online_copy_publish_test_hook()
     } else {
         engine.database().install_vector_copy_commit_test_hook()
@@ -407,6 +424,23 @@ fn special_alter_crash_child() {
     if phase != "after" && phase != "cleanup" {
         engine.execute("UPDATE t SET n=11,body='committed quartz',g=ST_GeomFromText('POINT(3 3)') WHERE id=1").unwrap();
     }
+    if phase.starts_with("batch_") {
+        engine.execute("INSERT INTO t SELECT n,n,'batch quartz',ST_GeomFromText('POINT(8 8)') FROM generate_series(100,699) g(n)").unwrap();
+        let next = match phase.as_str() {
+            "batch_before" => engine.database().install_online_copy_publish_test_hook(),
+            "batch_after" => engine.database().install_vector_copy_commit_test_hook(),
+            // Both points follow the retry flush, bracketing catalog commit.
+            "batch_partition_before" => engine.database().install_copy_file_stage_test_hook(3),
+            "batch_partition_after" => engine.database().install_copy_file_stage_test_hook(4),
+            _ => unreachable!(),
+        };
+        hook.release();
+        assert!(
+            next.wait_until_reached(crate::util::file::test_wait_timeout(Duration::from_secs(
+                10
+            )))
+        );
+    }
     if phase == "cleanup" {
         hook.release();
         ddl.join().unwrap();
@@ -421,7 +455,16 @@ fn special_alter_crash_child() {
 
 #[test]
 fn special_alter_recovers_before_and_after_publication() {
-    for phase in ["baseline", "before", "after", "cleanup"] {
+    for phase in [
+        "baseline",
+        "before",
+        "after",
+        "cleanup",
+        "batch_before",
+        "batch_after",
+        "batch_partition_before",
+        "batch_partition_after",
+    ] {
         let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -441,14 +484,35 @@ fn special_alter_recovers_before_and_after_publication() {
         );
         let engine = open_strict_test_engine(dir.path());
         assert_derivatives(&engine);
-        assert_eq!(
-            engine.database().table("test.t").unwrap().active_generation,
-            if phase != "after" && phase != "cleanup" {
-                1
-            } else {
-                2
-            }
-        );
+        if phase.starts_with("batch_") {
+            assert_eq!(
+                rows(
+                    &engine,
+                    "SELECT COUNT(*) FROM t WHERE MATCH(body) AGAINST('batch' IN BOOLEAN MODE)"
+                ),
+                vec![vec![Value::Int(600)]]
+            );
+        }
+        if phase.starts_with("batch_partition_") {
+            let cols = rows(&engine, "SHOW COLUMNS FROM t LIKE 'n'");
+            assert_eq!(
+                cols[0][1].to_display_string(),
+                if phase.ends_with("_after") {
+                    "bigint"
+                } else {
+                    "int"
+                }
+            );
+        } else {
+            assert_eq!(
+                engine.database().table("test.t").unwrap().active_generation,
+                if !matches!(phase, "after" | "cleanup" | "batch_after") {
+                    1
+                } else {
+                    2
+                }
+            );
+        }
         assert_eq!(
             rows(&engine, "SELECT n,ST_AsText(g) FROM t WHERE id=1"),
             vec![vec![
@@ -608,7 +672,7 @@ fn special_alter_charset_conversion_replays_data_and_fences_old_generation_views
 
 #[test]
 fn special_alter_chases_large_posting_and_spatial_write_bursts() {
-    let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
     let engine = Arc::new(open_strict_test_engine(dir.path()));
     create_mixed(&engine);
     let hook = engine.database().install_online_copy_publish_test_hook();
@@ -638,6 +702,12 @@ fn special_alter_chases_large_posting_and_spatial_write_bursts() {
     let result = ddl.join().unwrap();
     assert!(reached, "{result:?}");
     result.unwrap();
+    // Success alone also admits an expensive replay entirely under X.
+    // The burst must cause a second writable catch-up before publication.
+    assert_eq!(
+        rows(&engine, "SELECT CATCH_UP_PASSES, REPLAYED_ROWS FROM information_schema.WB_DDL_JOBS WHERE TABLE_NAME='t'"),
+        vec![vec![Value::Int(2), Value::Int(1500)]]
+    );
     assert_derivatives(&engine);
     assert_eq!(
         rows(
@@ -743,4 +813,163 @@ fn special_alter_retires_old_corpora_in_bounded_restartable_batches() {
         rows(&engine, "SELECT body FROM t WHERE id=1"),
         vec![vec![Value::String("current quartz".into())]]
     );
+}
+
+#[test]
+fn special_alter_rechecks_tail_after_waiting_for_the_writer() {
+    for partitioned in [false, true] {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = Arc::new(open_strict_test_engine(dir.path()));
+        if partitioned {
+            create_mixed_partitioned(&engine);
+        } else {
+            create_mixed(&engine);
+        }
+        let publish = engine.database().install_online_copy_publish_test_hook();
+        let waiting = engine
+            .database()
+            .install_online_index_long_lived_wait_test_hook();
+        let worker = engine.clone();
+        let ddl = std::thread::spawn(move || {
+            let mut session = SessionContext::default();
+            session.connection_id = 31101;
+            worker.execute_with_session(&mut session, "ALTER TABLE t MODIFY n BIGINT, LOCK=NONE")
+        });
+        let wait = crate::util::file::test_wait_timeout(Duration::from_secs(10));
+        assert!(publish.wait_until_reached(wait));
+        let mut writer = SessionContext::default();
+        writer.connection_id = 31102;
+        engine.execute_with_session(&mut writer, "BEGIN").unwrap();
+        engine
+            .execute_with_session(&mut writer, "UPDATE t SET n=11 WHERE id=1")
+            .unwrap();
+        let burst = "INSERT INTO t SELECT n,n,'burst quartz',ST_GeomFromText('POINT(8 8)') FROM generate_series(100,699) g(n)";
+        // Exercise a deferred cohort and a cohort first arriving during MDL
+        // admission. Neither should consume every writable pass or replay under X.
+        if partitioned {
+            engine.execute_with_session(&mut writer, burst).unwrap();
+        }
+        publish.release();
+        let blocked = waiting.wait_until_reached(wait);
+        let write = (|| {
+            for sql in [
+                "SAVEPOINT s",
+                "INSERT INTO t VALUES(3,3,'discarded',ST_GeomFromText('POINT(3 3)'))",
+                "ROLLBACK TO s",
+                "COMMIT",
+            ] {
+                if sql == "COMMIT" && !partitioned {
+                    engine.execute_with_session(&mut writer, burst)?;
+                }
+                engine.execute_with_session(&mut writer, sql)?;
+            }
+            Ok::<_, QueryError>(())
+        })();
+        let replayed = engine.database().install_online_copy_publish_test_hook();
+        waiting.release();
+        if write.is_err() {
+            let _ = engine.execute_with_session(&mut writer, "ROLLBACK");
+        }
+        let caught_up = replayed.wait_until_reached(wait);
+        let mut reader = SessionContext::default();
+        reader.connection_id = 31103;
+        reader.sysvars.lock_wait_timeout = Some(0);
+        let read = engine
+            .execute_with_session(&mut reader, "SELECT COUNT(*) FROM t")
+            .and_then(QueryResponse::materialize);
+        replayed.release();
+        let result = ddl.join().unwrap();
+        assert!(caught_up, "{result:?}");
+        assert_eq!(
+            support::result_rows(read.unwrap()),
+            vec![vec![Value::Int(602)]]
+        );
+        assert!(blocked, "{result:?}");
+        write.unwrap();
+        result.unwrap();
+        let job = engine
+            .database()
+            .alter_copy_job_snapshots()
+            .into_iter()
+            .find(|s| s.table == "t")
+            .unwrap();
+        assert_eq!(job.cutover_retries, 1);
+        assert_eq!(job.catch_up_passes, if partitioned { 3 } else { 2 });
+        assert_eq!(
+            rows(&engine, "SELECT id,n FROM t WHERE id<100 ORDER BY id"),
+            vec![
+                vec![Value::Int(1), Value::Int(11)],
+                vec![Value::Int(2), Value::Int(20)]
+            ]
+        );
+        assert_eq!(
+            rows(
+                &engine,
+                "SELECT COUNT(*) FROM t WHERE MATCH(body) AGAINST('burst' IN BOOLEAN MODE)"
+            ),
+            vec![vec![Value::Int(600)]]
+        );
+        assert_derivatives(&engine);
+    }
+}
+
+#[test]
+fn special_alter_cancel_after_batched_replay_keeps_committed_source() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = Arc::new(open_strict_test_engine(dir.path()));
+    create_mixed(&engine);
+    let original = engine.database().table("test.t").unwrap().active_generation;
+    let publish = engine.database().install_online_copy_publish_test_hook();
+    let worker = engine.clone();
+    let ddl = std::thread::spawn(move || {
+        let mut session = SessionContext::default();
+        session.connection_id = 31201;
+        worker.execute_with_session(&mut session, "ALTER TABLE t MODIFY n BIGINT, LOCK=NONE")
+    });
+    let wait = crate::util::file::test_wait_timeout(Duration::from_secs(10));
+    assert!(publish.wait_until_reached(wait));
+    engine.execute("INSERT INTO t SELECT n,n,'late quartz',ST_GeomFromText('POINT(8 8)') FROM generate_series(100,699) g(n)").unwrap();
+    let after = engine.database().install_online_copy_publish_test_hook();
+    publish.release();
+    let reached = after.wait_until_reached(wait);
+    let job = engine
+        .database()
+        .alter_copy_job_snapshots()
+        .into_iter()
+        .find(|s| s.table == "t")
+        .unwrap();
+    let mut writer = SessionContext::default();
+    writer.connection_id = 31202;
+    writer.sysvars.lock_wait_timeout = Some(0);
+    let write =
+        engine.execute_with_session(&mut writer, "UPDATE t SET body='survivor' WHERE id=100");
+    let cancelled = engine.database().cancel_ddl_job(job.job_id);
+    after.release();
+    let result = ddl.join().unwrap();
+    assert!(
+        reached && job.cancel_allowed && job.replayed_rows == 600,
+        "{result:?}"
+    );
+    write.unwrap();
+    cancelled.unwrap();
+    assert_eq!(result.unwrap_err().code(), 1317);
+    assert_derivatives(&engine);
+    drop(engine);
+    let engine = open_strict_test_engine(dir.path());
+    assert_eq!(
+        engine.database().table("test.t").unwrap().active_generation,
+        original
+    );
+    assert_eq!(
+        rows(&engine, "SELECT COUNT(*) FROM t"),
+        vec![vec![Value::Int(602)]]
+    );
+    assert_eq!(
+        rows(
+            &engine,
+            "SELECT id FROM t WHERE MATCH(body) AGAINST('survivor' IN BOOLEAN MODE)"
+        ),
+        vec![vec![Value::Int(100)]]
+    );
+    assert_derivatives(&engine);
 }
