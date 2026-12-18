@@ -95,7 +95,8 @@ pub(super) fn exists_body<'a>(
     }
     bind(body.selection.as_mut()?)?;
     let predicate = body.selection.as_ref()?;
-    let column_type = |alias: &str, name: &str| {
+    let column_type = |alias: Option<&str>, name: &str| {
+        let alias = alias?;
         if let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(alias)) {
             source_column_type(db, inner, &local, i, name)
         } else {
@@ -109,7 +110,7 @@ pub(super) fn exists_body<'a>(
     for filter in
         std::iter::once(predicate).chain(body.joins.iter().filter_map(|j| j.condition.as_ref()))
     {
-        if !safe_predicate(filter, &column_type) {
+        if !predicate_safe_to_reorder(filter, &column_type) {
             return None;
         }
     }
@@ -269,59 +270,4 @@ fn source_column_type(
     }
     let cte = crate::engine::executor::cte::lookup_cte(&source.name)?;
     Some(cte.columns.get(slot)?.column_type)
-}
-
-/// Determinism alone does not preserve diagnostics. A lifted filter may
-/// inspect unmatched rows or evaluate only once per build key. Keep casts,
-/// arithmetic, mixed-domain coercions and unknown bindings on Apply.
-fn safe_predicate(expr: &Expr, column: &impl Fn(&str, &str) -> Option<ColumnType>) -> bool {
-    use ColumnType::*;
-    let domain = |arg: &Expr| {
-        let ty = match arg {
-            Expr::CompoundIdentifier(parts) if parts.len() == 2 => column(&parts[0], &parts[1])?,
-            Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Bool(_))
-            | Expr::BoundValue(Value::Int(_) | Value::UInt(_)) => LongLong,
-            Expr::Literal(Literal::String(_))
-            | Expr::BoundValue(Value::String(_) | Value::SmallString(_)) => VarString,
-            _ => return None,
-        };
-        match ty {
-            Tiny | Short | MediumInt | Long | LongLong => Some(LongLong),
-            VarString
-            | Blob
-            | Decimal { .. }
-            | Float
-            | Double
-            | Date
-            | DateTime
-            | Time
-            | Timestamp => Some(ty),
-            _ => None,
-        }
-    };
-    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
-        Expr::Binary {
-            op: BinaryOp::And | BinaryOp::Or,
-            ..
-        }
-        | Expr::Unary {
-            op: UnaryOp::Not, ..
-        } => Ok(true),
-        Expr::Binary { op, left, right }
-            if crate::parser::boolean::is_comparison!(op)
-                && domain(left).is_some_and(|l| Some(l) == domain(right)) =>
-        {
-            Ok(false)
-        }
-        // WHERE on a NOT NULL DATE/DATETIME can match a zero date.
-        // The same IS NULL in a lifted ON clause has ordinary NULL semantics.
-        Expr::IsNull(value) if domain(value).is_some_and(|ty| !matches!(ty, Date | DateTime)) => {
-            Ok(false)
-        }
-        Expr::IsNotNull(value) if matches!(value.as_ref(), Expr::CompoundIdentifier(_)) => {
-            Ok(false)
-        }
-        _ => Err(()),
-    })
-    .is_ok()
 }
