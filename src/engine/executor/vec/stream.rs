@@ -87,6 +87,13 @@ pub trait ParallelBatchWorker: Send {
     ) -> Result<(), QueryError>;
 }
 
+/// Physical slots in the current operator's output. Only transparent
+/// projections and the single checked key computation may translate them.
+pub enum IntegerJoinKey {
+    Column(usize),
+    Arithmetic(usize, crate::parser::BinaryOp, usize),
+}
+
 pub trait BatchOperator {
     fn schema(&self) -> &Arc<BatchSchema>;
     /// The consumer needs only the first N visible output rows, including
@@ -141,6 +148,16 @@ pub trait BatchOperator {
     /// An unopened source can use component domains as optional physical
     /// candidates while the complete tuple filter remains authoritative.
     fn benefits_from_runtime_key_components(&self, _keys: &[crate::parser::Expr]) -> bool {
+        false
+    }
+
+    /// Keep a computed join key local to its direct input. General filter
+    /// pushdown can cross operators where skipping evaluation is observable.
+    fn install_integer_join_key(
+        &mut self,
+        _key: IntegerJoinKey,
+        _domain: &Arc<crate::engine::executor::select::bloom::ExactIntKeySet>,
+    ) -> bool {
         false
     }
 

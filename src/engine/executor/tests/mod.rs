@@ -12,6 +12,7 @@ mod collated_constant_in;
 mod critical_audit;
 mod ddl_lock_contract;
 mod ddl_publish_lock;
+mod derived_distinct_count;
 mod distinct_order_by;
 mod dml_metadata_audit_1109;
 mod engine_status;

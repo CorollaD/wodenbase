@@ -459,7 +459,8 @@ spill metrics.
 and progress mechanisms. `WB_DDL_COPY_MAX_FINAL_MS` (default 5000 ms, at most
 60000 ms) bounds the tail replay time inside the final exclusive barrier.
 Online COPY allows up to 100,000 change-log entries and 16 MiB of row values
-in the final replay. After three unsuccessful catch-up passes it blocks new
+in the final replay. Expensive index maintenance can trigger an earlier
+catch-up pass below those limits. After three unsuccessful catch-up passes it blocks new
 writes to drain the backlog before exclusive publication. This also applies
 to `ALTER TABLE ... LOCK=NONE`. The drain, file syncs and metadata commits
 can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /

@@ -214,6 +214,16 @@ fn combine(
     schema: Arc<BatchSchema>,
     op: crate::parser::SetOp,
 ) -> Result<Option<Vec<Batch>>, QueryError> {
+    if let [Lane::Integer] = types {
+        if matches!(
+            op,
+            crate::parser::SetOp::Intersect | crate::parser::SetOp::Except
+        ) {
+            if let Some(output) = dense_integer_set(frames, bounds[0], &schema, op)? {
+                return Ok(Some(output));
+            }
+        }
+    }
     let mut offsets = Vec::with_capacity(types.len());
     let mut bits = 0u32;
     for &(min, max, present) in bounds {
@@ -339,6 +349,71 @@ fn combine(
     }
     if let Some(frame) = current {
         emit(frame, &mut selected, &mut output, &mut output_charge)?;
+    }
+    Ok(Some(output))
+}
+
+/// One bit is enough for DISTINCT membership. Mark the right domain, then
+/// consume each matching left key exactly once in first-occurrence order.
+/// Token zero represents NULL, independently of the signed integer range.
+fn dense_integer_set(
+    frames: &[(bool, Batch)],
+    (min, max, present): (i128, i128, bool),
+    schema: &Arc<BatchSchema>,
+    op: crate::parser::SetOp,
+) -> Result<Option<Vec<Batch>>, QueryError> {
+    let domain = if present { max - min + 2 } else { 1 };
+    let mut max_batch = 0;
+    let mut rows = 0usize;
+    for (_, batch) in frames {
+        let count = batch.visible_rows();
+        if count > DEFAULT_BATCH_ROWS || batch.num_rows() > u32::MAX as usize {
+            return Ok(None);
+        }
+        max_batch = max_batch.max(count);
+        rows = rows.saturating_add(count);
+    }
+    // Limit sparse domains to one byte of bitmap per input row.
+    if domain > rows as i128 * 8 || domain > usize::MAX as i128 {
+        return Ok(None);
+    }
+    let words = (domain as usize).div_ceil(64);
+    let mut scratch = ScopedCharge::new(0);
+    if !scratch.add_within(words * 8 + max_batch * 4, usize::MAX) {
+        return Ok(None);
+    }
+    let mut bits = mem_budget::try_vec_with_capacity::<u64>(words, "integer set bitmap")?;
+    bits.resize(words, 0);
+    let intersect = op == crate::parser::SetOp::Intersect;
+    let mut output = Vec::new();
+    let mut selected = mem_budget::try_vec_with_capacity(max_batch, "integer set positions")?;
+    for right in [true, false] {
+        for (_, batch) in frames.iter().filter(|(side, _)| *side == right) {
+            crate::engine::cancel::check_cancelled()?;
+            let column = &batch.columns()[0];
+            for row in batch.visible_indices() {
+                let token = value(Lane::Integer, column, row)
+                    .expect("validated integer lane")
+                    .map_or(0, |v| (v - min + 1) as usize);
+                let word = &mut bits[token / 64];
+                let mask = 1u64 << (token % 64);
+                if right {
+                    *word |= mask;
+                } else if (*word & mask != 0) == intersect {
+                    *word ^= mask;
+                    selected.push(row as u32);
+                }
+            }
+            if !selected.is_empty() {
+                let mut charge = ScopedCharge::new(0);
+                if !charge.add_within(selected.len() * 16 + 1152, usize::MAX) {
+                    return Ok(None);
+                }
+                let result = Batch::new(schema.clone(), vec![column.take_indices_exact(&selected)]);
+                output.push(result.with_memory_charge(charge)?);
+                selected.clear();
+            }
+        }
     }
     Ok(Some(output))
 }
@@ -515,6 +590,66 @@ mod tests {
                 drop(right);
                 assert_eq!(budget.used(), 0);
                 assert!(budget.terminal_oom().is_none());
+            });
+        }
+    }
+    #[test]
+    fn dense_integer_set_consumes_first_left_occurrence_and_releases_bitmap() {
+        use crate::parser::SetOp;
+        let schema = Arc::new(BatchSchema::new(vec![BatchField {
+            table: "x".into(),
+            alias: None,
+            name: "v".into(),
+            column_type: ColumnType::LongLong,
+            source: Default::default(),
+        }]));
+        let input = |data: &[Option<i64>]| {
+            Batch::new(
+                schema.clone(),
+                vec![ColumnVector::from_values(
+                    data.iter()
+                        .map(|v| v.map_or(Value::Null, Value::Int))
+                        .collect(),
+                )],
+            )
+        };
+        let frames = vec![
+            (
+                false,
+                input(&[Some(-3), None, Some(0), Some(4)]).with_selection(
+                    crate::engine::executor::vec::batch::Selection::Indices(vec![3, 1, 3, 0, 2]),
+                ),
+            ),
+            (false, input(&[Some(-3), Some(2), None])),
+            (true, input(&[None, Some(-3), Some(4), Some(-3)])),
+        ];
+        for (op, expected) in [
+            (
+                SetOp::Intersect,
+                vec![Value::Int(4), Value::Null, Value::Int(-3)],
+            ),
+            (SetOp::Except, vec![Value::Int(0), Value::Int(2)]),
+        ] {
+            let budget = Arc::new(MemBudget::new(1024 * 1024));
+            with_query_budget(budget.clone(), || {
+                let output = dense_integer_set(&frames, (-3, 4, true), &schema, op)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    rows(&output).into_iter().flatten().collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(budget.used() > 0);
+                drop(output);
+                assert_eq!(budget.used(), 0);
+                assert!(dense_integer_set(
+                    &frames,
+                    (i64::MIN as i128, i64::MAX as i128, true),
+                    &schema,
+                    op
+                )
+                .unwrap()
+                .is_none());
             });
         }
     }

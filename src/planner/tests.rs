@@ -210,43 +210,84 @@ fn independent_inner_join_can_precede_a_preserved_join() {
     ] {
         engine.execute(sql).unwrap();
     }
-    let Statement::Select(select) = crate::parser::parse_statement(
-        "SELECT f.id,o.v FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1"
-    ).unwrap() else { panic!("SELECT") };
-    let plan = plan_select(engine.db_for_tests(), &select)
-        .unwrap()
-        .physical;
-    let mut below_preserved = false;
-    plan.any(|node| {
-        if let PhysicalPlan::HashJoin {
-            left,
-            join_type: JoinType::Left,
-            ..
-        }
-        | PhysicalPlan::IndexNestedLoopJoin {
-            left,
-            join_type: JoinType::Left,
-            ..
-        } = node
-        {
-            below_preserved |= left.any(|node| {
-                collect_physical_plan_tables(node)
-                    .iter()
-                    .any(|table| table.schema.name.ends_with("island_dim"))
-            });
-        }
-        false
-    });
-    assert!(
-        below_preserved,
-        "the selective independent dimension must be available below the preserved join: {plan:?}"
-    );
+    let reordered = |sql: &str| {
+        let Statement::Select(select) = crate::parser::parse_statement(sql).unwrap() else {
+            panic!("SELECT")
+        };
+        let plan = plan_select(engine.db_for_tests(), &select)
+            .unwrap()
+            .physical;
+        let mut below_preserved = false;
+        plan.any(|node| {
+            if let PhysicalPlan::HashJoin {
+                left,
+                join_type: JoinType::Left,
+                ..
+            }
+            | PhysicalPlan::IndexNestedLoopJoin {
+                left,
+                join_type: JoinType::Left,
+                ..
+            } = node
+            {
+                below_preserved |= left.any(|node| {
+                    collect_physical_plan_tables(node)
+                        .iter()
+                        .any(|table| table.alias.as_deref() == Some("d"))
+                });
+            }
+            false
+        });
+        below_preserved
+    };
+    for projection in ["f.id,o.v", "o.v,f.*", "*", "d.*,f.*,o.*,f.*"] {
+        let sql = format!("SELECT {projection} FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1");
+        assert!(
+            reordered(&sql),
+            "expected selective join before LEFT JOIN: {sql}"
+        );
+    }
+    assert!(!reordered("SELECT f.* FROM island_dim f LEFT JOIN island_optional o ON f.d=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1"));
+    // The same query can see an empty or populated materialized input.
+    // Empty builds short-circuit the written order. Broad joins should
+    // keep the scan even if the dimension itself consists of few keys.
+    for (key_count, expect_reorder) in [(0, false), (1, true), (10, false), (50, false)] {
+        let rows = (0..key_count).map(|key| vec![Value::Int(key)]).collect();
+        let dim = crate::engine::api::CteResult::materialized(
+            vec![Column {
+                name: "d".into(),
+                column_type: ColumnType::Long,
+                source: Default::default(),
+            }],
+            rows,
+        );
+        crate::engine::executor::cte::with_cte_registry_extended(
+            HashMap::from([("small_island_dim".into(), Arc::new(dim))]),
+            || {
+                assert_eq!(
+                    reordered("SELECT f.* FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN small_island_dim d ON f.d=d.d"),
+                    expect_reorder, "{key_count} keys"
+                );
+            },
+        );
+    }
+    for sql in [
+        "SELECT * FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON o.id=d.d WHERE d.flag=1",
+        "SELECT STRAIGHT_JOIN f.* FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1",
+        "SELECT f.* FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id AND 1/(o.v-f.d)>0 JOIN island_dim d ON f.d=d.d WHERE d.flag=1",
+        "SELECT f.* FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id AND o.v='bad' JOIN island_dim d ON f.d=d.d WHERE d.flag=1",
+        "SELECT o.v,f.*,RAND() FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1",
+    ] {
+        assert!(!reordered(sql), "must preserve join dependency or evaluation order: {sql}");
+    }
     engine
         .execute("INSERT INTO island_optional VALUES(1,-1),(NULL,22),(101,NULL)")
         .unwrap();
     for sql in [
         "SELECT f.id,o.v,d.flag FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1 ORDER BY f.id,o.v",
         "SELECT f.id,o.v,d.flag FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1 AND o.v IS NULL ORDER BY f.id,o.v",
+        "SELECT * FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1 ORDER BY f.id,o.v",
+        "SELECT o.v,f.*,f.id AS tag,d.*,f.* FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1 ORDER BY f.id,o.v",
         "SELECT f.*,o.*,d.* FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON f.d=d.d WHERE d.flag=1 ORDER BY f.id,o.v",
         "SELECT f.id,o.v,d.flag FROM island_fact f LEFT JOIN island_optional o ON f.id=o.id JOIN island_dim d ON o.id=d.d WHERE d.flag=1 ORDER BY f.id,o.v",
     ] {
@@ -7063,4 +7104,123 @@ fn derived_input_join_estimates_preserve_selective_lookups_without_ndv() {
     capped.columns[0].ndv = None;
     assert_eq!(estimate(Some(capped)), default_eq_rows(80_000.0));
     assert_eq!(estimate(None), default_eq_rows(80_000.0));
+}
+
+#[test]
+fn alias_shadowing_keeps_unsafe_and_unkeyed_exists_in_their_scope() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE a(id INT, outer_only INT)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE b(id INT, flag INT, txt VARCHAR(10))")
+        .unwrap();
+    let db = engine.db_for_tests();
+    let assignment = normalized_select(
+        db,
+        "SELECT p.id FROM a p JOIN a x ON p.id=x.id
+         WHERE (@seen:=@seen+1)>0 AND NOT EXISTS (SELECT 1 FROM b x WHERE x.id=p.id)",
+    );
+    assert_eq!(assignment.joins.len(), 1);
+    for projection in [
+        "CAST(x.txt AS SIGNED)",
+        "1 / x.flag",
+        "JSON_LENGTH(x.txt)",
+        "x.txt = 0",
+    ] {
+        let sql = format!(
+            "SELECT p.id FROM a p JOIN a x ON p.id=x.id
+             WHERE EXISTS (SELECT {projection} FROM b x WHERE x.id=p.id)"
+        );
+        let select = normalized_select(db, &sql);
+        assert!(
+            matches!(select.selection, Some(Expr::Exists { .. })),
+            "{sql}"
+        );
+    }
+    for predicate in [
+        "x.id > p.id",
+        "x.id = p.id AND 1 / x.flag > 0",
+        "x.id = p.id AND CAST(x.txt AS SIGNED) = 0",
+        "x.id = p.id AND x.txt = 0",
+        "x.txt = p.id",
+        "x.id = 7",
+        "x.id = p.id AND RAND() > 0.1",
+        "x.id = p.id AND (@seen:=@seen+1)>0",
+        "x.id = p.id AND EXISTS (SELECT 1 FROM a x WHERE x.id=p.id)",
+        "x.id = p.id AND x.outer_only = 3",
+        "x.id = p.id LIMIT 0",
+    ] {
+        let sql = format!("SELECT p.id FROM a p JOIN a x ON p.id=x.id WHERE NOT EXISTS (SELECT 1 FROM b x WHERE {predicate})");
+        let select = normalized_select(db, &sql);
+        assert_eq!(select.joins.len(), 1, "{sql}");
+        assert!(
+            matches!(select.selection, Some(Expr::Exists { negated: true, .. })),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn leading_range_has_no_equality_discount_in_index_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE ranges_in (k INT, v INT, INDEX kr(k,v))")
+        .unwrap();
+    engine.execute("CREATE TABLE ranges_out (k INT)").unwrap();
+    engine
+        .execute("INSERT INTO ranges_in SELECT n,n FROM generate_series(1,200) g(n)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE ranges_in").unwrap();
+    let db = engine.db_for_tests();
+    let table = |name, rows| {
+        let schema = db.table(name).unwrap();
+        PhysicalPlan::SeqScan {
+            table: PlanTable::new(schema.id, schema, None),
+            filter: None,
+            estimated_rows: rows,
+            access_rows: rows,
+            cost: crate::engine::cbo::Cost::scalar(1.0),
+            possible_keys: vec![],
+            runtime_filters: vec![],
+            hint_note: None,
+            projected_columns: None,
+        }
+    };
+    let left = table("ranges_out", 200.0);
+    let right = table("ranges_in", 200.0);
+    for predicate in ["ranges_in.k>ranges_out.k", "ranges_out.k>=ranges_in.k"] {
+        let expr = parsed_filter(&format!("SELECT 1 WHERE {predicate}"));
+        let (inner, index, prefix, range, _) =
+            dependent_range_join_index(&left, &right, Some(&expr), &[]).unwrap();
+        assert!(range && prefix == 0);
+        let rows = estimate_index_nlj_rows(
+            &left,
+            &inner,
+            &index,
+            prefix,
+            200.0,
+            JoinType::Inner,
+            Some(&expr),
+        );
+        let expected = 200.0 * 200.0 * crate::engine::cbo::cbo_consts().default_range_selectivity();
+        assert!(
+            (rows - expected).abs() < 1e-6,
+            "{predicate}: {rows} != {expected}"
+        );
+        let plan = choose_join_with_hints(
+            &crate::engine::cbo::CboContext::defaults_for_test(),
+            table("ranges_out", 100_000.0),
+            table("ranges_in", 200.0),
+            JoinType::Inner,
+            Some(expr),
+            &[],
+        );
+        assert!(
+            matches!(plan, PhysicalPlan::NestedLoopJoin { .. }),
+            "repeated broad probes must compete with a single scan: {plan:?}"
+        );
+    }
 }

@@ -4098,7 +4098,28 @@ fn materialize_recursive(
             "The used SELECT statements have a different number of columns",
         ));
     }
-    let identity_assignments = scalar_step.as_ref().map(|step| step.identity_assignments());
+    // Multi-input terms can fan out, but still arrive as complete batches.
+    // With fixed-width numeric targets, assign every field before appending
+    // to both spools. Only a unary binding can prove identity assignments.
+    let identity_assignments = scalar_step
+        .as_ref()
+        .map(|step| step.identity_assignments())
+        .or_else(|| {
+            (union_all
+                && total_columns.iter().all(|column| {
+                    matches!(
+                        column.column_type,
+                        ColumnType::Tiny
+                            | ColumnType::Short
+                            | ColumnType::MediumInt
+                            | ColumnType::Long
+                            | ColumnType::LongLong
+                            | ColumnType::Float
+                            | ColumnType::Double
+                    )
+                }))
+            .then(|| vec![false; total_columns.len()])
+        });
     // A unary recursive term cannot fan out a single-row delta. Bind its
     // existing scalar kernels once and alternate two admitted row buffers,
     // rather than reopening a batch graph and publishing a new working spool

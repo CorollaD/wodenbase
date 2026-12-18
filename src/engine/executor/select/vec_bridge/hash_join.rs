@@ -24,7 +24,7 @@ use crate::engine::executor::vec::{
     batch::{Batch, ColumnVector, Selection, DEFAULT_BATCH_ROWS},
     expr_batch, hash_agg as vec_hash_agg, hash_join as vec_hash_join,
     schema::BatchSchema,
-    stream::{BatchOperator, BatchProperties, MaterializedBatchOperator},
+    stream::{BatchOperator, BatchProperties, IntegerJoinKey, MaterializedBatchOperator},
 };
 use crate::parser::Expr;
 use crate::planner::{BuildSide, PhysicalPlan};
@@ -539,6 +539,13 @@ pub(in crate::engine::executor::select) fn try_vec_hash_join(
     Ok(Some(batches_to_plan_rows(out_batches, out_template)?))
 }
 
+/// A missing physical plan or expression list does not imply a
+/// Cartesian bucket. Only the NLJ lowering creates synthetic keys.
+enum ProbeKeySource {
+    Equality(Vec<Expr>),
+    Constant(Option<ordered_range::RangeFilter>),
+}
+
 pub(crate) struct HashJoinBatchOperator<'a> {
     build_plan: Option<&'a PhysicalPlan>,
     probe_estimated_rows: u64,
@@ -549,7 +556,7 @@ pub(crate) struct HashJoinBatchOperator<'a> {
     probe: Box<dyn BatchOperator + 'a>,
     build_keys: Vec<usize>,
     probe_keys: Vec<usize>,
-    probe_key_exprs: Vec<Expr>,
+    probe_key_source: ProbeKeySource,
     key_collations: Vec<Option<u16>>,
     null_safe: Vec<bool>,
     join_type: crate::parser::JoinType,
@@ -847,8 +854,13 @@ impl HashJoinBatchOperator<'_> {
         if rows == 0 {
             return;
         }
-        let keys = if self.probe_key_exprs.len() == self.probe_keys.len() {
-            self.probe_key_exprs.clone()
+        // Both synthetic keys are the same non-NULL constant. A filter
+        // over that bucket cannot reject a probe.
+        let ProbeKeySource::Equality(expressions) = &self.probe_key_source else {
+            return;
+        };
+        let keys = if expressions.len() == self.probe_keys.len() {
+            expressions.clone()
         } else {
             let mut keys = Vec::with_capacity(self.probe_keys.len());
             for &index in &self.probe_keys {
@@ -893,6 +905,31 @@ impl HashJoinBatchOperator<'_> {
             &self.key_collations,
             self.probe_estimated_rows,
         ) {
+            if self.join_type == crate::parser::JoinType::Inner
+                && self.null_safe == [false]
+                && rows <= 2 * DEFAULT_BATCH_ROWS
+                && payload.columns[self.build_keys[0]].as_i64_slice().is_some()
+                && matches!(
+                    keys.as_slice(),
+                    [Expr::Binary {
+                        op: crate::parser::BinaryOp::Add | crate::parser::BinaryOp::Sub,
+                        ..
+                    }]
+                )
+                && vec_hash_join::schema_column_uses_i64_lane(
+                    self.build.schema(),
+                    self.build_keys[0],
+                )
+                && vec_hash_join::schema_column_uses_i64_lane(
+                    &self.probe_schema,
+                    self.probe_keys[0],
+                )
+                && self
+                    .probe
+                    .install_integer_join_key(IntegerJoinKey::Column(self.probe_keys[0]), &filter)
+            {
+                return;
+            }
             let rejected = Arc::new(std::sync::OnceLock::new());
             let installed = self
                 .probe
@@ -1645,7 +1682,7 @@ impl HashJoinBatchOperator<'_> {
                 } else if preserve_build
                     && self.join_type == JoinType::Full
                     && native_i64_pair
-                    && self.probe_key_exprs.iter().all(is_simple_column_ref)
+                    && matches!(&self.probe_key_source, ProbeKeySource::Equality(keys) if keys.iter().all(is_simple_column_ref))
                     && replay_prefix.iter().all(|batch| {
                         self.build_keys.iter().all(|&column| {
                             matches!(
@@ -1816,7 +1853,7 @@ impl HashJoinBatchOperator<'_> {
                 && self.build_keys.len() == 1
             {
                 self.residual.as_ref().and_then(|(program, schema)| {
-                    if self.build_plan.is_none() {
+                    if matches!(self.probe_key_source, ProbeKeySource::Constant(_)) {
                         OrderedRange::bind(program, schema, &payload, self.build_keys[0])
                     } else {
                         OrderedRange::bind_grouped(program, schema, &payload)
@@ -1826,6 +1863,7 @@ impl HashJoinBatchOperator<'_> {
                 None
             };
             self.state = Some(HashJoinState {
+                range_probe: None,
                 ordered_range,
                 payload,
                 streaming_probe,
@@ -2127,6 +2165,24 @@ impl HashJoinBatchOperator<'_> {
             .expect("initialized hash join")
             .probe_started = true;
         if self.join_type == JoinType::Inner && self.residual.is_some() {
+            // Only the NLJ lowering uses synthetic constant keys. A real
+            // equijoin must still consult its hash buckets before the residual.
+            if let (ProbeKeySource::Constant(filter), false) =
+                (&self.probe_key_source, self.build_is_left)
+            {
+                let state = self.state.as_mut().expect("initialized join");
+                let (program, schema) = self.residual.as_ref().unwrap();
+                let mut input = Some(batch);
+                state.range_probe =
+                    ordered_range::RangeProbe::start(program, schema, &state.payload, &mut input);
+                if let (Some(range), Some(filter)) = (&mut state.range_probe, filter) {
+                    range.restrict_candidates(filter, &state.payload)?;
+                }
+                return match input {
+                    None => Ok(()),
+                    Some(batch) => self.process_probe_batch_inner_residual(batch),
+                };
+            }
             return self.process_probe_batch_inner_residual(batch);
         }
         if matches!(self.join_type, JoinType::Semi | JoinType::Anti) && self.residual.is_some() {
@@ -2350,6 +2406,39 @@ impl BatchOperator for HashJoinBatchOperator<'_> {
         BatchProperties::UNORDERED_SINGLE
     }
 
+    fn install_integer_join_key(
+        &mut self,
+        key: IntegerJoinKey,
+        domain: &Arc<crate::engine::executor::select::bloom::ExactIntKeySet>,
+    ) -> bool {
+        let IntegerJoinKey::Arithmetic(a, op, b) = key else {
+            return false;
+        };
+        let ProbeKeySource::Constant(filter) = &mut self.probe_key_source else {
+            return false;
+        };
+        if self.build_is_left
+            || self.join_type != crate::parser::JoinType::Inner
+            || self.state.is_some()
+            || self.grace_output.is_some()
+            || !self
+                .residual
+                .as_ref()
+                .is_some_and(|(p, _)| p.single_column_range().is_some())
+        {
+            return false;
+        }
+        *filter = ordered_range::RangeFilter::bind(
+            a,
+            op,
+            b,
+            &self.schema,
+            self.probe_schema.len(),
+            domain,
+        );
+        filter.is_some()
+    }
+
     fn install_runtime_filter(&mut self, filter: crate::planner::RuntimeFilter) -> bool {
         let tuple_domain = match &filter {
             crate::planner::RuntimeFilter::BloomKey { keys, .. }
@@ -2467,6 +2556,15 @@ impl BatchOperator for HashJoinBatchOperator<'_> {
                 let preserve_probe = self.join_type == crate::parser::JoinType::Full
                     || (self.join_type == crate::parser::JoinType::Left && !self.build_is_left)
                     || (self.join_type == crate::parser::JoinType::Right && self.build_is_left);
+                if let Some(probe) = state.range_probe.as_mut() {
+                    if let Some(batch) =
+                        probe.next(&state.payload, state.ordered_range.as_ref(), &self.schema)?
+                    {
+                        state.pending.push_back(batch)?;
+                        continue;
+                    }
+                    state.range_probe = None;
+                }
                 if let Some(kernel) = state.streaming_probe.as_mut() {
                     if kernel.resume_batch(
                         &state.payload,
@@ -2625,6 +2723,7 @@ fn project_internal_join_columns<'a>(
 /// pulled one batch at a time. Only Grace overflow owns a materialized output
 /// iterator because both sides must first be partitioned on disk.
 struct HashJoinState {
+    range_probe: Option<ordered_range::RangeProbe>,
     ordered_range: Option<OrderedRange>,
     payload: vec_hash_join::BuildPayload,
     streaming_probe: Option<vec_hash_join::StreamingProbe>,
@@ -2923,7 +3022,7 @@ pub(super) fn try_build_vec_hash_join_input<'a>(
         probe: probe_stream,
         build_keys: build_key_idx,
         probe_keys: probe_key_idx,
-        probe_key_exprs: probe_keys_arr.clone(),
+        probe_key_source: ProbeKeySource::Equality(probe_keys_arr.clone()),
         key_collations,
         null_safe: null_safe.clone(),
         join_type: *join_type,
@@ -3106,7 +3205,7 @@ pub(super) fn try_build_vec_nested_loop_join_input<'a>(
         probe: probe_stream,
         build_keys,
         probe_keys,
-        probe_key_exprs: Vec::new(),
+        probe_key_source: ProbeKeySource::Constant(None),
         key_collations: vec![None],
         // Both synthetic keys are non-NULL. Ordinary equality also enables
         // bounded streaming probes, so LIMIT can stop a Cartesian product.
