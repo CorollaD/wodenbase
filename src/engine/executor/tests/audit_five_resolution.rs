@@ -177,7 +177,13 @@ fn audit_five_dirty_reads_ignore_pending_zone_bounds() {
             .zone_map_candidate_ranges_for_storage_for_plan(ru, &table, table.id, &predicate)
             .is_none());
         assert!(db
-            .zone_map_candidate_ranges_for_read(ru, &table, &predicate)
+            .zone_map_candidate_ranges_for_read(
+                ru,
+                &table,
+                &predicate,
+                &[crate::storage::RowId::new(1, 0)],
+                0.0
+            )
             .is_none());
         for sql in [
             "SELECT /*+ ZONE_MAP(dirty_zone) */ id FROM dirty_zone WHERE v=999999",

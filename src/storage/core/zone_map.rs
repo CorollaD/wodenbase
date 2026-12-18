@@ -432,6 +432,7 @@ fn record_zone_candidates(started: std::time::Instant, tasks: u64, pages: u64, s
 }
 
 enum ZoneMapCandidateResult {
+    NotBeneficial,
     Interrupted,
     Ranges(ZoneMapRanges),
     Fallback(ZoneMapFallbackReason),
@@ -440,7 +441,7 @@ enum ZoneMapCandidateResult {
 impl ZoneMapCandidateResult {
     fn ranges(self) -> Option<ZoneMapRanges> {
         match self {
-            Self::Interrupted => None,
+            Self::Interrupted | Self::NotBeneficial => None,
             Self::Ranges(ranges) => Some(ranges),
             Self::Fallback(reason) => {
                 if let Some(stats) = current_shared_operator_buffer_stats() {
@@ -9709,17 +9710,22 @@ impl Database {
             .ranges()
     }
 
-    /// Dirty reads can observe heap writes before summary widening finishes.
+    /// Auxiliary pruning for a local B-tree window. Dirty reads can
+    /// observe heap writes before summary widening finishes.
     pub(crate) fn zone_map_candidate_ranges_for_read(
         &self,
         txn: TxnView,
         table: &TableSchema,
         filter: &Expr,
+        ids: &[RowId],
+        min_rejection: f64,
     ) -> Option<ZoneMapRanges> {
-        if txn.dirty_read {
+        if txn.dirty_read || table.is_partitioned() || ids.is_empty() {
             return None;
         }
-        self.zone_map_candidate_ranges(table, filter)
+        let probe = self.zone_map_probe(table, filter, None, false)?;
+        self.zone_map_probe_ranges(&probe, table.id, false, Some((ids, min_rejection)))
+            .ranges()
     }
 
     /// Execute an already-selected ZoneMapScan. Planner/session switch checks
@@ -9813,7 +9819,7 @@ impl Database {
         }
         let started = Instant::now();
         let ranges = self
-            .zone_map_probe_ranges(probe, storage_id, false)
+            .zone_map_probe_ranges(probe, storage_id, false, None)
             .ranges();
         let elapsed = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         ZONE_DYNAMIC_NS.fetch_add(elapsed, Ordering::Relaxed);
@@ -9861,7 +9867,8 @@ impl Database {
         if txn.dirty_read {
             return None;
         }
-        self.zone_map_probe_ranges(probe, storage_id, true).ranges()
+        self.zone_map_probe_ranges(probe, storage_id, true, None)
+            .ranges()
     }
 
     fn zone_map_candidate_ranges_for_storage_inner(
@@ -9874,7 +9881,7 @@ impl Database {
         let Some(probe) = self.zone_map_probe(table, filter, None, force) else {
             return ZoneMapCandidateResult::Fallback(ZoneMapFallbackReason::Unsupported);
         };
-        self.zone_map_probe_ranges(&probe, storage_id, force)
+        self.zone_map_probe_ranges(&probe, storage_id, force, None)
     }
 
     fn zone_map_probe_ranges(
@@ -9882,6 +9889,7 @@ impl Database {
         probe: &ZoneMapProbe<'_>,
         storage_id: u64,
         force: bool,
+        index_window: Option<(&[RowId], f64)>,
     ) -> ZoneMapCandidateResult {
         let Some(_zone_operation) = self.zone_map_operation() else {
             return ZoneMapCandidateResult::Fallback(ZoneMapFallbackReason::Unsupported);
@@ -9951,7 +9959,36 @@ impl Database {
         let safe_read_scn = oldest_reader.unwrap_or(visible_scn).min(visible_scn);
         let mut ranges = Vec::new();
         let feedback = std::cell::RefCell::new(ZoneProbeSample::default());
-        let read_result =
+        let read_result = (|| -> Result<bool, QueryError> {
+            // A selective row predicate may still occur in every zone. Sample
+            // only the actual cursor window, with bounded stack scratch. Neither
+            // sampled hits nor misses authorize skipping any row. A profitable
+            // sample still goes through the complete, snapshot-safe probe below.
+            if let Some((ids, min_rejection)) = index_window {
+                const SAMPLE: usize = 8;
+                let mut zones = smallvec::SmallVec::<[u64; SAMPLE]>::new();
+                let n = ids.len().min(SAMPLE);
+                for i in 0..n {
+                    let id = ids[(2 * i + 1) * ids.len() / (2 * n)];
+                    zones.push(u64::from(id.page_id) / u64::from(map.zone_pages));
+                }
+                zones.sort_unstable();
+                zones.dedup();
+                let mut rejected = 0;
+                map.visit_matches(
+                    zones.iter().copied(),
+                    program,
+                    safe_read_scn,
+                    None,
+                    |_, may_match, _| {
+                        rejected += usize::from(!may_match);
+                        Ok(())
+                    },
+                )?;
+                if rejected as f64 <= min_rejection * zones.len() as f64 {
+                    return Ok(false);
+                }
+            }
             map.visit_matches(
                 0..total_zones,
                 program,
@@ -9988,7 +10025,12 @@ impl Database {
                     ranges.push((lo, hi));
                     Ok(())
                 },
-            );
+            )?;
+            Ok(true)
+        })();
+        if let Ok(false) = read_result {
+            return ZoneMapCandidateResult::NotBeneficial;
+        }
         if let Err(err) = read_result {
             if crate::engine::cancel::check_cancelled().is_err() {
                 return ZoneMapCandidateResult::Interrupted;
