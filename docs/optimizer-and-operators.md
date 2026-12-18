@@ -125,6 +125,13 @@ The optimizer compares legal join orders and algorithms using cardinality,
 available indexes, ordering, memory, and hints. Outer joins, SEMI/ANTI joins,
 and correlated Apply operators constrain reordering to preserve SQL semantics.
 
+For a left join followed by an independent inner join, the optimizer can
+compare the written order with a plan that filters the preserved input
+first. For `*` and `alias.*`, the optimizer considers this alternative
+when predicates are safe to reorder and the inner join is expected to
+eliminate most rows from a large input. Wildcard columns follow the original
+SQL scope and column order, including when the physical join order changes.
+
 A correlated `EXISTS` or `NOT EXISTS` can become a semi or anti join even
 when an inner table reuses an outer alias. For eligible equality predicates
 the optimizer resolves references in their original scopes and assigns
