@@ -2820,6 +2820,100 @@ fn zone_map_review_volatile_bound_is_not_a_constant() {
 }
 
 #[test]
+fn zone_map_ordered_range_prices_only_incremental_heap_savings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE events (id INT PRIMARY KEY, k INT NOT NULL, flag INT, mixed INT, v INT, pad VARCHAR(200), KEY ik(k)) ZONE_MAP=ON ZONE_SIZE=64K").unwrap();
+    engine.execute("INSERT INTO events SELECT n,n,IF(n>15000,NULL,1),n%16,n*2,REPEAT('x',180) FROM generate_series(1,16000) g(n)").unwrap();
+    engine.execute("ANALYZE TABLE events").unwrap();
+    let generations = || {
+        engine
+            .db_for_tests()
+            .zone_map_status_rows()
+            .into_iter()
+            .find(|(k, _)| *k == "zone_map_candidate_generations")
+            .unwrap()
+            .1
+            .parse::<u64>()
+            .unwrap()
+    };
+    let check = |query: &str, count: usize, expect_ranges: bool| {
+        let sql = format!("SELECT /*+ NO_PARALLEL */ id,v,pad FROM events {query}");
+        let expected = review_rows(
+            &engine,
+            &sql.replace("NO_PARALLEL", "NO_PARALLEL NO_ZONE_MAP(events)"),
+        );
+        assert_eq!(expected.len(), count, "{sql}");
+        let before = generations();
+        assert_eq!(review_rows(&engine, &sql), expected, "{sql}");
+        assert_eq!(generations() - before, u64::from(expect_ranges), "{sql}");
+    };
+
+    for limit in [255, 256, 257, 1024] {
+        check(
+            &format!("WHERE id BETWEEN 1001 AND 4000 ORDER BY id LIMIT {limit}"),
+            limit,
+            false,
+        );
+    }
+    check(
+        "FORCE INDEX(ik) WHERE k BETWEEN 1001 AND 4000 ORDER BY k DESC LIMIT 1 OFFSET 256",
+        1,
+        false,
+    );
+    // A residual can accept the first window, or be selective but present in
+    // every zone. Neither case benefits from a relation-wide range build.
+    check(
+        "FORCE INDEX(ik) WHERE flag=1 ORDER BY k LIMIT 1024",
+        1024,
+        false,
+    );
+    check(
+        "FORCE INDEX(ik) WHERE mixed=0 ORDER BY k LIMIT 300",
+        300,
+        false,
+    );
+    // A long rejected prefix makes pruning profitable, including after a
+    // partially successful first window and through a reverse cursor.
+    check(
+        "FORCE INDEX(ik) WHERE flag IS NULL ORDER BY k LIMIT 300",
+        300,
+        true,
+    );
+    check(
+        "FORCE INDEX(ik) WHERE id=1 OR flag IS NULL ORDER BY k LIMIT 100",
+        100,
+        true,
+    );
+    check(
+        "FORCE INDEX(ik) WHERE flag=1 ORDER BY k DESC LIMIT 257",
+        257,
+        true,
+    );
+    check(
+        "FORCE INDEX(ik) WHERE mixed=17 ORDER BY k LIMIT 300",
+        0,
+        true,
+    );
+    let plan = review_rows(
+        &engine,
+        "EXPLAIN ANALYZE FORMAT=TREE SELECT /*+ NO_PARALLEL */ id,v,pad FROM events \
+         FORCE INDEX(ik) WHERE mixed=17 ORDER BY k LIMIT 300",
+    );
+    let text = plan
+        .iter()
+        .flatten()
+        .map(Value::to_display_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.split_whitespace()
+            .any(|part| part == "candidate_batches=1"),
+        "an empty full probe should stop the cursor immediately: {text}"
+    );
+}
+
+#[test]
 fn zone_map_review_ordered_index_respects_disable() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());

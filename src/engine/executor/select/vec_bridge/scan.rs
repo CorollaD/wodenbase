@@ -2751,34 +2751,20 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
                     predicate,
                     &predicate_schema,
                 );
-            // Small ordered pages often finish in their first candidate window.
-            // Delay the relation-wide zone-map probe until a window is rejected;
-            // sparse scans retain pruning without charging every first page for it.
-            let allow_zone_map = table.zone_map_hint != Some(false)
+            // Exact bounds already restrict the cursor to the predicate's
+            // domain. Skip only the optional heap-page pruning, never the
+            // residual itself (visibility, repairs and diagnostics still apply).
+            let zone_predicate = (table.zone_map_hint != Some(false)
                 && table.system_time.is_none()
                 && !txn.dirty_read
-                && crate::storage::schema::zone_map_optimizer_enabled();
-            let defer_zone_map = allow_zone_map && scan_row_goal().is_some_and(|rows| rows <= 256);
-            let candidate_heap_ranges = if !allow_zone_map || defer_zone_map {
-                None
-            } else {
-                db.zone_map_candidate_ranges_for_read(txn, &table.schema, predicate)
-                    .and_then(|ranges| {
-                        let covered_pages = ranges
-                            .iter()
-                            .map(|(low, high)| high.saturating_sub(*low))
-                            .sum::<u64>();
-                        let heap_pages = db.heap_page_count_for_storage(table.schema.id).ok()?;
-                        (covered_pages < heap_pages).then_some(ranges)
-                    })
-            };
-            Some((
-                predicate_columns,
-                compiled,
-                decoded,
-                candidate_heap_ranges,
-                defer_zone_map.then(|| predicate.clone()),
-            ))
+                && crate::storage::schema::zone_map_optimizer_enabled()
+                && db.zone_map_enabled()
+                && table.schema.zone_map_enabled()
+                && matches!(&access, vec_index_scan::IndexBatchAccess::Range { low, high, .. }
+                    if !crate::planner::index_residual::all_covered(
+                        predicate, &table.schema, index, low.as_ref(), high.as_ref())))
+            .then(|| predicate.clone());
+            Some((predicate_columns, compiled, decoded, zone_predicate))
         })
     } else {
         None
@@ -2841,16 +2827,9 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
         else {
             return Ok(None);
         };
-        if let Some((columns, compiled, decoded, candidate_heap_ranges, deferred_zone_predicate)) =
-            predicate_first.take()
-        {
-            predicate_first_enabled = source.enable_predicate_first(
-                columns,
-                compiled,
-                decoded,
-                candidate_heap_ranges,
-                deferred_zone_predicate,
-            );
+        if let Some((columns, compiled, decoded, zone_predicate)) = predicate_first.take() {
+            predicate_first_enabled =
+                source.enable_predicate_first(columns, compiled, decoded, zone_predicate);
         }
         if predicate_first_enabled
             && program
