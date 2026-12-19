@@ -440,6 +440,9 @@ can close immediately.
   time. The binlog index is written atomically; when corrupted or inconsistent
   with the manifest, startup is explicitly refused without rolling back the
   active position.
+  After successful history reconciliation, startup removes abandoned regular
+  index staging files matching that index's atomic-write PID/sequence names.
+  Unpublished staging files never replace a missing or invalid recovery proof.
 
 ### Online BTREE Index Diagnostics
 
