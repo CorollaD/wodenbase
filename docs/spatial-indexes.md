@@ -32,7 +32,10 @@ optimizer uses the tree; spatial candidate and residual checks still apply.
 The optimizer recognizes supported MBR and exact spatial predicates over an indexed
 column and a constant or execution-time geometry. The R-tree returns candidates;
 MVCC heap reads and the complete WHERE predicate determine the result. Prepared probes
-are rebound on each execution. Partition pruning selects the physical indexes to probe,
+are rebound on each execution. Geometry arguments and column assignments accept
+validated internal SRID+WKB bytes carried as a binary or character parameter;
+UTF-8 validity does not change geometry decoding. MBR overlaps also handles
+degenerate boxes (lines), while boundary-only touches remain distinct. Partition pruning selects the physical indexes to probe,
 and each candidate retains its partition identity during heap access. Spatial
 scans produce rows incrementally, allowing an eligible LIMIT to stop navigation
 early. A memory-governed row locator accelerates repeated-MBR maintenance; it is

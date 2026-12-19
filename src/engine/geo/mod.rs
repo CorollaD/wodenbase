@@ -42,6 +42,30 @@ pub(crate) fn read_wkb(bytes: &[u8]) -> Result<types::Geom, QueryError> {
     wodenbase_geo::read_wkb(bytes).map_err(query_error)
 }
 
+/// Character parameters retain their connection charset; restore that byte
+/// representation before interpreting an internal geometry payload.
+pub(crate) fn geometry_input_bytes<'a>(
+    value: &'a crate::types::Value,
+    function: &str,
+) -> Result<std::borrow::Cow<'a, [u8]>, QueryError> {
+    use crate::types::Value;
+    use std::borrow::Cow;
+    let text = match value {
+        Value::Geometry(bytes) | Value::Bytes(bytes) => return Ok(Cow::Borrowed(bytes)),
+        Value::String(text) => text.as_str(),
+        Value::SmallString(bytes) => {
+            std::str::from_utf8(bytes).map_err(|_| invalid_gis_data(function))?
+        }
+        _ => return Err(invalid_gis_data(function)),
+    };
+    let charset = crate::engine::expr::connection_charset();
+    if matches!(charset, "utf8mb4" | "utf8mb3" | "utf8" | "binary") {
+        Ok(Cow::Borrowed(text.as_bytes()))
+    } else {
+        crate::charset::encode_string(charset, text).map(Cow::Owned)
+    }
+}
+
 #[inline]
 pub(crate) fn read_geometry(bytes: &[u8]) -> Result<types::Geometry, QueryError> {
     wodenbase_geo::read_geometry(bytes, internal_axis_swap).map_err(codec_error)

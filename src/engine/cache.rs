@@ -1029,15 +1029,22 @@ fn reset_plan_object_deps() {
 pub(crate) fn with_isolated_plan_object_deps<R>(
     f: impl FnOnce() -> R,
 ) -> (R, SmallVec<[ObjectDep; 2]>) {
-    struct Restore(SmallVec<[ObjectDep; 2]>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PLAN_OBJECT_DEPS.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
-        }
-    }
-    let _restore = Restore(PLAN_OBJECT_DEPS.with(|cell| std::mem::take(&mut *cell.borrow_mut())));
+    let _restore = PlanObjectDepsScope::enter();
     let result = f();
     (result, current_plan_object_deps())
+}
+
+/// Keep standalone preparation independent of preceding work on this thread.
+pub(crate) struct PlanObjectDepsScope(SmallVec<[ObjectDep; 2]>);
+impl PlanObjectDepsScope {
+    pub(crate) fn enter() -> Self {
+        Self(PLAN_OBJECT_DEPS.with(|cell| std::mem::take(&mut *cell.borrow_mut())))
+    }
+}
+impl Drop for PlanObjectDepsScope {
+    fn drop(&mut self) {
+        PLAN_OBJECT_DEPS.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
+    }
 }
 
 /// Snapshot the view dependencies accumulated for the current statement.

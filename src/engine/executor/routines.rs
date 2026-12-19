@@ -4113,6 +4113,8 @@ fn exec_stmt(
     registry: &SessionRegistry,
     stmt: &RoutineStmt,
 ) -> Result<RoutineControl, RoutineExecError> {
+    let _clock =
+        (!frame.forbid_transaction_control).then(crate::engine::api::StatementNowScope::fresh);
     match stmt {
         RoutineStmt::Block { label, statements } => {
             match exec_scoped_block(db, session, frame, registry, statements)? {
@@ -4347,7 +4349,7 @@ fn exec_stmt(
             condition,
             statements,
         } => {
-            while truthy(&eval_routine_expr(session, &frame.locals, condition)?) {
+            while eval_iteration_condition(session, frame, condition)? {
                 match exec_block(db, session, frame, registry, statements)? {
                     RoutineControl::None => {}
                     RoutineControl::Leave(target) if label_matches(label, &target) => break,
@@ -4369,7 +4371,7 @@ fn exec_stmt(
                     RoutineControl::Iterate(target) if label_matches(label, &target) => {}
                     control => return Ok(control),
                 }
-                if truthy(&eval_routine_expr(session, &frame.locals, until)?) {
+                if eval_iteration_condition(session, frame, until)? {
                     break;
                 }
             }
@@ -4861,6 +4863,21 @@ fn exec_stmt(
             items,
         } => exec_get_diagnostics(session, frame, *stacked, condition.as_ref(), items),
     }
+}
+
+fn eval_iteration_condition(
+    session: &mut SessionContext,
+    frame: &RoutineFrame,
+    expression: &Expr,
+) -> Result<bool, RoutineExecError> {
+    // WHILE/REPEAT reevaluate their condition as a new statement each turn.
+    let _clock =
+        (!frame.forbid_transaction_control).then(crate::engine::api::StatementNowScope::fresh);
+    Ok(truthy(&eval_routine_expr(
+        session,
+        &frame.locals,
+        expression,
+    )?))
 }
 
 fn resolve_signal_condition(

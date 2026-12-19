@@ -187,6 +187,7 @@ pub(super) fn compile_uncached_prepared_select(
     Arc<PreparedSelectTemplate>,
     crate::engine::cache::CompiledSelectPlan,
 )> {
+    let _objects = crate::engine::cache::PlanObjectDepsScope::enter();
     let select = eligible_select(parsed)?;
     if super::routines::statement_references_stored_function(db, session, parsed) {
         return None;
@@ -325,6 +326,7 @@ pub(super) fn compile_prepared_select_from_memo(
     plan_cache: &crate::engine::cache::PlanCache,
     previous: Option<&PreparedSelectMemo>,
 ) -> Option<PreparedSelectMemo> {
+    let _objects = crate::engine::cache::PlanObjectDepsScope::enter();
     let previous = previous.filter(|memo| {
         memo_catalog_is_valid(db, memo, plan_cache.current_epoch())
             && memo.semantics.matches_session(db, session)

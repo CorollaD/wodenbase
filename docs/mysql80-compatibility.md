@@ -130,6 +130,11 @@ results or affected-row counts with MySQL:
 - **Authentication transport security**: `caching_sha2_password` and `sha256_password` full authentication require RSA-encrypted passwords on non-TLS connections; plaintext full authentication is accepted only over TLS.
 - Account matching follows the MySQL 8.0.46 Host-first order for literal IP/hostname, CIDR, netmask, wildcard, and anonymous accounts; `CURRENT_USER()` returns the authorization ID actually matched. As a TCP-only server, wodenbase matches `localhost` accounts against numeric loopback peers (IPv4 and IPv6). This includes anonymous accounts: a more specific anonymous `''@'localhost'` takes precedence over a named `'user'@'%'`. Use explicit named loopback/localhost accounts when that anonymous-account precedence is unwanted.
 - **Prepared statements**: strict single-statement PREPARE, full parameter typing, the global `max_prepared_stmt_count`, long data, server-side read-only cursors (process-level registry, throttled by `WB_CURSOR_*`), and prepared CALL with multiple result sets/OUT parameters. Opened cursor workers are isolated from later commands and expired EXECUTE deadlines while retaining connection cancellation. Each cursor FETCH refreshes cancellation state and applies the session execution deadline; idle expiry releases registry capacity and the streaming snapshot even if its connection sends no command. Input that cannot be prepared or contains multiple statements fails explicitly at the PREPARE stage and is never executed via text substitution.
+- **Transport closure**: reset/error notifications cancel running SQL through
+  the normal cooperative cancellation path. A graceful TCP write half-close
+  preserves already submitted commands and their responses; it cannot be
+  distinguished from a client process exit that also sends FIN. Such commands
+  can retain transaction locks until completion or KILL.
 - **`CLIENT_OPTIONAL_RESULTSET_METADATA`**: a real session-only `resultset_metadata={FULL|NONE}`; both PREPARE_OK and text/binary result sets carry `metadata_follows`.
 - **Capability negotiation**: client flags are intersected with the server's advertisement. FOUND_ROWS, INTERACTIVE, MULTI_RESULTS, PS_MULTI_RESULTS, QUERY_ATTRIBUTES, and SESSION_TRACK are supported. Authentication uses a single factor, so the MFA bit is not advertised.
 - **Protocol compression**: zlib and feature-gated zstd are supported; `zstd-compression` is enabled by default, so both are available in the default build. The master switch is `WB_COMPRESS_PROTOCOL` and the per-algorithm switches are `WB_COMPRESS_ZLIB` / `WB_COMPRESS_ZSTD`; when disabled, the corresponding capability is not advertised, and when both algorithms are negotiated, zstd is preferred.
@@ -960,6 +965,11 @@ sibling NESTED PATH union; indexes support composite keys with one MVI part.
 Row-based binlog uses `MYSQL_TYPE_JSON` binary JSON, and the replica receiver
 supports `PARTIAL_JSON` JSON_DIFF.
 See [JSON Functions](function/json/README.md) for supported arguments and limitations.
+
+JSON numeric strings use their numeric prefix for CAST to DOUBLE/DECIMAL and
+arithmetic; a discarded suffix reports 3156 and is rejected in strict DML.
+DECIMAL casts preserve the prefix's exact digits. JSON_VALUE RETURNING remains
+a strict conversion boundary and follows its ON ERROR clause for dirty strings.
 
 JSON compatibility differences (deliberately retained): user variables keep the
 JSON type instead of implicitly degrading to strings.

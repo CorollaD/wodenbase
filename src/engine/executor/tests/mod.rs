@@ -45,6 +45,7 @@ mod release_audit_1121;
 mod release_audit_1122;
 mod release_audit_1123;
 mod release_audit_1201;
+mod release_audit_1219;
 mod release_audit_20261203;
 mod release_audit_followup_1107;
 mod release_audit_p0p1_20261211;

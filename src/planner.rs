@@ -25129,8 +25129,35 @@ pub(crate) fn extract_join_keys_for_plans(
     let right_tables = collect_physical_plan_tables(right);
     let left_eq = PlanColumnEquivalences::new(left);
     let right_eq = PlanColumnEquivalences::new(right);
+    fn split_join_conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
+        if let Expr::Binary { left, op, right } = expr {
+            if *op == BinaryOp::And {
+                split_join_conjuncts(left, out);
+                split_join_conjuncts(right, out);
+                return;
+            }
+            if matches!(op, BinaryOp::Eq | BinaryOp::NullSafeEq) {
+                if let (Expr::Tuple(left), Expr::Tuple(right)) = (left.as_ref(), right.as_ref()) {
+                    if !left.is_empty() && left.len() == right.len() {
+                        for (left, right) in left.iter().zip(right) {
+                            split_join_conjuncts(
+                                &Expr::Binary {
+                                    left: Box::new(left.clone()),
+                                    op: *op,
+                                    right: Box::new(right.clone()),
+                                },
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        out.push(expr.clone());
+    }
     let mut conjuncts = Vec::new();
-    split_conjuncts(expr, &mut conjuncts);
+    split_join_conjuncts(expr, &mut conjuncts);
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
     let mut null_safe = Vec::new();
@@ -25144,6 +25171,12 @@ pub(crate) fn extract_join_keys_for_plans(
         {
             let is_null_safe = *op == BinaryOp::NullSafeEq;
             if *op == BinaryOp::Eq || is_null_safe {
+                // Invalid row shapes remain a residual and retain the ordinary
+                // expression evaluator's cardinality error.
+                if matches!(a.as_ref(), Expr::Tuple(_)) || matches!(b.as_ref(), Expr::Tuple(_)) {
+                    residuals.push(conj);
+                    continue;
+                }
                 let a_side = expr_side_purity(a, &left_tables, &right_tables);
                 let b_side = expr_side_purity(b, &left_tables, &right_tables);
                 if !expr_is_deterministic(a) || !expr_is_deterministic(b) {

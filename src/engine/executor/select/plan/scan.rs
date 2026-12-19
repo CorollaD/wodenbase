@@ -6665,9 +6665,7 @@ pub(super) fn open_spatial_scan(
             if matches!(value, Value::Null) {
                 return Ok(Box::new(MaterializedStream::new(Vec::new())));
             }
-            let (Value::Geometry(bytes) | Value::Bytes(bytes)) = value else {
-                return Err(crate::engine::geo::invalid_gis_data(function));
-            };
+            let bytes = crate::engine::geo::geometry_input_bytes(&value, function)?;
             let geometry = crate::engine::geo::read_geometry(&bytes)?;
             let column_srid = index
                 .columns
