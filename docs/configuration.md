@@ -386,6 +386,9 @@ can close immediately.
   connection draining or the final checkpoint. If these signals arrive after SQL
   `SHUTDOWN` / `RESTART` initiated the shutdown, they neither force an exit nor
   change the planned operation.
+- On Unix, `SIGUSR1` and `SIGUSR2` retain their default terminating behavior;
+  they are not log-reopen commands. Do not copy another daemon's
+  logrotate signal recipe; use `SIGTERM` or SQL `SHUTDOWN` for a controlled stop.
 - `WB_SHUTDOWN_TIMEOUT_MS` controls the foreground connection drain wait
   (default 60000 ms, i.e. 60 seconds; 0 skips it). On expiry, sessions are
   canceled and the same duration (at least 1000 ms) is waited for rollback to

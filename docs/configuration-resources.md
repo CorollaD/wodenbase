@@ -11,7 +11,8 @@ Startup validates the replacement checkpoint before ignoring superseded files;
 old and new segment generations may safely coexist after interrupted cleanup.
 Rotation stages successors as `.log.pending` files. A durability barrier syncs
 the preceding prefix before publishing official segment names and syncing the
-WAL directory; startup discards unpublished successors.
+WAL directory. Startup validates discovered `.log.pending` successors too,
+retaining complete records acknowledged by relaxed commits before publication.
 
 Recovery validates complete standard-page checksums before trusting page LSNs,
 coalesces consecutive updates to one page, and syncs recovered files and their
@@ -411,8 +412,13 @@ Ordinary admission stops at the smaller of 80% of dynamic capacity and
 `memory_limit`. Rollback and required compensation reads may use up to
 90% of dynamic capacity, capped at 112.5% of the configured limit. In the
 example above this permits up to 13.5 GiB in total during compensation.
-Both paths must also fit their physical headroom after runtime reservations
-and estimated outstanding growth. These ceilings overlap. A shrinking
+Both paths must also fit independent physical headroom: 80% / 90% of dynamic
+capacity, less runtime reservations and estimated outstanding growth. The
+configured `memory_limit` applies to controlled ownership only; it is not
+compared with the process's resident allocator and runtime baseline. A small
+controlled quota can therefore be lower than that baseline, provided startup
+state and subsequent allocations fit the quota and OS headroom remains available.
+These ceilings overlap. A shrinking
 ceiling blocks further growth without revoking existing reservations.
 Prefetch and optional cache fills stay within ordinary admission. Failed
 compensation can still stop transaction processing to preserve consistency.
@@ -1451,6 +1457,16 @@ units with a target ceiling of one third of the working-set target and at most
 2 GiB. Checkpoints reclaim WAL by replacing files and unlinking the old ones; an
 open recovery snapshot remains readable. Non-Unix platforms use positional
 reads.
+
+A checksum mismatch remains an error even on the final active frame and even
+when its suffix is zero-filled. A torn append and post-commit damage can leave
+identical bytes; the absence of later frames does not establish that the bad
+frame itself was unacknowledged. Recovery preserves the source rather than
+silently discarding potentially committed or XA-prepared history. Sealed,
+immutable and strict replication/backup readers retain the same protection.
+An incomplete physical frame or an unused zero-filled extent can still be
+trimmed under the existing tail-repair rules. Explicit operator salvage is
+lossy and must be performed on a copy with independent data verification.
 
 REDO preserves in-file LSN order, and UNDO follows transaction back-links.
 CLR/EndTxn records generated during recovery are only appended as a validated new
