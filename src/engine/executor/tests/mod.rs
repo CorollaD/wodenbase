@@ -1,3 +1,4 @@
+mod abnormal_state_audit;
 mod ai;
 mod audit_five_resolution;
 mod audit_fixes_1127;

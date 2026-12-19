@@ -12,6 +12,69 @@ import time
 import pymysql
 
 
+def run_small_controlled_limit(binary, root):
+    """Runtime/allocator overhead must not consume the SQL ownership quota."""
+    root.mkdir(parents=True, exist_ok=True)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WB_")}
+    env.update(WB_DATA_DIR=str(root / "data"), WB_ROOT_PASSWORD="root")
+    config = root / "server.cnf"
+    # 16 MiB also falls below the smaller macOS process baseline. The report's
+    # 64 MiB case exercises the same production path on Linux.
+    config.write_text("[wodenbase]\nmemory_target=16M\nmemory_limit=16M\n")
+    command = [str(binary), "--config", str(config), "--host", "127.0.0.1", "--port", str(port)]
+    for restart in range(2):
+        path = root / f"server-{restart}.log"
+        with path.open("wb") as log:
+            server = subprocess.Popen(command, cwd=root, env=env, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    conn = pymysql.connect(host="127.0.0.1", port=port, user="root", password="root",
+                                           database="test", autocommit=True, connect_timeout=1, read_timeout=10)
+                    break
+                except pymysql.Error:
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError(path.read_text())
+                    time.sleep(.1)
+            with conn, conn.cursor() as cur:
+                if restart == 0:
+                    cur.execute("CREATE TABLE small_quota(id INT PRIMARY KEY, v INT, KEY(v))")
+                    cur.execute("INSERT INTO small_quota VALUES(1,10),(2,20)")
+                    cur.execute("BEGIN")
+                    cur.execute("UPDATE small_quota SET v=99 WHERE id=1")
+                    cur.execute("ROLLBACK")
+                cur.execute("SELECT id,v FROM small_quota ORDER BY id")
+                assert cur.fetchall() == ((1, 10), (2, 20))
+                cur.execute("ALTER SYSTEM CHECKPOINT")
+                cur.execute("SELECT metric_value FROM information_schema.WB_ENGINE_STATUS"
+                            " WHERE metric_name='sql_memory_hard_limit_bytes'")
+                assert int(cur.fetchone()[0]) == 16 << 20
+                # A real ownership charge must still obey the small hard cap.
+                try:
+                    cur.execute("SELECT LENGTH(REPEAT('x',33554432))")
+                except pymysql.Error as error:
+                    assert error.args[0] == 1037, error
+                else:
+                    raise AssertionError("controlled-memory hard cap was bypassed")
+                cur.execute("SELECT COUNT(*) FROM small_quota")
+                assert cur.fetchone() == (2,)
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+        assert server.returncode == 0, path.read_text()
+        assert "checkpoint failed" not in path.read_text(), path.read_text()
+    print("PASS: small controlled quota, connections, rollback, checkpoint, restart, hard-cap rejection")
+
+
 def run(binary, root):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -141,8 +204,12 @@ def run(binary, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--small-limit-only", action="store_true")
     args = parser.parse_args()
-    base = Path("/tmp/mydb/memory-admission") if os.name != "nt" else Path(tempfile.gettempdir())
+    base = args.root or (Path("/tmp/mydb/memory-admission") if os.name != "nt" else Path(tempfile.gettempdir()))
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base) as directory:
-        run(args.binary.resolve(), Path(directory))
+        run_small_controlled_limit(args.binary.resolve(), Path(directory) / "small")
+        if not args.small_limit_only:
+            run(args.binary.resolve(), Path(directory))

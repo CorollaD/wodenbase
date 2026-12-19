@@ -203,6 +203,10 @@ jobs:
       - run: python scripts/test_release_security.py --binary target/debug/wodenbase --output /tmp/mydb/release-security-ci
       - run: python scripts/test_release_storage.py --binary target/debug/wodenbase --output /tmp/mydb/release-storage-ci
       - run: python scripts/test_crash_recovery.py --binary target/debug/wodenbase --output /tmp/mydb/crash-recovery-ci --rows 200 --rounds 1
+      - name: Check controlled-memory admission and recovery integrity
+        run: |
+          python scripts/test_memory_admission.py --binary target/debug/wodenbase --root /tmp/mydb/memory-admission-ci
+          python scripts/test_wal_frontier_integrity.py --binary target/debug/wodenbase --output /tmp/mydb/wal-frontier-integrity-ci
       - name: Check physical compatibility between independently built binaries
         run: |
           cp target/debug/wodenbase /tmp/mydb/storage-format-baseline-mydb
@@ -225,6 +229,8 @@ jobs:
             /tmp/mydb/release-security-ci
             /tmp/mydb/release-storage-ci
             /tmp/mydb/crash-recovery-ci
+            /tmp/mydb/wal-frontier-integrity-ci/**/*.log
+            /tmp/mydb/wal-frontier-integrity-ci/results.json
             /tmp/mydb/storage-format-compatibility-ci/*.log
             /tmp/mydb/storage-format-compatibility-ci/*.json
 

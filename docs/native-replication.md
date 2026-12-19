@@ -191,6 +191,16 @@ This mechanism does not report replica snapshots back to the master and does not
    [sequence synchronization administration](statement/replication/change-wb-sequence-sync.md).
 3. The old master runs `DEMOTE TO REPLICA WITH MASTER='new-primary:3316'`. If the old timeline is a parent of the new master and has not passed the fork LSN, streaming resumes directly; otherwise a divergence/resync is returned and WAL is never stitched together.
 
+If the frozen old master restarts during this procedure, recovery can append
+internal WAL beyond the recorded fence. Do not assume the old `Fence_LSN` and
+token remain valid. Before promotion, while the old node is still the sole
+writer authority, abort the switch with `RESUME MASTER WRITES`, freeze it again
+and obtain a fresh fence/token before retrying promotion. Once the new master
+has been promoted, keep the old node externally isolated; do not use RESUME
+to bypass a DEMOTE fence error. Rejoining may require an explicit full reseed
+from the authoritative new master. This conservative rejection prevents
+joining divergent histories.
+
 Unplanned promotion only permits `PROMOTE TO MASTER FORCE FENCED`, with `SEQUENCE_SYNC_EPOCH=<epoch>` appended when strict sequence synchronization requires it. This command asserts that the operator has isolated the old master through external systems; the promotion point is the last `durable_applied_lsn`, and data after that point may be lost. wodenbase provides no automatic master election or consensus and cannot prevent split-brain without external fencing.
 
 Before promotion, complete replicated undo frames beyond missing source physical allocation prefixes are persisted at local offsets with durable source-ID aliases. Unlogged allocations lost in a source crash therefore cannot permanently block failover. Transaction undo chains are preserved, and missing logical before-images still fail rollback and prevent promotion.
