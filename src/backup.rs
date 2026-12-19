@@ -1878,7 +1878,11 @@ pub fn cli_main(args: Vec<String>) -> Result<(), QueryError> {
 pub struct BackupStartupGuard {
     _lock: crate::storage::dir_lock::DataDirLock,
 }
+pub(crate) fn validate_restore_startup(root: &Path) -> Result<(), QueryError> {
+    DirectoryOperation::validate_database_startup(root)
+}
 pub fn lock_data_directory(root: &Path) -> Result<BackupStartupGuard, QueryError> {
+    validate_restore_startup(root)?;
     crate::storage::control::Control::validate_existing(root)?;
     fs::create_dir_all(crate::storage::naming::system_dir(root))
         .map_err(|e| io_err("create startup lock directory", e))?;

@@ -49,6 +49,9 @@ pub(crate) fn session_admin_columns(
 }
 use admin::AdminCommand;
 #[cfg(test)]
+#[path = "binlog/appendix_tests.rs"]
+mod appendix_tests;
+#[cfg(test)]
 mod audit_tests;
 pub(crate) mod baseline;
 mod ddl_engine;
@@ -3351,6 +3354,9 @@ impl BinlogSourceManager {
             sequence_number,
             &files[..files.len() - 1],
         )?;
+        // Startup owns the data-directory lease. Only after validating and
+        // reconciling history may we discard unpublished index staging files.
+        cleanup_abandoned_index_staging(&index_path)?;
 
         let active_gtids = history::active_intervals(&files, &gtid_executed, &gtid_purged);
         let mut binlog_state = BinlogState {
@@ -7992,6 +7998,43 @@ fn write_index_with_tail(
     }
     crate::repl::durable::atomic_write_sync(path, &path.with_extension("index.tmp"), out.as_bytes())
         .map_err(io_error)
+}
+
+fn cleanup_abandoned_index_staging(index: &Path) -> Result<(), QueryError> {
+    let directory = index.parent().expect("binlog index has a parent");
+    let prefix = format!("{}.tmp.", index.file_name().unwrap().to_string_lossy());
+    let mut removed = false;
+    for entry in fs::read_dir(directory).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let Some((pid, sequence)) = suffix.strip_suffix(".tmp").and_then(|s| s.split_once('.'))
+        else {
+            continue;
+        };
+        // Match only atomic_write_sync's PID/sequence family for this index.
+        // Do not interpret arbitrary temporary names as recovery authority.
+        if !pid.bytes().all(|b| b.is_ascii_digit())
+            || !pid.parse::<u32>().is_ok_and(|pid| pid != 0)
+            || sequence.is_empty()
+            || !sequence.bytes().all(|b| b.is_ascii_digit())
+            || sequence.parse::<u64>().is_err()
+            || !entry.file_type().map_err(io_error)?.is_file()
+        {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io_error(err)),
+        }
+    }
+    if removed {
+        crate::platform::fs::sync_path(directory).map_err(io_error)?;
+    }
+    Ok(())
 }
 
 fn read_index_file(path: &Path) -> Result<Vec<String>, QueryError> {

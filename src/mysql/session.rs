@@ -17690,21 +17690,33 @@ mod tests {
     /// concatenated file body via `execute_load_data_statement`.
     #[tokio::test(flavor = "current_thread")]
     async fn local_infile_response_sequence_id_follows_last_client_packet() {
-        check_local_infile_sequence(false, false).await;
+        check_local_infile_sequence(false, false, false).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn audit14_local_infile_multiframe_request_keeps_sequence() {
-        check_local_infile_sequence(true, false).await;
+        check_local_infile_sequence(true, false, false).await;
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn local_infile_disconnect_cancels_before_reader_eof() {
-        check_local_infile_sequence(false, true).await;
+        check_local_infile_sequence(false, true, false).await;
     }
 
-    async fn check_local_infile_sequence(multiframe: bool, abort_upload: bool) {
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn appendix_local_infile_buffered_reset_cancels_without_read_timeout() {
+        check_local_infile_sequence(false, true, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn appendix_local_infile_buffered_half_close_keeps_completed_upload() {
+        check_local_infile_sequence(false, false, true).await;
+    }
+
+    async fn check_local_infile_sequence(multiframe: bool, abort_upload: bool, buffered: bool) {
         use std::sync::Mutex;
         use tokio::net::{TcpListener, TcpStream};
 
@@ -17784,7 +17796,7 @@ mod tests {
 
         let server_engine = Arc::clone(&engine);
         let server_registry = Arc::clone(&registry);
-        let server = tokio::spawn(async move {
+        let mut server = tokio::spawn(async move {
             let (stream, peer_addr) = listener.accept().await.unwrap();
             let mut session =
                 Session::new(1, peer_addr, stream, None, server_engine, server_registry);
@@ -17831,39 +17843,90 @@ mod tests {
         assert_eq!(infile_req.sequence_id, first_response);
         assert_eq!(infile_req.payload[0], LOCAL_INFILE_REQUEST);
 
-        // Two data packets + empty terminator. The empty packet at
-        // the final response follows the client's empty terminator.
-        write_packet(&mut client, first_response + 1, b"1,foo\n")
-            .await
-            .unwrap();
-        write_packet(&mut client, first_response + 2, b"2,bar\n")
-            .await
-            .unwrap();
-        if abort_upload {
-            drop(client);
-            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        let body = if buffered {
+            b"1,abc\n".repeat(20_000)
+        } else {
+            b"1,foo\n2,bar\n".to_vec()
+        };
+        let chunks: Vec<&[u8]> = if buffered {
+            vec![&body, &body, &body]
+        } else {
+            vec![&body[..6], &body[6..]]
+        };
+        for (index, chunk) in chunks.iter().enumerate() {
+            write_packet(&mut client, first_response + 1 + index as u8, chunk)
                 .await
-                .unwrap()
                 .unwrap();
+        }
+        let terminator = first_response + 1 + chunks.len() as u8;
+        if abort_upload {
+            if buffered {
+                // A zero-linger close may discard queued TCP data. Confirm
+                // receipt before measuring server reset cleanup.
+                // A final nonempty frame also publishes the progress meter's
+                // amortized counter without terminating the upload.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                write_packet(&mut client, terminator, b"9,xyz\n")
+                    .await
+                    .unwrap();
+                let expected_received = (body.len() * chunks.len() + 6) as u64;
+                let received = async {
+                    loop {
+                        if registry
+                            .processlist_snapshot(0, "root", true, true, true)
+                            .iter()
+                            .filter_map(|entry| entry.diagnostics.as_ref())
+                            .any(|details| {
+                                details.stage == "load_data_upload"
+                                    && details.done == Some(expected_received)
+                            })
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(5), received)
+                    .await
+                    .expect("server did not receive the complete buffered upload");
+                client.set_zero_linger().unwrap();
+            }
+            drop(client);
+            let cleanup_timeout = std::time::Duration::from_secs(if buffered { 2 } else { 5 });
+            let completed = tokio::time::timeout(cleanup_timeout, &mut server).await;
+            if completed.is_err() {
+                registry.kill_connection(1).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), &mut server)
+                    .await
+                    .expect("KILL must bound the failing upload regression")
+                    .unwrap();
+            }
+            assert!(
+                completed.is_ok(),
+                "reset upload waited for net_read_timeout"
+            );
             assert!(engine.cancelled.load(Ordering::Acquire));
             assert!(engine.captured.lock().unwrap().is_empty());
             return;
         }
-        write_packet(&mut client, first_response + 3, b"")
-            .await
-            .unwrap();
+        write_packet(&mut client, terminator, b"").await.unwrap();
+        if buffered {
+            tokio::io::AsyncWriteExt::shutdown(&mut client)
+                .await
+                .unwrap();
+        }
 
         let response = read_packet(&mut client).await.unwrap().unwrap();
         assert_eq!(
             response.sequence_id,
-            first_response + 4,
+            terminator + 1,
             "LOAD DATA LOCAL response must use last_client_seq + 1, not a hardcoded 1"
         );
         assert_eq!(response.payload[0], 0x00, "expected OK header");
 
         assert_eq!(
             engine.captured.lock().unwrap().as_slice(),
-            b"1,foo\n2,bar\n",
+            if buffered { body.repeat(3) } else { body }.as_slice(),
             "engine must observe the concatenated file body"
         );
 
