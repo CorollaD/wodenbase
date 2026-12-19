@@ -8776,7 +8776,9 @@ where
             handle.set_workload_priority(crate::util::workload::Priority::High);
         }
         let started = std::time::Instant::now();
+        let mut reprepares = 0;
         loop {
+            self.context.check_cancelled()?;
             let entry = statement_id.and_then(|id| self.prepared.get(&id));
             let cached = match entry.map(|entry| &entry.select_memo_state) {
                 Some(crate::engine::api::PreparedSelectMemoState::Ready(memo)) => self
@@ -8877,6 +8879,13 @@ where
             };
             if !self.engine.prepared_execution_is_current(&prepared) {
                 drop(permit);
+                reprepares += 1;
+                if reprepares >= 8 {
+                    return Err(crate::error::catalog::ER_NEED_REPREPARE
+                        .error("Statement dependencies changed repeatedly during admission"));
+                }
+                // Catalog churn must not monopolize the connection reactor.
+                tokio::task::yield_now().await;
                 continue;
             }
             if let Some(handle) = &self.handle {

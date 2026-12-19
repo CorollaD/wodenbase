@@ -28,8 +28,8 @@ impl Eval<'_> {
         restrict: bool,
         need_score: bool,
     ) -> Result<FtMatchRuntime, QueryError> {
-        // The truth value of an expression with negative weights depends
-        // on the final sum. Do not remove zeroes until all siblings vote.
+        // Soft negation adjusts relevance only for positive candidates.
+        // Apply it after positive optional terms, independent of text order.
         let required = clauses.iter().any(|c| c.occur == Occur::Must);
         let mut candidates = Vec::new();
         let mut scores: AhHashMap<RowId, f64> = ah_hash_map();
@@ -37,8 +37,19 @@ impl Eval<'_> {
         let mut term_count = 0;
         let mut postings = 0;
         let mut first = true;
-        for occur in [Occur::Must, Occur::Should, Occur::MustNot] {
-            for clause in clauses.iter().filter(|c| c.occur == occur) {
+        for (occur, negative) in [
+            (Occur::Must, false),
+            (Occur::Should, false),
+            (Occur::Should, true),
+            (Occur::MustNot, false),
+        ] {
+            for clause in clauses
+                .iter()
+                .filter(|c| c.occur == occur && (c.weight < 0.0) == negative)
+            {
+                if negative && required {
+                    continue;
+                }
                 crate::engine::cancel::check_cancelled()?;
                 let mut part = match &clause.operand {
                     Operand::Group(inner) => self.group(inner, fingerprint, false, true)?,
@@ -76,6 +87,13 @@ impl Eval<'_> {
                             false
                         }
                     }),
+                    Occur::Should if negative => {
+                        for (id, value) in part.scores {
+                            if let Some(score) = scores.get_mut(&id) {
+                                *score += value - 1.0;
+                            }
+                        }
+                    }
                     Occur::Should if required => {
                         for (id, value) in part.scores {
                             if let Some(score) = scores.get_mut(&id) {

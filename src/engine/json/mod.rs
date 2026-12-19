@@ -534,7 +534,7 @@ pub(crate) fn coerce_f64(jsonb: &[u8]) -> f64 {
             if let Some(f) = r.as_f64() {
                 f
             } else if let Some(s) = r.as_str() {
-                s.trim().parse().unwrap_or(0.0)
+                crate::util::decimal::parse_lenient_f64(s).value
             } else if let Some(b) = r.as_bool() {
                 if b {
                     1.0

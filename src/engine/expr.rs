@@ -739,6 +739,9 @@ pub(crate) fn with_row_security_identity<R>(
     context: &crate::engine::auth::AuthorizationContext,
     f: impl FnOnce() -> Result<R, QueryError>,
 ) -> Result<R, QueryError> {
+    // Dispatch and planning can consume a view's AST context before reaching
+    // execute_select. Suspend the caller's key at the identity boundary itself.
+    let _hint = crate::engine::cache::suspend_query_hint();
     let mut info = current_session_expr_info()
         .ok_or_else(|| crate::engine::rls::violation("Security view has no statement context"))?;
     info.authorization_context = context.clone();
@@ -27947,6 +27950,24 @@ pub(crate) fn cast_to_decimal(
         if let Some(text) = node.number_text() {
             return cast_to_decimal(&Value::String(text), precision, scale);
         }
+        if let Some(text) = node.as_str() {
+            let prefix = dk::numeric_prefix(text);
+            let parsed = dk::parse_lenient_f64(text);
+            if prefix.is_empty() || !parsed.clean {
+                let condition = crate::error::catalog::ER_INVALID_JSON_VALUE_FOR_CAST;
+                let message = "Invalid JSON value for CAST to DECIMAL";
+                if strict_numeric_conversion_is_error() {
+                    return Err(condition.error(message));
+                }
+                crate::engine::api::push_statement_warning(
+                    crate::error::ConditionLevel::Warning,
+                    condition,
+                    message,
+                );
+            }
+            let prefix = if prefix.is_empty() { "0" } else { prefix };
+            return cast_to_decimal(&Value::String(prefix.to_string()), precision, scale);
+        }
     }
     // Runtime exact lanes, including Decimal128/DecimalWide and legacy
     // textual Decimal, must remain exact across CAST. In particular a
@@ -28501,11 +28522,20 @@ fn to_u64_bitwise_with_string_mode(
             }
             crate::engine::json::coerce_i64(bytes) as u64
         }
-        Value::Float(number) => f64::from(*number).round_ties_even() as i64 as u64,
-        Value::Double(number) => number.round_ties_even() as i64 as u64,
+        Value::Float(number) => approximate_bitwise_integer(f64::from(*number))?,
+        Value::Double(number) => approximate_bitwise_integer(*number)?,
         // Temporal values flow through the shared numeric coercion.
         other => numeric(other)?.round() as i64 as u64,
     })
+}
+
+fn approximate_bitwise_integer(number: f64) -> Result<u64, QueryError> {
+    let rounded = number.round_ties_even();
+    if rounded < i64::MIN as f64 {
+        return Err(crate::error::catalog::ER_DATA_OUT_OF_RANGE
+            .error("BIGINT value is out of range in approximate integer conversion"));
+    }
+    Ok(rounded as i64 as u64)
 }
 
 /// Evaluate a bitwise binary operator (`&`, `|`, `^`, `<<`, `>>`).
@@ -32540,10 +32570,15 @@ pub(crate) fn numeric(value: &Value) -> Result<f64, QueryError> {
                 _ => false,
             };
             if invalid {
+                let condition = crate::error::catalog::ER_INVALID_JSON_VALUE_FOR_CAST;
+                let message = "Invalid JSON value for CAST to DOUBLE";
+                if strict_numeric_conversion_is_error() {
+                    return Err(condition.error(message));
+                }
                 crate::engine::api::push_statement_warning(
                     crate::error::ConditionLevel::Warning,
-                    crate::error::catalog::ER_INVALID_JSON_VALUE_FOR_CAST,
-                    "Invalid JSON value for CAST to DOUBLE",
+                    condition,
+                    message,
                 );
             }
             Ok(crate::engine::json::coerce_f64(b))

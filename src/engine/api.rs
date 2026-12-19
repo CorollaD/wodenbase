@@ -637,6 +637,10 @@ pub(crate) fn clear_statement_now_freeze() {
 /// Nested operators and unwinding restore the worker's preceding context.
 pub(crate) struct StatementNowScope(Option<i64>);
 impl StatementNowScope {
+    pub(crate) fn fresh() -> Self {
+        Self(STMT_NOW_MICROS.with(|slot| slot.replace(None)))
+    }
+
     pub(crate) fn enter(micros: i64) -> Self {
         Self(STMT_NOW_MICROS.with(|slot| slot.replace(Some(micros))))
     }

@@ -33,6 +33,19 @@ use crate::util::logging::log_message;
 
 const ACCEPT_FD_PRESSURE_BACKOFF: Duration = Duration::from_millis(50);
 
+fn connection_error_for_log(err: &std::io::Error) -> String {
+    // Untrusted handshake database names can contain complete credential SQL.
+    // Retain structured diagnostics without logging payload-bearing messages.
+    if let Some(query) = err
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<crate::types::QueryError>())
+    {
+        format!("MySQL error {} ({:?})", query.code(), err.kind())
+    } else {
+        format!("{:?}", err.kind())
+    }
+}
+
 pub struct MysqlServer<E> {
     addr: SocketAddr,
     engine: Arc<E>,
@@ -256,7 +269,8 @@ where
                 }
                 if let Err(err) = session.run().await {
                     log_message(format_args!(
-                        "connection {connection_id} from {peer_addr} closed with error: {err}"
+                        "connection {connection_id} from {peer_addr} closed with error: {}",
+                        connection_error_for_log(&err)
                     ));
                 }
             });
@@ -978,6 +992,26 @@ fn load_private_key(path: &Path) -> std::io::Result<PrivateKeyDer<'static>> {
 #[cfg(all(unix, test))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_errors_never_log_untrusted_payloads() {
+        for payload in [
+            "CREATE USER x IDENTIFIED BY 'Secret1219'",
+            "ALTER USER x IDENTIFIED BY 'Secret1219'",
+            "CHANGE REPLICATION SOURCE TO SOURCE_PASSWORD='Secret1219'",
+            "unrecognized database\nforged log line",
+        ] {
+            let query = crate::error::catalog::ER_BAD_DB_ERROR
+                .error(format!("unknown database '{payload}'"));
+            let safe = connection_error_for_log(&std::io::Error::other(query));
+            assert!(safe.contains("1049"));
+            assert!(!safe.contains(payload));
+            assert!(!safe.contains("Secret1219"));
+            assert!(!safe.contains('\n'));
+            let safe = connection_error_for_log(&std::io::Error::other(payload.to_string()));
+            assert_eq!(safe, "Other");
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blackbox_connection_cap_reduction_applies_to_waiting_accept() {

@@ -59,3 +59,7 @@ ANALYZE TABLE orders DROP HISTOGRAM ON customer_id;
 
 - [Maintenance and administration index](README.md)
 - [Syntax conventions](../syntax-conventions.md)
+
+MySQL ROW/FULL replication applies configured table filters to ANALYZE targets,
+including UPDATE/DROP HISTOGRAM. An excluded target is skipped before table
+resolution so maintenance on a source-only table cannot stop row replication.

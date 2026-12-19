@@ -15,6 +15,9 @@ Invokes a stored procedure with IN/OUT/INOUT arguments and may return multiple r
 
 - Nested CALL checks that each output destination exists and is writable. Copying back into a declared parameter or local applies its type and the caller’s SQL mode. An out-of-range value can therefore fail with 1264 even if it fit the callee’s parameter.
 - OUT/INOUT targets can be user variables; prepared CALL also supports placeholders.
+- Each procedure SQL statement has its own NOW()/UTC_TIMESTAMP() clock; values
+  remain frozen within that statement. Stored functions and triggers retain
+  the clock of their invoking statement.
 - Each SELECT inside the procedure can produce a result set; binary prepared OUT results set SERVER_PS_OUT_PARAMS.
 - Argument count, modes, types, the EXECUTE privilege, and definer/invoker privileges are validated before the call.
 

@@ -21,6 +21,8 @@ Creates a one-time or recurring scheduled event with its SQL routine body.
 
 ## Behavior and Limitations
 
+- Each body statement starts a fresh NOW()/UTC_TIMESTAMP() clock, shared by
+  its stored functions and triggers.
 - Workers recheck the definition, scheduler state and recurring end time before starting a queued body. DROP, DISABLE and scheduler OFF do not undo work that already started. A re-enabled scheduler can still run an eligible pending occurrence.
 - AT/STARTS/ENDS are evaluated as runtime constants; time zones follow session/event-definition semantics. Numeric time expressions return an explicit error — convert Unix seconds with `FROM_UNIXTIME()`; compact numeric date literals are not supported.
 - The EVERY interval must be positive, with no single component exceeding 2147483647; compound units such as `YEAR_MONTH` and `DAY_SECOND` are supported.
