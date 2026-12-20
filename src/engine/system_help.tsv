@@ -1646,7 +1646,7 @@ keyword	535	FLUSH STATUS
 relation	499	535
 keyword	536	STATUS
 relation	499	536
-topic	500	FLUSH TABLES	19	Flushes dirty pages for all or specified tables, and can request a global read lock or an export lock.	FLUSH TABLES;\nFLUSH TABLES orders, customer;\nFLUSH TABLES WITH READ LOCK;\nUNLOCK TABLES;	docs/statement/admin/flush-tables.md
+topic	500	FLUSH TABLES	19	Flushes dirty pages globally. `FLUSH TABLE` and `FLUSH TABLES` accept the same optional table list and lock clauses.	FLUSH TABLES;\nFLUSH TABLES orders, customer;\nFLUSH TABLES WITH READ LOCK;\nUNLOCK TABLES;	docs/statement/admin/flush-tables.md
 relation	500	510
 keyword	537	FLUSH TABLES
 relation	500	537

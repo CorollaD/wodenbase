@@ -6,11 +6,11 @@
 
 | 范围 | 结果 | 证据 |
 |---|---|---|
-| 目标 9 项 | 复核基线 0/9，本次 9/9 PASS | [严格报告](output/nine/report.md) · [原始数据](output/nine/report.json) |
-| 历史 31 项 | 基线 2/31，本次 11/31 PASS。新增通过恰为 9 项，TX_04、ADV_25 持续通过 | [严格报告](output/review/report.md) · [原始数据](output/review/report.json) |
-| 相邻用例 | 130/130 PASS。覆盖协议、会话、SQL、日志和运维，和 31 项不重叠 | [严格报告](output/adjacent/report.md) |
-| 补充驱动对照 | 两端均通过，覆盖协议、日志位点、数据和执行计划 | [补测结果](output/probes.json) |
-| Rust 回归 | nextest 466/466 通过，含 7 个新增测试 | [测试清单](output/rust.txt) |
+| 目标 9 项 | 复核基线 0/9，本次 9/9 PASS | 严格报告 `output/nine/report.md` · 原始数据 `output/nine/report.json` |
+| 历史 31 项 | 基线 2/31，本次 11/31 PASS。新增通过恰为 9 项，TX_04、ADV_25 持续通过 | 严格报告 `output/review/report.md` · 原始数据 `output/review/report.json` |
+| 相邻用例 | 130/130 PASS。覆盖协议、会话、SQL、日志和运维，和 31 项不重叠 | 严格报告 `output/adjacent/report.md` |
+| 补充驱动对照 | 两端均通过，覆盖协议、日志位点、数据和执行计划 | 补测结果 `output/probes.json` |
+| Rust 回归 | nextest 466/466 通过，含 7 个新增测试 | 测试清单 `output/rust.txt` |
 | 代码检查 | cargo fmt --all -- --check、git diff --check 均通过 | 在新 worktree 执行 |
 
 本地结果目录由回归脚本生成。9 项包含于历史 31 项。此次差分共 161 个不同 ID，没有跳过、基准失败或清理错误。其余 20 项保留严格 FAIL，未修改外部测试用例及评分。未跑完整 850 项或整个 Rust 测试库，不能据此给出新的全量通过率。
@@ -33,7 +33,7 @@
 
 - 首次用 cargo test 在同一进程并行跑扩展集，28 个用例失败。独立重跑 28 个均通过。另一次包含 RELOAD 校验的并行试跑出现 27 个失败。两个数字来自不同运行，不能相加。
 - 缩小到一个持久化变量测试、一个默认值测试、一个点查测试后，即使串行也能重现后两个失败。前序测试用 SET PERSIST 把进程的 autocommit 改为 0，导致后续测试不同会话间的 INSERT 不可见。两个测试现在将当前全局值写入各自临时目录，保留原有持久化和重置断言。未改变数据库的 SET PERSIST 语义。
-- 修正后，[同进程串行复跑 30 项](output/shared-process.txt) 中有 29 项通过，剩余一项是 LOB 存储测试。单独按顺序运行 wb_lob_compression_runtime_tunable、m5_compression_with_shrink_and_extent 可复现第二项失败。前者设置全局 LOB 压缩，后者尝试通过环境变量配置 LOB 收缩。拆为[前 29 项和独立 LOB 测试](output/serial.txt) 后均通过。本次未改动 LOB 存储和测试。完整扩展集采用仓库配置的 nextest 进程隔离。HTTP 策略和最大包长等其他进程级共享状态仍应使用隔离运行，不声称任意测试组合可以安全地共享全局环境。
+- 修正后，同进程串行复跑 30 项 `output/shared-process.txt` 中有 29 项通过，剩余一项是 LOB 存储测试。单独按顺序运行 wb_lob_compression_runtime_tunable、m5_compression_with_shrink_and_extent 可复现第二项失败。前者设置全局 LOB 压缩，后者尝试通过环境变量配置 LOB 收缩。拆为前 29 项和独立 LOB 测试 `output/serial.txt` 后均通过。本次未改动 LOB 存储和测试。完整扩展集采用仓库配置的 nextest 进程隔离。HTTP 策略和最大包长等其他进程级共享状态仍应使用隔离运行，不声称任意测试组合可以安全地共享全局环境。
 - FLUSH TABLE 使用 Wodenbase 现有全局刷新策略。此次未扩展为按表刷盘，也未调整事务默认值、间隙锁、在线 DDL 或 binlog 格式范围。
 
 ## 复现
