@@ -1,11 +1,12 @@
 use super::*;
 use crate::engine::api::PreparedNumericType;
 
-/// Only enable fixed bindings when every parameter has a proven context.
-/// Unmodelled function/assignment domains retain the existing executor.
+/// Keep unknown parameter domains with the runtime evaluator. A pair of
+/// arithmetic placeholders can be resolved independently of other arguments.
 pub(super) fn derive(
     statement: &Statement,
     db: &Database,
+    precision_bound: bool,
 ) -> Option<Vec<Option<PreparedNumericType>>> {
     let columns = dispatch::collect_statement_table_uses(statement)
         .into_iter()
@@ -21,6 +22,7 @@ pub(super) fn derive(
         parameters: std::collections::HashSet<usize>,
         pinned: std::collections::HashSet<usize>,
         top_level: bool,
+        arithmetic_pairs: Vec<usize>,
     }
     impl Bind<'_> {
         fn source(&self, expr: &Expr) -> Option<PreparedNumericType> {
@@ -201,10 +203,17 @@ pub(super) fn derive(
                     if let Some(domain) = self.source(left) {
                         self.assign(right, promote(domain), true);
                     }
-                    if matches!(left.as_ref(), Expr::Placeholder(_))
-                        && matches!(right.as_ref(), Expr::Placeholder(_))
+                    if let (Expr::Placeholder(a), Expr::Placeholder(b)) =
+                        (left.as_ref(), right.as_ref())
                     {
+                        // DIV is integer division. A float conversion would
+                        // round exact operands above 2^53 before division.
+                        if matches!(op, BinaryOp::IntDiv) {
+                            self.pinned.extend([*a, *b]);
+                            return;
+                        }
                         let domain = if arithmetic {
+                            self.arithmetic_pairs.extend([*a, *b]);
                             PreparedNumericType::Double
                         } else {
                             PreparedNumericType::String
@@ -222,9 +231,23 @@ pub(super) fn derive(
         parameters: Default::default(),
         pinned: Default::default(),
         top_level: !matches!(statement, Statement::Insert(_)),
+        arithmetic_pairs: Vec::new(),
     };
     crate::parser::visit::visit_statement(&mut bind, statement);
     let dynamic_json = bind.types.contains(&Some(PreparedNumericType::JsonScalar));
+    // Two untyped arithmetic operands have a stable DOUBLE domain even
+    // without division, AVG or view dependencies. Binding them does not
+    // require guessing the domains of unrelated parameters in the query.
+    if !dynamic_json && !precision_bound {
+        if bind.arithmetic_pairs.is_empty() {
+            return None;
+        }
+        bind.types.fill(None);
+        for index in bind.arithmetic_pairs {
+            bind.types[index] = Some(PreparedNumericType::Double);
+        }
+        return Some(bind.types);
+    }
     if !dynamic_json
         && bind.parameters.iter().any(|index| {
             !bind.pinned.contains(index) && bind.types.get(*index).is_none_or(Option::is_none)

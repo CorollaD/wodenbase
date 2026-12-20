@@ -18,7 +18,7 @@ QUOTE(str)
 
 ## Return Value
 
-Returns SQL-quoted text with escape sequences. SQL NULL returns the text `NULL` rather than SQL NULL.
+Returns SQL-quoted text with escape sequences. SQL NULL returns the text `NULL`. Binary input is interpreted in the connection character set. A text argument retains its character set.
 
 ## Examples
 

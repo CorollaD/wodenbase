@@ -2,12 +2,12 @@
 
 ## Description
 
-Flushes dirty pages for all or specified tables, and can request a global read lock or an export lock.
+Flushes dirty pages globally. `FLUSH TABLE` and `FLUSH TABLES` accept the same optional table list and lock clauses.
 
 ## Syntax
 
 ```ebnf
-<flush-tables> ::= 'FLUSH' [ 'LOCAL' | 'NO_WRITE_TO_BINLOG' ] 'TABLES'
+<flush-tables> ::= 'FLUSH' [ 'LOCAL' | 'NO_WRITE_TO_BINLOG' ] ( 'TABLE' | 'TABLES' )
                    [ <table-list> ]
                    [ 'WITH READ LOCK' | 'FOR EXPORT' ]
 ```

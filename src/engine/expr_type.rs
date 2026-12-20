@@ -2867,8 +2867,17 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             .map(|n| n.saturating_mul(2).saturating_add(2).max(4)),
                         false,
                     );
-                    result.collation_id =
-                        input.collation_id.or(Some(context.connection_collation_id));
+                    result.collation_id = input
+                        .collation_id
+                        .filter(|id| *id != crate::charset::BINARY_COLLATION_ID)
+                        .or(Some(context.connection_collation_id));
+                    result
+                }
+                "CHARSET" | "COLLATION" if args.len() == 1 => {
+                    // System names are text even when describing raw bytes.
+                    let mut result = fixed_string_result(None, false);
+                    result.collation_id = Some(33); // utf8mb3_general_ci
+                    result.coercibility = 4;
                     result
                 }
                 "UNHEX" if args.len() == 1 => {

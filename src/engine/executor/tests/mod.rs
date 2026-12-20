@@ -502,6 +502,7 @@ mod mysql80_compat_view;
 mod mysql80_compat_view_check;
 mod mysql80_compat_window_params;
 mod mysql80_functions;
+mod mysql84_compat;
 mod nlj_fast_path;
 mod nlj_n3_small_batch;
 mod nlj_n4_range_promote;

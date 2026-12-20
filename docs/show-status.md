@@ -34,6 +34,9 @@ counters as well as the enabled state when `WB_AUDIT_LOG` is configured.
   connection's value, Global-scope variables use the global value.
   `Ssl_cipher`/`Ssl_version` are Both-scope in MySQL 8.0.46, so GLOBAL
   also returns the current connection's value.
+- `Compression` reports `ON` or `OFF` for the current connection in session
+  status and `performance_schema.session_status`. It follows the negotiated
+  transport across a connection reset. Global status omits it.
 - `SHOW GLOBAL STATUS`: disconnected-session cardinality plus all active
   sessions, without missing or double-counting disconnecting connections.
 - `performance_schema.global_status/session_status` reuse the same

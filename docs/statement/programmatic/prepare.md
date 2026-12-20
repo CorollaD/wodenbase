@@ -14,6 +14,7 @@ Creates a session-level named prepared statement from a string or user variable.
 ## Behavior and Limitations
 
 - The source must be exactly one preparable statement; placeholders use ?.
+- In `SELECT ? + ?`, both untyped operands use DOUBLE even when bound to integers. The same rule applies to binary prepared statements. For exact large integer sums, explicitly cast the operands to suitable integer or decimal types.
 - Parsing, parameter numbering, and the prepared statement limit are validated at PREPARE time; no text substitution is used.
 - The name belongs to the current session; names are case-insensitive. Preparing an existing name first deallocates its old definition. If parsing or validation of the replacement fails, the old definition is not restored; EXECUTE then returns 1243.
 
