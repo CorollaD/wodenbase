@@ -2261,7 +2261,6 @@ pub(super) fn try_build_direct_batch_scan<'a>(
                     &predicate_columns,
                     &output_columns,
                 ));
-        let mut runtime_filtered_candidate = None;
         if let Some(mut stream) =
             FilteredStorageBatchStream::new(db, txn, table, f, proj, &[], morsel_pages)?
         {
@@ -2358,6 +2357,31 @@ pub(super) fn try_build_direct_batch_scan<'a>(
             use_zone_map,
             parallel_degree.map(|degree| degree as u32),
         )?;
+        // If only a safe prefix can run under the page latch, leave the
+        // entire expression above it. This is a rejection filter, not a
+        // split expression: UNKNOWN and every survivor use the same oracle.
+        let mut runtime_filtered_candidate = None;
+        if predicate_first && output_columns.len() >= 2 * predicate_columns.len() {
+            if let Some(prefix) = super::super::plan::storage_rejection_prefix(f, &table.schema) {
+                let rows = crate::planner::estimate_filter_rows(
+                    &table.schema,
+                    &prefix,
+                    predicate_access_rows,
+                );
+                if rows <= predicate_access_rows * 0.5 {
+                    runtime_filtered_candidate = FilteredStorageBatchStream::new(
+                        db,
+                        txn,
+                        table,
+                        &prefix,
+                        proj,
+                        &scan_tasks,
+                        morsel_pages,
+                    )?;
+                }
+            }
+        }
+        let use_filtered = runtime_filtered_candidate.is_some() || !runtime_filters.is_empty();
         let copy_charge = scan_tasks.reserve_copy()?;
         if runtime_filtered_candidate.is_none() {
             runtime_filtered_candidate =
@@ -2383,7 +2407,7 @@ pub(super) fn try_build_direct_batch_scan<'a>(
         source._task_charge = scan_tasks.charge.map(Arc::new);
         let upstream: Box<dyn BatchOperator + 'a> =
             match (parallel_degree, runtime_filtered_candidate) {
-                (Some(degree), Some(filtered)) if degree > 1 && !runtime_filters.is_empty() => {
+                (Some(degree), Some(filtered)) if degree > 1 && use_filtered => {
                     Box::new(ParallelStorageBatchStream::from_filtered(filtered, degree))
                 }
                 (Some(degree), Some(filtered)) if degree > 1 => Box::new(
@@ -2392,7 +2416,7 @@ pub(super) fn try_build_direct_batch_scan<'a>(
                 (Some(degree), None) if degree > 1 => {
                     Box::new(ParallelStorageBatchStream::from_plain(source, degree))
                 }
-                (_, Some(filtered)) if !runtime_filters.is_empty() => Box::new(filtered),
+                (_, Some(filtered)) if use_filtered => Box::new(filtered),
                 (_, Some(filtered)) => Box::new(AdaptiveFilteredStorageBatchStream {
                     plain: source,
                     filtered: Some(filtered),
@@ -2751,34 +2775,20 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
                     predicate,
                     &predicate_schema,
                 );
-            // Small ordered pages often finish in their first candidate window.
-            // Delay the relation-wide zone-map probe until a window is rejected;
-            // sparse scans retain pruning without charging every first page for it.
-            let allow_zone_map = table.zone_map_hint != Some(false)
+            // Exact bounds already restrict the cursor to the predicate's
+            // domain. Skip only the optional heap-page pruning, never the
+            // residual itself (visibility, repairs and diagnostics still apply).
+            let zone_predicate = (table.zone_map_hint != Some(false)
                 && table.system_time.is_none()
                 && !txn.dirty_read
-                && crate::storage::schema::zone_map_optimizer_enabled();
-            let defer_zone_map = allow_zone_map && scan_row_goal().is_some_and(|rows| rows <= 256);
-            let candidate_heap_ranges = if !allow_zone_map || defer_zone_map {
-                None
-            } else {
-                db.zone_map_candidate_ranges_for_read(txn, &table.schema, predicate)
-                    .and_then(|ranges| {
-                        let covered_pages = ranges
-                            .iter()
-                            .map(|(low, high)| high.saturating_sub(*low))
-                            .sum::<u64>();
-                        let heap_pages = db.heap_page_count_for_storage(table.schema.id).ok()?;
-                        (covered_pages < heap_pages).then_some(ranges)
-                    })
-            };
-            Some((
-                predicate_columns,
-                compiled,
-                decoded,
-                candidate_heap_ranges,
-                defer_zone_map.then(|| predicate.clone()),
-            ))
+                && crate::storage::schema::zone_map_optimizer_enabled()
+                && db.zone_map_enabled()
+                && table.schema.zone_map_enabled()
+                && matches!(&access, vec_index_scan::IndexBatchAccess::Range { low, high, .. }
+                    if !crate::planner::index_residual::all_covered(
+                        predicate, &table.schema, index, low.as_ref(), high.as_ref())))
+            .then(|| predicate.clone());
+            Some((predicate_columns, compiled, decoded, zone_predicate))
         })
     } else {
         None
@@ -2841,16 +2851,9 @@ pub(super) fn try_build_direct_index_batch_scan<'a>(
         else {
             return Ok(None);
         };
-        if let Some((columns, compiled, decoded, candidate_heap_ranges, deferred_zone_predicate)) =
-            predicate_first.take()
-        {
-            predicate_first_enabled = source.enable_predicate_first(
-                columns,
-                compiled,
-                decoded,
-                candidate_heap_ranges,
-                deferred_zone_predicate,
-            );
+        if let Some((columns, compiled, decoded, zone_predicate)) = predicate_first.take() {
+            predicate_first_enabled =
+                source.enable_predicate_first(columns, compiled, decoded, zone_predicate);
         }
         if predicate_first_enabled
             && program

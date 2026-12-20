@@ -25347,9 +25347,9 @@ impl CompactChunkAccum {
             return (KEY_LAYOUT_GENERIC, 0, None);
         }
         if kind.uses_value_range() {
-            if self.value_min == i64::MAX {
-                return (KEY_LAYOUT_GENERIC, 0, None);
-            }
+            // `kind` is set only after recording an entry. MAX is a valid
+            // minimum (also the order-preserving unsigned MAX), not an empty
+            // range sentinel. Keep layout selection consistent with size_with.
             let span = (self.value_max as i128) - (self.value_min as i128);
             if !(span >= 0 && span <= kind.max_span()) {
                 return (KEY_LAYOUT_GENERIC, 0, None);
@@ -25376,9 +25376,6 @@ impl CompactChunkAccum {
                     let Some(width1) = int2_width_for_span(span) else {
                         return (KEY_LAYOUT_GENERIC, 0, None);
                     };
-                    if self.col2_min == i64::MAX {
-                        return (KEY_LAYOUT_GENERIC, 0, None);
-                    }
                     let col2_span = (self.col2_max as i128) - (self.col2_min as i128);
                     let Some(width2) = int2_width_for_span(col2_span) else {
                         return (KEY_LAYOUT_GENERIC, 0, None);

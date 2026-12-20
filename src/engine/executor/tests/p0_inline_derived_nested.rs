@@ -230,3 +230,99 @@ fn derived_input_preserves_volatile_filter_evaluation_order() {
         assert_eq!(rs.rows, vec![vec![Value::Int(expected)]], "{sql}");
     }
 }
+
+#[test]
+fn wildcard_join_preserves_grouped_keys_and_null_extension() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE revisions (id INT PRIMARY KEY, k INT, rev INT, secret INT INVISIBLE, UNIQUE KEY by_rev(k,rev))",
+        "CREATE TABLE notes (id INT, label VARCHAR(8))",
+        "INSERT INTO revisions(id,k,rev,secret) VALUES (1,1,1,9),(2,1,2,8),(3,2,1,7),(4,NULL,1,6),(5,3,NULL,5)",
+        "INSERT INTO notes VALUES(2,'b'),(2,'a'),(4,'hidden')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT n.label,r.*,p.*,r.id AS copy_id
+        FROM revisions r LEFT JOIN notes n ON r.id=n.id
+        JOIN (SELECT k, MAX(rev) AS latest FROM revisions GROUP BY k) p
+          ON r.k=p.k AND r.rev=p.latest ORDER BY r.id,n.label";
+    let QueryResponse::ResultSet(rs) = engine.execute(sql).unwrap() else {
+        panic!("expected rows")
+    };
+    assert_eq!(
+        rs.columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["label", "id", "k", "rev", "k", "latest", "copy_id"]
+    );
+    assert_eq!(
+        rs.rows,
+        vec![
+            vec![
+                Value::String("a".into()),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(2)
+            ],
+            vec![
+                Value::String("b".into()),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(2)
+            ],
+            vec![
+                Value::Null,
+                Value::Int(3),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(1),
+                Value::Int(3)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn wildcard_join_does_not_multiply_conversion_or_division_warnings() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE fact(id INT PRIMARY KEY, k INT, d INT, INDEX by_d(d))",
+        "CREATE TABLE opt(k INT, z INT, x VARCHAR(10), INDEX by_k(k))",
+        "CREATE TABLE dim(d INT)",
+        "INSERT INTO fact SELECT n,MOD(n,20),MOD(n,500) FROM generate_series(1,10000) g(n)",
+        "INSERT INTO opt VALUES(1,4,'a'),(1,5,'b'),(2,3,'c')",
+        "INSERT INTO dim VALUES(1),(1)",
+        "ANALYZE TABLE fact,opt,dim",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let evaluate = |sql: &str| {
+        let mut session = SessionContext::default();
+        let mut read =
+            |q: &str| support::result_rows(engine.execute_with_session(&mut session, q).unwrap());
+        (read(sql), read("SHOW WARNINGS"))
+    };
+    // Both copies of the dimension key must survive the inner join. The
+    // earlier LEFT JOIN condition must not be evaluated twice as a result.
+    for predicate in ["o.x=f.id", "o.z>f.k/(o.z-4)"] {
+        let sql = format!(
+            "SELECT f.*,o.z FROM fact f LEFT JOIN opt o
+            ON f.k=o.k AND {predicate}
+            JOIN (SELECT d FROM dim LIMIT 2) t ON f.d=t.d ORDER BY f.id,o.z"
+        );
+        let expected = evaluate(&sql.replacen("SELECT", "SELECT STRAIGHT_JOIN", 1));
+        assert_eq!(expected.0.len(), 40);
+        assert!(!expected.1.is_empty());
+        assert_eq!(evaluate(&sql), expected, "{sql}");
+    }
+}

@@ -386,6 +386,9 @@ can close immediately.
   connection draining or the final checkpoint. If these signals arrive after SQL
   `SHUTDOWN` / `RESTART` initiated the shutdown, they neither force an exit nor
   change the planned operation.
+- On Unix, `SIGUSR1` and `SIGUSR2` retain their default terminating behavior;
+  they are not log-reopen commands. Do not copy another daemon's
+  logrotate signal recipe; use `SIGTERM` or SQL `SHUTDOWN` for a controlled stop.
 - `WB_SHUTDOWN_TIMEOUT_MS` controls the foreground connection drain wait
   (default 60000 ms, i.e. 60 seconds; 0 skips it). On expiry, sessions are
   canceled and the same duration (at least 1000 ms) is waited for rollback to
@@ -437,6 +440,9 @@ can close immediately.
   time. The binlog index is written atomically; when corrupted or inconsistent
   with the manifest, startup is explicitly refused without rolling back the
   active position.
+  After successful history reconciliation, startup removes abandoned regular
+  index staging files matching that index's atomic-write PID/sequence names.
+  Unpublished staging files never replace a missing or invalid recovery proof.
 
 ### Online BTREE Index Diagnostics
 
@@ -459,7 +465,8 @@ spill metrics.
 and progress mechanisms. `WB_DDL_COPY_MAX_FINAL_MS` (default 5000 ms, at most
 60000 ms) bounds the tail replay time inside the final exclusive barrier.
 Online COPY allows up to 100,000 change-log entries and 16 MiB of row values
-in the final replay. After three unsuccessful catch-up passes it blocks new
+in the final replay. Expensive index maintenance can trigger an earlier
+catch-up pass below those limits. After three unsuccessful catch-up passes it blocks new
 writes to drain the backlog before exclusive publication. This also applies
 to `ALTER TABLE ... LOCK=NONE`. The drain, file syncs and metadata commits
 can extend total lock time beyond the replay budget. `WB_LOB_SHRINK_DISABLE` /

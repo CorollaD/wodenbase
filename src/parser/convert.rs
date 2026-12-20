@@ -838,6 +838,7 @@ fn convert_analyze(sql: &str, analyze: Analyze) -> Result<Statement, ParseError>
         });
     }
     Ok(Statement::AnalyzeTable {
+        no_write_to_binlog: false,
         tables: vec![object_name_to_string(table_name)?],
         partitions: None,
         histogram: None,

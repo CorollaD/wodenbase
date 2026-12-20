@@ -2462,6 +2462,7 @@ impl NativeVecCompiler {
         db: &'a Arc<Database>,
         txn: TxnView,
         plan: &'a PhysicalPlan,
+        unordered_distinct: bool,
     ) -> Result<NativeCompileOutcome<'a>, QueryError> {
         let _sample_consumer = super::sampling::full_percent_consumer_scope(plan);
         if super::plan::is_sql_rowid_direct_scan(db, plan)? {
@@ -2477,7 +2478,7 @@ impl NativeVecCompiler {
             } => try_build_vec_projection_input(db, txn, plan)?,
             PhysicalPlan::Projection { distinct: true, .. }
             | PhysicalPlan::StreamingDistinct { .. } => {
-                try_build_vec_distinct_input(db, txn, plan)?
+                try_build_vec_distinct_input(db, txn, plan, unordered_distinct)?
             }
             PhysicalPlan::Limit { .. } => try_build_vec_limit_input(db, txn, plan)?,
             PhysicalPlan::Sort { .. }
@@ -2921,10 +2922,10 @@ pub(crate) fn try_native_vec_input_stream<'a>(
     if matches!(plan, PhysicalPlan::SetOp { .. }) {
         crate::util::stack::with_stack(
             crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
-            || try_native_vec_input_stream_checked(db, txn, plan),
+            || try_native_vec_input_stream_checked(db, txn, plan, false),
         )?
     } else {
-        try_native_vec_input_stream_checked(db, txn, plan)
+        try_native_vec_input_stream_checked(db, txn, plan, false)
     }
 }
 
@@ -2932,6 +2933,7 @@ fn try_native_vec_input_stream_checked<'a>(
     db: &'a Arc<Database>,
     txn: TxnView,
     plan: &'a PhysicalPlan,
+    unordered_distinct: bool,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let analyze_started = std::time::Instant::now();
     // Candidate generation can finish during open, including the empty case.
@@ -2968,7 +2970,7 @@ fn try_native_vec_input_stream_checked<'a>(
         compile_collector,
         || {
             crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), || {
-                NativeVecCompiler::compile(db, txn, plan)
+                NativeVecCompiler::compile(db, txn, plan, unordered_distinct)
             })
         },
     )?;
@@ -4218,6 +4220,7 @@ struct DistinctBatchOperator<'a> {
     properties: BatchProperties,
     data_dir: std::path::PathBuf,
     key_columns: Vec<usize>,
+    unordered: bool,
     output: Option<Box<dyn BatchOperator>>,
 }
 
@@ -4310,7 +4313,12 @@ impl DistinctBatchOperator<'_> {
             return Ok(());
         }
         let output_columns: Vec<usize> = (0..self.schema.len()).collect();
-        self.output = Some(vec_distinct::run_distinct_stream(
+        let run = if self.unordered {
+            vec_distinct::run_distinct_stream_unordered
+        } else {
+            vec_distinct::run_distinct_stream
+        };
+        self.output = Some(run(
             self.upstream.as_mut(),
             &self.key_columns,
             &output_columns,
@@ -4338,6 +4346,7 @@ fn try_build_vec_distinct_input<'a>(
     db: &'a Arc<Database>,
     txn: TxnView,
     plan: &'a PhysicalPlan,
+    unordered: bool,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let (input, projection, streaming) = match plan {
         PhysicalPlan::Projection {
@@ -4388,7 +4397,12 @@ fn try_build_vec_distinct_input<'a>(
         stream: Box::new(DistinctBatchOperator {
             upstream: stream,
             schema,
-            properties,
+            properties: if unordered {
+                BatchProperties::UNORDERED_SINGLE
+            } else {
+                properties
+            },
+            unordered,
             data_dir: db.data_dir().to_path_buf(),
             key_columns,
             output: None,

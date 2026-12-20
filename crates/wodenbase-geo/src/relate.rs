@@ -45,13 +45,7 @@ pub fn mbr_predicate(op: MbrOp, a: &Geom, b: &Geom) -> Option<bool> {
         MbrOp::Disjoint => !ma.intersects(&mb),
         MbrOp::Equals => ma.equals(&mb),
         MbrOp::Touches => ma.intersects(&mb) && !interiors_overlap(&ma, &mb),
-        MbrOp::Overlaps => {
-            (ma.minx == ma.maxx) == (mb.minx == mb.maxx)
-                && (ma.miny == ma.maxy) == (mb.miny == mb.maxy)
-                && interiors_overlap(&ma, &mb)
-                && !ma.contains(&mb)
-                && !mb.contains(&ma)
-        }
+        MbrOp::Overlaps => interiors_overlap(&ma, &mb) && !ma.contains(&mb) && !mb.contains(&ma),
     })
 }
 

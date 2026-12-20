@@ -2645,7 +2645,7 @@ impl Database {
                     .insert(table_key(&child.database, &child.name), child);
             }
         }
-        crate::storage::schema::build_fk_runtime(&mut graph);
+        crate::storage::schema::rebuild_fk_runtime_after_load(&mut graph);
         Ok(pending().or_else(|| graph.tables.remove(&parent_key)))
     }
 
@@ -2753,7 +2753,7 @@ impl Database {
         // Compile child-column positions for this immutable descriptor. The
         // reverse relationship is resolved through DD indexes; it is not a
         // reason to materialize every parent/child table at startup.
-        crate::storage::schema::build_fk_runtime(&mut decoded);
+        crate::storage::schema::rebuild_fk_runtime_after_load(&mut decoded);
         Ok(decoded.tables.into_values().next())
     }
 

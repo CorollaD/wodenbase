@@ -1,6 +1,7 @@
 pub(crate) mod aggregate;
 pub(super) mod analyze_stats;
 pub(crate) mod bloom;
+pub(in crate::engine::executor) mod distinct_count;
 pub(crate) mod eval;
 pub(in crate::engine::executor) mod execution_context;
 pub(crate) mod sampling;
@@ -3603,6 +3604,7 @@ pub(super) fn prepare_select_for_planning(
     prune_grouped_derived_order(db, stmt)?;
     fold_select_constants(stmt);
     if let Some(mut flattened) = try_flatten_locking_derived_select(db, stmt)
+        .or_else(|| distinct_count::flatten(stmt))
         .or_else(|| try_flatten_simple_derived_select(stmt))
     {
         crate::planner::normalize_select_predicates(db, &mut flattened);
@@ -3615,6 +3617,7 @@ pub(super) fn prepare_select_for_planning(
         fold_select_constants(&mut flattened);
         *stmt = flattened;
     }
+    distinct_count::simplify_series(stmt);
     Ok(())
 }
 
@@ -6937,10 +6940,11 @@ fn bridge_join_derived_to_ctes(
             .alias
             .clone()
             .unwrap_or_else(|| join.table.name.clone());
-        let cte_result = std::sync::Arc::new(materialize_response_with_spill(
-            inner,
-            db.data_dir().to_path_buf(),
-        )?);
+        let mut result = materialize_response_with_spill(inner, db.data_dir().to_path_buf())?;
+        if let SubQuery::Select(body) = &derived {
+            result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
+        }
+        let cte_result = Arc::new(result);
         // Rewrite the join target so the planner's case-insensitive CTE lookup
         // (`try_plan_cte_scan`) resolves it to the registered rows. The alias
         // is preserved so `alias.col` references in the outer query still bind.
@@ -7561,10 +7565,13 @@ fn execute_derived_select(
             None => execute_select(db, txn, stmt, registry),
         });
     }
-    let cte_result = std::sync::Arc::new(materialize_response_with_spill(
-        inner_response,
-        db.data_dir().to_path_buf(),
-    )?);
+    let mut result = materialize_response_with_spill(inner_response, db.data_dir().to_path_buf())?;
+    if !stmt.joins.is_empty() {
+        if let SubQuery::Select(body) = &derived {
+            result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
+        }
+    }
+    let cte_result = Arc::new(result);
 
     if let Some(table) = stmt.from.first_mut() {
         table.name = alias.clone();

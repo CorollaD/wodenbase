@@ -73,7 +73,7 @@ Boolean mode supports these operators:
 | `data*` | Any indexed term starting with `data` |
 | `+(database engine) -draft` | Require at least one operand in the group and exclude drafts |
 | `>database`, `<engine` | Multiply the operand score by 1.5 or 0.5 |
-| `~noise` | Subtract the operand score |
+| `~noise` | Lower relevance of existing positive candidates; never add candidates |
 | `"database engine"@4` | Require both words in a four-token window within one column, in either order |
 
 ```sql
@@ -302,6 +302,18 @@ indexes share the same snapshot baseline; filtering candidates does not
 redefine the corpus. Empty and NULL documents count towards the document
 count. Positive mean lengths below one are preserved. For example, one
 indexed word across four documents gives a mean of 0.25.
+
+A query containing only `~` operands returns no matches. Soft-negative operands
+are applied after positive optional clauses, regardless of their text order;
+required clauses retain their matching rows.
+
+The default tokenizer keeps combining accents inside words. Precomposed and
+decomposed spellings match when the indexed collation considers them equal;
+accent-sensitive and binary collations retain their comparison distinctions.
+Rebuild older FULLTEXT indexes containing decomposed text after upgrading
+(`OPTIMIZE TABLE table_name` or drop and recreate the FULLTEXT index), so existing
+postings use the corrected word boundaries. The persistent posting format is unchanged.
+
 Term equality uses the indexed column's collation, including case and accent
 sensitivity. Index construction, writes, natural-language searches, boolean
 terms, phrases, and wildcard prefixes share the same normalization rules.

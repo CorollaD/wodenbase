@@ -31,7 +31,9 @@ See [ordered columns and wire types](result-columns.md#show-table-status). Readi
 
 The mysql database also lists visible user-created tables and views alongside
 registered system objects. Descriptor cache eviction does not remove column,
-index or auto-increment metadata. A concurrent definition change during lazy
+index or auto-increment metadata. Rebuilding foreign-key runtime relationships
+after restart or eviction preserves the committed definition version and does
+not itself cause error 1412. A concurrent definition change during lazy
 loading can return error 1412. Retry the metadata query in that case.
 
 ## Examples

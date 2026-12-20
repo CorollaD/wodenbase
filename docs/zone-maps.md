@@ -74,6 +74,25 @@ separately. Cached costs can track the combined mutation epochs of up to
 256 resident leaves. Execution always recomputes candidates from the
 current bindings and visible snapshot.
 
+### Ordered index scans with LIMIT
+
+When a vectorized, non-covering B-tree range scan can use a row goal
+(`LIMIT` plus `OFFSET`), it can check predicate columns before decoding
+the remaining output. If the index bounds prove the entire predicate, this
+path skips auxiliary Zone Map discovery. Row visibility and predicate
+checks still apply.
+
+For residual filters, the executor compares the cost of building and
+searching page ranges with the heap work it could avoid in the next
+index window. It uses planner estimates initially and the observed row
+pass rate and heap pages per candidate as the scan progresses. A bounded
+sample of zones referenced by the window checks whether filtering rows
+is likely to save page visits. The sample only guides the cost decision.
+Only a complete probe using trusted metadata can exclude pages. If it
+excludes the entire heap, the index cursor can stop immediately. This
+choice does not change index order, the result limit or the choice of a
+standalone Zone Map scan.
+
 ## Transactions and fallback
 
 Serial, parallel and vectorized scans preserve MVCC visibility and

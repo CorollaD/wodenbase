@@ -228,6 +228,18 @@ The resident undo catalog reserves allocation capacity with the unified memory g
 
 ### Inspecting Transactions and Blocking Chains
 
+If transaction admission is exhausted, start with a fresh autocommit connection:
+
+```sql
+SHOW FULL PROCESSLIST;
+KILL CONNECTION <blocking_connection_id>;
+```
+
+These management statements remain available without a transaction admission
+permit. A SELECT from `information_schema.innodb_trx` or the lock views below
+can itself wait for admission; a diagnostic timeout does not establish that
+KILL is blocked. Use the views for detailed snapshots after relieving saturation.
+
 ```sql
 SELECT trx_id, trx_state, trx_started, trx_wait_started,
        trx_requested_lock_id, trx_mysql_thread_id

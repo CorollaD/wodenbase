@@ -1634,6 +1634,7 @@ fn parses_analyze_table() {
     assert_eq!(
         stmt,
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["users".to_string()],
             partitions: None,
             histogram: None,
@@ -1647,6 +1648,7 @@ fn parses_analyze_multiple_tables() {
     assert_eq!(
         stmt,
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["users".to_string(), "audit.events".to_string()],
             partitions: None,
             histogram: None,
@@ -1660,6 +1662,7 @@ fn parses_analyze_table_partition_compatibility_syntax() {
     assert_eq!(
         stmt,
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["t".to_string()],
             partitions: Some(crate::parser::partition::PartitionTargets::Names(vec![
                 "p0".into(),
@@ -1699,6 +1702,7 @@ fn parses_analyze_update_histogram() {
     assert_eq!(
         stmt,
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["users".to_string()],
             partitions: None,
             histogram: Some(HistogramAction::Update {
@@ -1716,6 +1720,7 @@ fn parses_analyze_update_histogram_with_buckets() {
     assert_eq!(
         stmt,
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["users".to_string()],
             partitions: None,
             histogram: Some(HistogramAction::Update {
@@ -1732,6 +1737,7 @@ fn parses_analyze_drop_histogram() {
     assert_eq!(
         stmt,
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["users".to_string()],
             partitions: None,
             histogram: Some(HistogramAction::Drop {
@@ -6519,6 +6525,7 @@ fn admin_grammar_preserves_quoted_names_and_consumes_the_tail() {
     assert_eq!(
         parse_statement("ANALYZE TABLE `a,b`, `s`.`t u`").unwrap(),
         Statement::AnalyzeTable {
+            no_write_to_binlog: false,
             tables: vec!["a,b".to_string(), "s.t u".to_string()],
             partitions: None,
             histogram: None,

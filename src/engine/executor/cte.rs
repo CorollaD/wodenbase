@@ -1364,6 +1364,7 @@ fn fork_cte_worker_session(parent: &SessionContext) -> SessionContext {
         current_user_is_system: parent.current_user_is_system,
         internal_system_session: parent.internal_system_session,
         connection_id: parent.connection_id,
+        protocol_compressed: parent.protocol_compressed,
         ssl_cipher: parent.ssl_cipher.clone(),
         ssl_version: parent.ssl_version.clone(),
         x509_subject: parent.x509_subject.clone(),

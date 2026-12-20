@@ -66,18 +66,10 @@ impl<'a> CopyPublicationGuard<'a> {
         }
         Ok(())
     }
-    fn sync(&mut self) -> Result<(), QueryError> {
-        if !self.pending {
-            return Ok(());
-        }
-        self.db.ensure_operational()?;
-        #[cfg(test)]
-        if self.db.copy_sync_failure.swap(false, Ordering::AcqRel) {
-            return Err(error(
-                crate::error::catalog::ER_GET_ERRNO,
-                "injected COPY deferred sync failure",
-            ));
-        }
+    // A catch-up retry can synchronize its private files before returning
+    // to the publication barrier. Only sync() may record publication
+    // completion or release the pending-sync obligation.
+    fn sync_retained_files(&self) -> Result<(), QueryError> {
         #[cfg(target_os = "macos")]
         let mut batch = crate::platform::fs::DeviceSyncBatch::new();
         for (path, file) in &self.files {
@@ -92,6 +84,22 @@ impl<'a> CopyPublicationGuard<'a> {
         }
         #[cfg(target_os = "macos")]
         batch.finish().map_err(io_err)?;
+        Ok(())
+    }
+
+    fn sync(&mut self) -> Result<(), QueryError> {
+        if !self.pending {
+            return Ok(());
+        }
+        self.db.ensure_operational()?;
+        #[cfg(test)]
+        if self.db.copy_sync_failure.swap(false, Ordering::AcqRel) {
+            return Err(error(
+                crate::error::catalog::ER_GET_ERRNO,
+                "injected COPY deferred sync failure",
+            ));
+        }
+        self.sync_retained_files()?;
         if let Some(txn_id) = self.index_publication_txn {
             let lsn = self
                 .db

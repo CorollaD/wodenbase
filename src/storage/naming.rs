@@ -612,7 +612,7 @@ pub(crate) fn migrate_catalog(mut catalog: Catalog) -> Catalog {
     // Rebuild foreign-key runtime caches (child_col_idx + the reverse
     // `fk_referenced_by` index) now that every table's column maps are
     // ready. Must run after the build_column_index loop above.
-    super::schema::build_fk_runtime(&mut catalog);
+    super::schema::rebuild_fk_runtime_after_load(&mut catalog);
     catalog.version = CATALOG_VERSION;
     catalog
 }

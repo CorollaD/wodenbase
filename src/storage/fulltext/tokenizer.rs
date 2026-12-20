@@ -372,6 +372,16 @@ fn is_stopword(cfg: &TokenizerConfig, token: &str) -> bool {
     stopword_set().contains(token)
 }
 
+fn default_word_character(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || unicode_normalization::char::is_combining_mark(ch)
+}
+
+fn default_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !default_word_character(ch))
+        .map(|word| word.trim_start_matches(unicode_normalization::char::is_combining_mark))
+        .filter(|word| !word.is_empty())
+}
+
 /// Default (whitespace/punctuation) tokenizer.
 pub struct DefaultTokenizer {
     cfg: TokenizerConfig,
@@ -402,7 +412,9 @@ impl Tokenizer for DefaultTokenizer {
         };
         visit_utf8_chunks(input, |text| {
             for ch in text.chars() {
-                if ch.is_alphanumeric() || ch == '_' {
+                if default_word_character(ch)
+                    && (chars != 0 || !unicode_normalization::char::is_combining_mark(ch))
+                {
                     let mut push = |ch| {
                         if chars == self.cfg.max_token_size {
                             overlong = true;
@@ -447,10 +459,7 @@ impl Tokenizer for DefaultTokenizer {
         text: &str,
         visit: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        for word in text
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty())
-        {
+        for word in default_words(text) {
             if self.cfg.preserve_case {
                 visit(word)?;
             } else {
@@ -477,10 +486,7 @@ impl Tokenizer for DefaultTokenizer {
     ) -> Result<u64, QueryError> {
         use std::borrow::Cow;
         let mut extent = 0;
-        for word in text
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty())
-        {
+        for word in default_words(text) {
             let position = extent;
             extent += 1;
             let token = if word.is_ascii() {
@@ -742,7 +748,7 @@ fn scan_spans(
     let mut extent = 0u64;
     let mut process = |ch: char| {
         let gram = ch.is_alphanumeric() && (parser == "ngram" || parser == "mixed" && cjk(ch));
-        let mark = parser == "mixed"
+        let mark = (parser == "mixed" || parser.is_empty())
             && word_len != 0
             && unicode_normalization::char::is_combining_mark(ch);
         let ordinary = !gram && parser != "ngram" && (ch.is_alphanumeric() || ch == '_' || mark);
@@ -1134,7 +1140,7 @@ mod tests {
 
     #[test]
     fn fulltext_mixed_streamed_offsets_agree_with_original_and_filtered_tokens() {
-        let sample = "cafe\u{301}数据库 Rust42系统 a the X 检 査日本語 ABC9";
+        let sample = "cafe\u{301}数据库 Rust42系统 a the X 检 査日本語 ABC9 i\u{307}stanbul \u{301}abc a\u{301}b";
         for parser in ["", "ngram", "mixed"] {
             for id in [None, Some(255), Some(46)] {
                 let meta = crate::storage::FulltextMeta {

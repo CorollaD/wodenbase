@@ -147,13 +147,22 @@ vectors, and declared quantized indexes retain their requested model and payload
 Construction navigation is approximate and can affect candidate coverage; visible
 heap values still determine final query distances. Unsupported calibrations and
 insufficient memory retain the ordinary construction path.
+
+If an older bulk-built index has poor recall on separated clusters, rebuild it
+with `ALTER TABLE table_name ALTER INDEX index_name REBUILD` after upgrading; existing
+graph topology is preserved on ordinary restart. Persistent index formats are unchanged.
+
 Internal SQ8 navigation also declines calibrations whose global code step would
-erase the variation on a coordinate axis. Sparse outliers retain exact navigation
+erase the variation on a coordinate axis, including variation within separated
+clusters. Calibration tracks two local regions per axis with bounded memory,
+in addition to global variance. Sparse outliers retain exact navigation
 instead of widening the calibration for every other vector. Paged FLOAT32 HNSW
 indexes whose data fails that test navigate on a per-dimension 8-bit scan code
 instead (ranges clipped to the mean ± 8 standard deviations per axis); rows
-whose code residual is too large keep exact navigation, and the final candidate
-pool is always rescored exactly. `WB_HNSW_NAV_CODE=0` disables the scan code.
+whose code residual is too large keep exact navigation. The per-axis fallback
+tightens a range around a populated local region when the global spread would
+erase its variation. Rows outside that range retain exact navigation through
+the residual check. The final candidate pool is always rescored exactly. `WB_HNSW_NAV_CODE=0` disables the scan code.
 
 For large paged FLOAT32 COSINE builds, a common offset in each coordinate
 can make a single global scale too coarse. When the observed ranges permit,

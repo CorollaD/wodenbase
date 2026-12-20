@@ -98,7 +98,8 @@ impl<'a> Parser<'a> {
             } else {
                 1.0
             };
-            if occur == Occur::MustNot && weight != 1.0 {
+            if (occur == Occur::MustNot && weight != 1.0) || (occur == Occur::Must && weight < 0.0)
+            {
                 return Err(malformed());
             }
             self.rest = self.rest.trim_start();
@@ -177,6 +178,7 @@ mod tests {
             "alpha)",
             "(+)",
             "(+>~alpha)",
+            "+~alpha",
             "\"alpha\"@0",
             "word@3",
             "a >(b -)",

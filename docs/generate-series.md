@@ -43,6 +43,18 @@ LIMIT, GROUP BY, aggregation, CTEs, and EXPLAIN. Integer, fixed-point,
 and temporal series can all enter the common batch/native vector
 pipeline with consistent SQL semantics.
 
+The value column of an integer or exact fixed-point series is unique in
+either direction. Ordinality is unique within one invocation. A direct
+projection or scalar count over these keys can omit redundant DISTINCT
+work. For example, the following query can use the same `exact_series`
+aggregate as an unfiltered count. A filter still has to be evaluated.
+The uniqueness proof does not extend to joins or computed keys such as
+`n % 10`.
+
+```sql
+SELECT COUNT(x) FROM (SELECT DISTINCT n AS x FROM generate_series(1, 10000000) g(n)) d;
+```
+
 Arguments accept scalar expressions, including scalar subqueries in `start`,
 `stop`, and `step`. Immutable constants retain their exact-size planning path;
 other arguments are evaluated when the source opens, using the current

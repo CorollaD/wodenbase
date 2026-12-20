@@ -1002,6 +1002,10 @@ fn should_log_table_ddl(session: &SessionContext, statement: &Statement) -> bool
         // Zone IDs and repair cursors are local to a physical heap.
         // Native replication carries published summaries through WAL.
         Statement::RepairZoneMap { .. }
+            | Statement::AnalyzeTable {
+                no_write_to_binlog: true,
+                ..
+            }
             | Statement::CheckTable {
                 no_write_to_binlog: true,
                 ..

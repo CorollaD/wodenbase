@@ -7759,6 +7759,18 @@ fn extract_ddl_target_tables(sql: &str, default_db: &str) -> Vec<(String, String
         i
     };
     match head.as_str() {
+        "ANALYZE" => {
+            let start = skip_kw(1, &["NO_WRITE_TO_BINLOG", "LOCAL", "TABLE"]);
+            tokens[start..]
+                .iter()
+                .take_while(|token| {
+                    !["UPDATE", "DROP", "PARTITION"]
+                        .iter()
+                        .any(|keyword| token.eq_ignore_ascii_case(keyword))
+                })
+                .map(|token| split_qualified(token, default_db))
+                .collect()
+        }
         "DROP" => {
             let second = tokens.get(1).map(|s| s.to_ascii_uppercase());
             if matches!(second.as_deref(), Some("TABLE") | Some("TABLES")) {
@@ -7847,6 +7859,10 @@ fn extract_ddl_target_table(sql: &str, default_db: &str) -> Option<(String, Stri
         i
     };
     let target = match head.as_str() {
+        "ANALYZE" => {
+            let i = skip(1, &["NO_WRITE_TO_BINLOG", "LOCAL", "TABLE"]);
+            tokens.get(i)?
+        }
         "TRUNCATE" => {
             let i = skip(1, &["TABLE"]);
             tokens.get(i)?
@@ -13598,4 +13614,30 @@ mod report1204_tests {
 
 pub(crate) fn replication_worker_observations_lost() -> u64 {
     types::worker_observations_lost()
+}
+
+#[cfg(test)]
+mod release_audit_1219_tests {
+    use super::*;
+
+    #[test]
+    fn analyze_histogram_targets_obey_table_filters() {
+        for tail in [
+            "",
+            " UPDATE HISTOGRAM ON c WITH 2 BUCKETS",
+            " DROP HISTOGRAM ON c",
+        ] {
+            let sql = format!("/* source */ ANALYZE TABLE `skip db`.`table.name`{tail}");
+            let expected = vec![("skip db".into(), "table.name".into())];
+            assert_eq!(extract_ddl_target_tables(&sql, "default"), expected);
+            assert_eq!(
+                extract_ddl_target_table(&sql, "default"),
+                Some(("skip db".into(), "table.name".into()))
+            );
+        }
+        assert_eq!(
+            extract_ddl_target_tables("ANALYZE TABLE kept.a, skipped.b", "default"),
+            vec![("kept".into(), "a".into()), ("skipped".into(), "b".into())]
+        );
+    }
 }

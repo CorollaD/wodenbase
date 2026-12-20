@@ -121,6 +121,8 @@ by that account. Transaction-local context is recommended for pooled connections
 Expanded read views retain a separate security identity for each reference.
 DEFINER uses the defining account and its effective roles; INVOKER inherits
 the invoking identity. Both inherit tenant context from the original connection.
+Security-expanded view bodies are planned independently of the caller's shared
+SELECT cache hint, so DEFINER and INVOKER plans cannot exchange row policies.
 A non-merge boundary is retained around RLS view bodies: views that reference
 RLS tables are executed rather than merged into the outer query. FOR UPDATE
 applies SELECT and UPDATE policies to locked references; FOR SHARE applies

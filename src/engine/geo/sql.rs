@@ -760,11 +760,8 @@ fn check_range(name: &str, values: &[Value], lo: usize, hi: usize) -> Result<(),
 /// Decode an argument that must be a geometry (column value, constructor
 /// output, or internal/WKB bytes).
 fn geom_value(v: &Value, func: &str) -> Result<Geometry, QueryError> {
-    let geometry = match v {
-        Value::Geometry(b) => read_geometry(b),
-        Value::Bytes(b) => read_geometry(b),
-        _ => Err(invalid_gis_data(func)),
-    }?;
+    let bytes = super::geometry_input_bytes(v, func)?;
+    let geometry = read_geometry(&bytes)?;
     validate_geometry_srs(&geometry, func)?;
     Ok(geometry)
 }
