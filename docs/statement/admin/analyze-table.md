@@ -7,17 +7,17 @@ Samples table statistics, or creates/drops column histograms.
 ## Syntax
 
 ```ebnf
-<analyze-table> ::= 'ANALYZE TABLE' <table-list>
-                    | 'ANALYZE TABLE' <qualified-name>
-                      'PARTITION' '(' <identifier-list> ')'
-                    | 'ANALYZE TABLE' <qualified-name>
-                      ( 'UPDATE HISTOGRAM ON' <identifier-list>
-                        [ 'WITH' <unsigned-integer> 'BUCKETS' ]
-                      | 'DROP HISTOGRAM ON' <identifier-list> )
+<analyze-table> ::= 'ANALYZE' [ 'LOCAL' | 'NO_WRITE_TO_BINLOG' ] 'TABLE'
+                    ( <table-list>
+                    | <qualified-name> 'PARTITION' '(' <identifier-list> ')'
+                    | <qualified-name> 'UPDATE HISTOGRAM ON' <identifier-list>
+                      [ 'WITH' <unsigned-integer> 'BUCKETS' ]
+                    | <qualified-name> 'DROP HISTOGRAM ON' <identifier-list> )
 ```
 
 ## Behavior, Privileges, and Limitations
 
+- `LOCAL` and `NO_WRITE_TO_BINLOG` suppress the binary log entry for this maintenance statement. They preserve the implicit commit of earlier work and leave the session's `sql_log_bin` setting unchanged.
 - The plain form re-samples each table and updates optimizer statistics; the histogram form allows only one table at a time.
 - Histogram column lists preserve quoted identifiers: `` `a,b` `` selects one column, and `` `x WITH y` `` does not introduce a bucket clause. Empty list entries and string literals in place of identifiers are rejected for both UPDATE and DROP.
 - Background automatic statistics checks run every 60 seconds by default; the check interval can be adjusted

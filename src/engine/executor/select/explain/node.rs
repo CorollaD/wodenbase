@@ -311,7 +311,10 @@ impl<'a> UnaryExplain<'a> {
                 }
                 out
             }
-            planner::PhysicalPlan::Projection { .. } => format!("{indent}{arrow}Distinct"),
+            planner::PhysicalPlan::Projection { distinct: true, .. } => {
+                format!("{indent}{arrow}Distinct")
+            }
+            planner::PhysicalPlan::Projection { .. } => format!("{indent}{arrow}Projection"),
             planner::PhysicalPlan::Filter {
                 input: _,
                 predicate,

@@ -33,7 +33,7 @@ impl AdminCommand {
             "SHOW BINLOG EVENTS" => Self::BinlogEvents,
             "FLUSH BINARY LOGS" => Self::FlushBinaryLogs,
             "RESET MASTER" | "RESET BINARY LOGS AND GTIDS" => Self::ResetMaster,
-            "FLUSH TABLES WITH READ LOCK" => Self::LockTables,
+            "FLUSH TABLES WITH READ LOCK" | "FLUSH TABLE WITH READ LOCK" => Self::LockTables,
             "UNLOCK TABLES" => Self::UnlockTables,
             _ => return None,
         })

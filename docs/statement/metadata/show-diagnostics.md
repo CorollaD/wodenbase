@@ -18,6 +18,7 @@ Reads the warnings/errors from the current session's diagnostics area, or return
 ## Behavior, Privileges, and Results
 
 - The plain form returns Level, Code, and Message; ERRORS keeps only Error-level conditions.
+- With `sql_notes=0`, Note conditions do not occupy retained slots or contribute to the session warning count. Warning and Error conditions are still reported.
 - The COUNT form returns the count; reading the diagnostics area does not clear it.
 - A new statement usually replaces/updates the current statement diagnostics, so this should run immediately after the target statement.
 

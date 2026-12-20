@@ -1287,7 +1287,7 @@ fn is_reserved_system_table_name(name: &str) -> bool {
     crate::engine::information_schema::find_system_table_name(name).is_some()
 }
 
-fn pfs_command_denied(session: &SessionContext, command: &str, table: &str) -> QueryError {
+fn table_command_denied(session: &SessionContext, command: &str, table: &str) -> QueryError {
     error(
         crate::error::catalog::ER_TABLEACCESS_DENIED_ERROR,
         format!(
@@ -1347,7 +1347,7 @@ fn try_pfs_dml_update(
             }))
         }
         crate::engine::perf_setup::Disposition::ReadOnly => {
-            Err(pfs_command_denied(session, "UPDATE", &table))
+            Err(table_command_denied(session, "UPDATE", &table))
         }
     }
 }
@@ -1362,7 +1362,7 @@ fn try_pfs_dml_insert(
     match crate::engine::perf_setup::disposition(&table) {
         crate::engine::perf_setup::Disposition::Writable => {
             if !matches!(table.as_str(), "setup_actors" | "setup_objects") {
-                return Err(pfs_command_denied(session, "INSERT", &table));
+                return Err(table_command_denied(session, "INSERT", &table));
             }
             let rows = match &stmt.source {
                 crate::parser::InsertSource::Values(rows) => rows.as_slice(),
@@ -1380,7 +1380,7 @@ fn try_pfs_dml_insert(
             }))
         }
         crate::engine::perf_setup::Disposition::ReadOnly => {
-            Err(pfs_command_denied(session, "INSERT", &table))
+            Err(table_command_denied(session, "INSERT", &table))
         }
     }
 }
@@ -1395,7 +1395,7 @@ fn try_pfs_dml_delete(
     match crate::engine::perf_setup::disposition(&table) {
         crate::engine::perf_setup::Disposition::Writable => {
             if !matches!(table.as_str(), "setup_actors" | "setup_objects") {
-                return Err(pfs_command_denied(session, "DELETE", &table));
+                return Err(table_command_denied(session, "DELETE", &table));
             }
             let affected = crate::engine::perf_setup::delete(&table, stmt.selection.as_ref())?;
             Ok(Some(QueryResponse::OkAffected {
@@ -1403,7 +1403,7 @@ fn try_pfs_dml_delete(
             }))
         }
         crate::engine::perf_setup::Disposition::ReadOnly => {
-            Err(pfs_command_denied(session, "DELETE", &table))
+            Err(table_command_denied(session, "DELETE", &table))
         }
     }
 }
@@ -3331,6 +3331,8 @@ fn execute_create_temp_table_like(
 
 fn grant_access_denied(session: &SessionContext, scope: &PrivilegeScope) -> QueryError {
     match scope {
+        // Both GRANT and REVOKE check the GRANT privilege at table scope.
+        PrivilegeScope::Table { table, .. } => table_command_denied(session, "GRANT", table),
         PrivilegeScope::Database { database } => error(crate::error::catalog::ER_DBACCESS_DENIED_ERROR,
             format!("Access denied for user '{}'@'{}' to database '{database}'; GRANT OPTION is required", session.user, session.host)),
         _ => error(crate::error::catalog::ER_SPECIFIC_ACCESS_DENIED_ERROR,
@@ -10929,8 +10931,12 @@ fn execute_qualified_command(
             tables,
             partitions,
             histogram,
+            no_write_to_binlog,
         } => {
             implicit_commit_for_ddl(db, session)?;
+            let _binlog = crate::binlog::SessionSqlLogBinGuard::new(
+                session.sql_log_bin && !no_write_to_binlog,
+            );
             if let Some(targets) = partitions {
                 if tables.iter().any(|table| session.has_temp_table(table)) {
                     return Err(error(

@@ -144,13 +144,25 @@ fn set_persist_unknown_var_errors_regardless_of_policy() {
     assert_eq!(err.code(), 1193, "PERSIST unknown var must be 1193");
 }
 
+// These fixtures exercise the persisted entry. RESET PERSIST only
+// removes that entry and would leave a changed runtime default in
+// every new session opened by other tests sharing this process.
+fn persist_current_autocommit(engine: &StorageQueryEngine, session: &mut SessionContext) {
+    exec(
+        engine,
+        session,
+        "SET PERSIST autocommit = @@global.autocommit",
+    )
+    .unwrap();
+}
+
 #[test]
 fn reset_persist_one_variable_and_all() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_test_engine(dir.path());
     let mut session = SessionContext::default();
 
-    exec(&engine, &mut session, "SET PERSIST autocommit = 0").unwrap();
+    persist_current_autocommit(&engine, &mut session);
     exec(
         &engine,
         &mut session,
@@ -195,7 +207,7 @@ fn performance_schema_persisted_variables_view_reflects_file() {
     let engine = open_test_engine(dir.path());
     let mut session = SessionContext::default();
 
-    exec(&engine, &mut session, "SET PERSIST autocommit = 0").unwrap();
+    persist_current_autocommit(&engine, &mut session);
 
     let QueryResponse::ResultSet(rs) = exec(
         &engine,

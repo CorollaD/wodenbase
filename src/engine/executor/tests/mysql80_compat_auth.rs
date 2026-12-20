@@ -5645,3 +5645,51 @@ fn audit14_expired_user_can_reset_own_explicit_account_only() {
         .execute_with_session(&mut alice, "ALTER USER 'alice'@'%' ACCOUNT UNLOCK")
         .is_err());
 }
+
+#[test]
+fn mysql84_compat_grant_denial_is_scoped_and_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut root = SessionContext::default();
+    for sql in [
+        "CREATE TABLE t(id INT)",
+        "CREATE USER 'alice'@'%'",
+        "CREATE USER 'bob'@'%'",
+        "GRANT SELECT ON test.t TO 'alice'@'%'",
+    ] {
+        engine.execute_with_session(&mut root, sql).unwrap();
+    }
+    let mut alice = alice_session(&engine);
+    for (command, expected) in [
+        ("FLUSH TABLE test.t", 1227),
+        ("FLUSH TABLES test.t", 1227),
+        ("ANALYZE LOCAL TABLE test.t", 1142),
+        ("GRANT SELECT ON test.* TO 'bob'@'%'", 1044),
+        ("REVOKE SELECT ON test.t FROM 'bob'@'%'", 1142),
+    ] {
+        let denied = engine
+            .execute_with_session(&mut alice, command)
+            .unwrap_err();
+        assert_eq!(denied.code(), expected, "{command}");
+    }
+    let before = show_grants_for_lines(&engine, &mut root, "'bob'@'%'").unwrap();
+    let grant = "GRANT SELECT ON test.t TO 'bob'@'%'";
+    let err = engine.execute_with_session(&mut alice, grant).unwrap_err();
+    assert_eq!(err.code(), 1142);
+    assert_eq!(err.sql_state(), "42000");
+    assert_eq!(
+        before,
+        show_grants_for_lines(&engine, &mut root, "'bob'@'%'").unwrap()
+    );
+    engine
+        .execute_with_session(
+            &mut root,
+            "GRANT SELECT ON test.t TO 'alice'@'%' WITH GRANT OPTION",
+        )
+        .unwrap();
+    engine.execute_with_session(&mut alice, grant).unwrap();
+    assert_ne!(
+        before,
+        show_grants_for_lines(&engine, &mut root, "'bob'@'%'").unwrap()
+    );
+}

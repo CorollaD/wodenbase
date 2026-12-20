@@ -40,15 +40,10 @@ pub(super) fn bind(
     // Precision binding is independent of parameter-domain inference. Unknown
     // function signatures retain their original parameter evaluation without
     // making constant division depend on EXECUTE-time session variables.
-    let parameters = parameters::derive(&bound, db).unwrap_or_default();
-    // JSON has no SQL numeric/string domain until the first execution. Keep
-    // that binding on the prepared handle so later strings use the retained
-    // numeric domain rather than changing JSON scalar comparison semantics.
-    let dynamic_json = parameters
-        .iter()
-        .any(|domain| *domain == Some(crate::engine::api::PreparedNumericType::JsonScalar));
-    // Views can gain a precision-dependent expression after ALTER VIEW.
-    if !depends_on_precision(&bound) && objects.is_empty() && !dynamic_json {
+    // Views can gain precision-dependent expressions after ALTER VIEW.
+    let precision_bound = depends_on_precision(&bound) || !objects.is_empty();
+    let parameters = parameters::derive(&bound, db, precision_bound).unwrap_or_default();
+    if !precision_bound && parameters.is_empty() {
         return Ok(None);
     }
     let mut deps = smallvec::SmallVec::<[crate::engine::cache::PlanDep; 4]>::new();

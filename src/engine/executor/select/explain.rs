@@ -4322,8 +4322,15 @@ fn format_plan_tree_nodes(
                 ..
             }
         ) {
-            // Transparent projection re-roots both indentation and actual statistics.
-            return format_plan_tree_nodes(node.input, depth, stats, cte_plans, cte_extras);
+            // A fused lookup can publish all measurements on the projection.
+            // Keep that owner visible without copying its time to the child.
+            let owns_measurements = stats.is_some_and(|stats| {
+                analyze_stats::lookup(stats, plan).is_some_and(|s| s.loops > 0)
+                    && analyze_stats::lookup(stats, node.input).is_none_or(|s| s.loops == 0)
+            });
+            if !owns_measurements {
+                return format_plan_tree_nodes(node.input, depth, stats, cte_plans, cte_extras);
+            }
         }
         let mut out = node.tree_header(&indent, arrow);
         out.push_str(&suffix(plan));

@@ -22817,10 +22817,19 @@ fn expr_collation_checked(
                 coercibility: derive_coercibility(expr) as u8,
             });
         }
-        if name.eq_ignore_ascii_case("TRIM")
-            || name.eq_ignore_ascii_case("QUOTE")
-            || name.eq_ignore_ascii_case("INSERT")
-        {
+        if name.eq_ignore_ascii_case("QUOTE") {
+            let source = expr_collation_memo(args.first()?, table, memo);
+            if source.is_some_and(|c| c.charset != "binary") {
+                return source;
+            }
+            let info = connection_collation_info();
+            return Some(ExprCollation {
+                charset: info.charset,
+                collation_id: info.id,
+                coercibility: 4,
+            });
+        }
+        if name.eq_ignore_ascii_case("TRIM") || name.eq_ignore_ascii_case("INSERT") {
             // Parser argument 0 is the source string; argument 1 is the
             // removal substring and argument 2 is an internal direction
             // marker. Neither can change the result charset/collation.
@@ -22866,15 +22875,22 @@ fn expr_collation_checked(
                 | "SYSTEM_USER"
                 | "CURRENT_ROLE"
                 | "VERSION"
+                | "CHARSET"
+                | "COLLATION"
         ) {
-            // MySQL exposes server identity strings in utf8mb3 regardless of
-            // the connection charset. This affects CHARSET/COLLATION,
-            // derived-table metadata and collation aggregation.
+            // Server identity strings and charset names use utf8mb3
+            // independently of the input and connection character sets.
             let info = crate::charset::resolve_collation("utf8mb3_general_ci").ok()?;
             return Some(ExprCollation {
                 charset: info.charset,
                 collation_id: info.id,
-                coercibility: 3,
+                coercibility: if name.eq_ignore_ascii_case("CHARSET")
+                    || name.eq_ignore_ascii_case("COLLATION")
+                {
+                    4
+                } else {
+                    3
+                },
             });
         }
         if xml::is_xml(name) {

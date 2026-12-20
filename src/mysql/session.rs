@@ -2291,6 +2291,7 @@ where
                     negotiated_capabilities,
                     handshake.zstd_compression_level,
                 )?;
+                self.context.protocol_compressed = self.codec.is_compressed();
                 Ok(())
             }
             Err(message) => {
@@ -3544,6 +3545,7 @@ where
         context.client_found_rows = self.client_capabilities() & CLIENT_FOUND_ROWS != 0;
         apply_client_ignore_space(self.capabilities, &mut context);
         context.host = client_host.clone();
+        context.protocol_compressed = self.codec.is_compressed();
         context.ssl_cipher = self.context.ssl_cipher.clone();
         context.ssl_version = self.context.ssl_version.clone();
         context.x509_subject = self.context.x509_subject.clone();

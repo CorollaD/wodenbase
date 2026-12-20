@@ -2092,7 +2092,10 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         if upper.starts_with(prefix) {
             let tail = &normalized[prefix.len()..];
             let upper_tail = &upper[prefix.len()..];
-            if upper_tail == "TABLES" || upper_tail.starts_with("TABLES ") {
+            if matches!(upper_tail, "TABLES" | "TABLE")
+                || upper_tail.starts_with("TABLES ")
+                || upper_tail.starts_with("TABLE ")
+            {
                 return parse_manual_mysql_admin_statement(&format!("FLUSH {tail}"));
             }
         }
@@ -2123,7 +2126,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         "FLUSH HOSTS" => return Some(Statement::FlushHosts),
         "FLUSH STATUS" => return Some(Statement::FlushStatus),
         "FLUSH QUERY CACHE" | "RESET QUERY CACHE" => return Some(Statement::FlushQueryCache),
-        "FLUSH TABLES" => {
+        "FLUSH TABLES" | "FLUSH TABLE" => {
             return Some(Statement::FlushTables {
                 tables: Vec::new(),
                 with_read_lock: false,
@@ -2196,8 +2199,11 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
     // `FLUSH TABLES t1, t2 [WITH READ LOCK | FOR EXPORT]` — the table-list
     // forms. The bare `FLUSH TABLES` and `FLUSH TABLES WITH READ LOCK` are
     // already caught by the exact-match block above.
-    if upper.starts_with("FLUSH TABLES ") {
-        let rest = normalized["FLUSH TABLES ".len()..].trim();
+    if let Some(prefix) = ["FLUSH TABLES ", "FLUSH TABLE "]
+        .into_iter()
+        .find(|prefix| upper.starts_with(prefix))
+    {
+        let rest = normalized[prefix.len()..].trim();
         let upper_rest = rest.to_ascii_uppercase();
         let (table_part, with_read_lock, for_export) =
             if let Some(prefix) = upper_rest.strip_suffix(" WITH READ LOCK") {
@@ -2236,8 +2242,16 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         }
     }
 
-    if upper.starts_with("ANALYZE TABLE ") {
-        let analyze_body = normalized["ANALYZE TABLE ".len()..].trim();
+    if let Some(prefix) = [
+        "ANALYZE TABLE ",
+        "ANALYZE LOCAL TABLE ",
+        "ANALYZE NO_WRITE_TO_BINLOG TABLE ",
+    ]
+    .into_iter()
+    .find(|prefix| upper.starts_with(prefix))
+    {
+        let no_write_to_binlog = prefix != "ANALYZE TABLE ";
+        let analyze_body = normalized[prefix.len()..].trim();
         if let Some(partition_pos) = find_top_level_keyword(analyze_body, "PARTITION") {
             let target = analyze_body[..partition_pos].trim();
             let suffix = analyze_body[partition_pos + "PARTITION".len()..].trim();
@@ -2257,6 +2271,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                         ) = stmt.partition_actions.remove(0)
                         {
                             return Some(Statement::AnalyzeTable {
+                                no_write_to_binlog,
                                 tables,
                                 partitions: Some(targets),
                                 histogram: None,
@@ -2294,6 +2309,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
                 return Some(unsupported_admin(sql, "malformed ANALYZE HISTOGRAM clause"));
             };
             return Some(Statement::AnalyzeTable {
+                no_write_to_binlog,
                 tables,
                 partitions: None,
                 histogram: Some(action),
@@ -2301,6 +2317,7 @@ pub(super) fn parse_manual_mysql_admin_statement(sql: &str) -> Option<Statement>
         }
         if let Some(tables) = parse_admin_object_name_list(analyze_body) {
             return Some(Statement::AnalyzeTable {
+                no_write_to_binlog,
                 tables,
                 partitions: None,
                 histogram: None,

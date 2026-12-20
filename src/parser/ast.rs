@@ -133,6 +133,7 @@ pub enum Statement {
         table: String,
     },
     AnalyzeTable {
+        no_write_to_binlog: bool,
         tables: Vec<String>,
         /// `ANALYZE TABLE t PARTITION (...)`; mutually exclusive with histogram.
         partitions: Option<crate::parser::partition::PartitionTargets>,
