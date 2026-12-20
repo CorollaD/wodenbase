@@ -2307,6 +2307,10 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
         Expr::UserVariable(name) => crate::engine::expr::session_user_variable(name)
             .map(|value| {
                 let mut result = bound_value_type(&value, context);
+                if let Some(id) = crate::engine::expr::session_user_variable_collation(name) {
+                    result.collation_id = Some(id);
+                    result.coercibility = 2;
+                }
                 // User variables expose their SQL numeric domain, independently
                 // of the precision of the value assigned most recently.
                 if matches!(result.kind, Decimal { .. }) {
@@ -2349,7 +2353,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                     integer_result(IntegerWidth::Big, true, input.nullable, Some(21))
                 }
                 UnaryOp::Neg => {
-                    if matches!(input.kind, Null)
+                    if matches!(input.kind, Null | Json)
                         || crate::engine::expr::negated_hex_real(expr).is_some()
                         || crate::engine::expr::expr_is_numeric_hexbit_literal(expr)
                     {
@@ -2609,6 +2613,11 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
             }
             match normalized.as_str() {
                 "JSON_UNQUOTE" if args.len() == 1 => json_unquote_result_type(),
+                "JSON_TYPE" if args.len() == 1 => {
+                    let mut result = json_unquote_result_type();
+                    result.max_octets = Some(17 * 4);
+                    result
+                }
                 // The key guard checks the charset before CAST AS CHAR.
                 // Preserve temporal FSP, decimal scale and other source metadata.
                 "__JSON_OBJECTAGG_KEY" if args.len() == 1 => infer_expr_type(&args[0], context),
@@ -4158,6 +4167,21 @@ pub(crate) fn normalize_equality_key_exprs(
             K::Integer { .. } | K::Decimal { .. } | K::Float { .. } | K::Bit { .. } | K::Year
         )
     };
+    // JSON/text equality compares a JSON string scalar, never the
+    // parsed document CAST would produce for a string such as "1".
+    let text_key = match (at, bt) {
+        (K::Json, K::String { .. }) => Some(&mut *b),
+        (K::String { .. }, K::Json) => Some(&mut *a),
+        _ => None,
+    };
+    if let Some(key) = text_key {
+        *key = Expr::Function {
+            name: "__JSON_COMPARISON_KEY".into(),
+            args: vec![key.clone()],
+            distinct: false,
+        };
+        return;
+    }
     let target: Option<(&str, Vec<i64>)> = match (at, bt) {
         // SQL compares integer/approximate numeric columns with text/binary
         // columns in the DOUBLE domain. Hash both sides in that same domain.

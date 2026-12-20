@@ -4297,14 +4297,15 @@ impl SessionContext {
     }
 
     pub fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), QueryError> {
-        self.set_user_variable_with_precision(name, value, None)
+        self.set_user_variable_with_metadata(name, value, None, None)
     }
 
-    pub(crate) fn set_user_variable_with_precision(
+    pub(crate) fn set_user_variable_with_metadata(
         &mut self,
         name: &str,
         value: Value,
         fsp: Option<u8>,
+        collation: Option<u16>,
     ) -> Result<(), QueryError> {
         let mut buffer = [0u8; 32];
         // MySQL stores DATE/TIME/DATETIME/TIMESTAMP assignments as text.
@@ -4338,8 +4339,19 @@ impl SessionContext {
             }
             other => other,
         };
+        // Store derivation together with the value so snapshots and subsequent
+        // SET NAMES changes cannot re-interpret an existing variable.
+        let collation = match &value {
+            Value::String(_) | Value::SmallString(_) => collation.or_else(|| {
+                crate::charset::resolve_collation(&self.collation_connection)
+                    .ok()
+                    .map(|c| c.id)
+            }),
+            Value::Bytes(_) => Some(crate::charset::BINARY_COLLATION_ID),
+            _ => None,
+        };
         self.user_variables
-            .insert(normalize_user_variable_name(name), value)?;
+            .insert(normalize_user_variable_name(name), value, collation)?;
         self.mark_pfs_variables_dirty();
         Ok(())
     }

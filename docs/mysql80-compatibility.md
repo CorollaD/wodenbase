@@ -400,7 +400,8 @@ UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
 - Derived output names may repeat. Positional results and unambiguous
   projections remain usable; referencing an ambiguous derived column returns
   error 1052 instead of rejecting the whole derived table with 1060.
-- Quoted literals preserve raw client-charset octets for binary destinations;
+- Quoted literals preserve raw client-charset octets in INSERT, UPDATE and
+  comparisons against binary columns;
   invalid text units produce warning 1300, and strict text-column assignment
   rejects invalid data. Invalid identifiers and explicit invalid hexadecimal
   charset introducers remain errors. Inert comments do not require valid
@@ -965,6 +966,11 @@ sibling NESTED PATH union; indexes support composite keys with one MVI part.
 Row-based binlog uses `MYSQL_TYPE_JSON` binary JSON, and the replica receiver
 supports `PARTIAL_JSON` JSON_DIFF.
 See [JSON Functions](function/json/README.md) for supported arguments and limitations.
+
+JSON_TYPE returns utf8mb4_bin text. A SQL string compared to a JSON column
+is a JSON string scalar, including when the comparison supplies a join key.
+JSON temporal scalars convert to zero with warning 3156 in DOUBLE arithmetic.
+Strict writes reject that conversion. Unary minus uses the same conversion.
 
 JSON numeric strings use their numeric prefix for CAST to DOUBLE/DECIMAL and
 arithmetic; a discarded suffix reports 3156 and is rejected in strict DML.
@@ -1706,6 +1712,15 @@ The following expression differences are retained:
 - `ANY`/`ALL` subqueries may contain `ORDER BY` and `LIMIT`; these clauses are evaluated inside the subquery before the quantified comparison.
 - `ENUM`/`SET` `MIN`/`MAX` use string ordering consistently across indexed and unindexed execution. They do not reproduce MySQL's plan-dependent ordinal shortcut. SET/string equality also keeps string comparison semantics across access paths; it does not reorder a comparison string such as `b,a` into the stored canonical `a,b`.
 - Wide exact decimal multiplication retains intermediate digits before rounding the result to at most 30 fractional digits. Some large products therefore differ from MySQL's less precise intermediate arithmetic.
+- String user variables retain their assignment collation across subsequent
+  SET NAMES changes. STRCMP uses the resolved argument collation, including
+  the connection collation for ordinary string literals.
+- For DATE and DATETIME comparisons, a non-calendar string such as `'apple'`
+  in a multi-item IN list produces a conversion warning and cannot match.
+  In BETWEEN it sorts below valid dates. SQL NULL still propagates according
+  to three-valued logic. Single literal equality and single-item IN retain
+  error 1525. These rules avoid losing matches when a list includes a bad
+  parameter. MySQL 8.0.46 can return NULL on the prepared path.
 - Prepared statements use each execution's bound value types instead of retaining MySQL's type-freezing behavior across mixed-type executions. Temporal comparison parameters retain their declared comparison conversion; internal parameters used for correlated columns do not change column semantics.
 - SQL and binary `PREPARE` reject missing ordinary tables and invalid SELECT/UPDATE/DELETE column references during preparation. Some grouping and execution-dependent validation remains deferred until `EXECUTE`, where invalid statements return explicit errors. Numeric-string LIMIT/OFFSET parameters are applied; negative limits return 1690 and floating-point bindings return 1210.
 - `PAD_CHAR_TO_FULL_LENGTH` is unsupported and returns 1235 when assigned through `sql_mode`.

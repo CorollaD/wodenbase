@@ -12169,7 +12169,10 @@ fn execute_select_into_vars(
         ));
     }
     let response = execute_statement(db, session, inner.into_statement(), registry)?;
-    validate_into_column_count(&response, targets.len())?;
+    let collations = validate_into_column_count(&response, targets.len())?
+        .iter()
+        .map(|column| column.source.collation_id)
+        .collect::<smallvec::SmallVec<[Option<u16>; 4]>>();
     let Some(row) = take_single_into_row(response)? else {
         crate::engine::api::push_statement_warning(
             crate::error::ConditionLevel::Warning,
@@ -12178,8 +12181,8 @@ fn execute_select_into_vars(
         );
         return Ok(QueryResponse::Ok);
     };
-    for (name, value) in targets.iter().zip(row.into_iter()) {
-        session.set_user_variable(name, value)?;
+    for ((name, value), collation) in targets.iter().zip(row).zip(collations) {
+        session.set_user_variable_with_metadata(name, value, None, collation)?;
     }
     Ok(QueryResponse::OkAffected { affected_rows: 1 })
 }
@@ -12189,20 +12192,20 @@ fn execute_select_into_vars(
 pub(super) fn validate_into_column_count(
     response: &QueryResponse,
     targets: usize,
-) -> Result<(), QueryError> {
-    let columns = match response {
-        QueryResponse::ResultSet(result) => result.columns.len(),
-        QueryResponse::SharedResultSet(result) => result.columns.len(),
-        QueryResponse::StreamingResultSet(result) => result.columns.len(),
-        _ => return Ok(()),
+) -> Result<&[crate::types::Column], QueryError> {
+    let columns: &[crate::types::Column] = match response {
+        QueryResponse::ResultSet(result) => &result.columns,
+        QueryResponse::SharedResultSet(result) => &result.columns,
+        QueryResponse::StreamingResultSet(result) => &result.columns,
+        _ => return Ok(&[]),
     };
-    if columns != targets {
+    if columns.len() != targets {
         return Err(error(
             crate::error::catalog::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT,
             "The used SELECT statements have a different number of columns",
         ));
     }
-    Ok(())
+    Ok(columns)
 }
 
 /// SELECT INTO needs one row or a cardinality error. Do not drain a large
