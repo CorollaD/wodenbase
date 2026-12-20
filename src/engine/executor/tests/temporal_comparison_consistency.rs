@@ -31,7 +31,7 @@ const SOURCES: &[&str] = &[
 ];
 
 #[test]
-fn temporal_comparison_cached_text_shapes_keep_literal_errors() {
+fn temporal_comparison_cached_text_shapes_preserve_literal_diagnostics() {
     with_test_env(&[("WB_AUTO_PARAMETERIZE", Some("select"))], || {
         for data_type in ["DATE", "DATETIME(6)", "TIMESTAMP(6)"] {
             let (_dir, engine, mut session) = fixture(data_type);
@@ -41,15 +41,35 @@ fn temporal_comparison_cached_text_shapes_keep_literal_errors() {
                         .execute_with_session(&mut session, "DELETE FROM dates")
                         .unwrap();
                 }
-                for predicate in ["d = 'not-a-date'", "d IN ('2024-03-01','not-a-date')"] {
+                for (predicate, rejects) in [
+                    ("d = 'not-a-date'", true),
+                    ("d IN ('not-a-date')", true),
+                    ("d IN ('2024-03-01','2024-02-30')", true),
+                    ("d IN ('2024-03-01','not-a-date')", false),
+                ] {
                     let sql = format!("SELECT COUNT(*) FROM dates WHERE {predicate}");
-                    let err = engine.execute_with_session(&mut session, &sql).unwrap_err();
-                    assert_eq!(err.code(), 1525, "{data_type}; empty={empty}; {sql}");
+                    let check = |result: Result<QueryResponse, QueryError>| {
+                        if rejects {
+                            assert_eq!(
+                                result.unwrap_err().code(),
+                                1525,
+                                "{data_type}; empty={empty}; {sql}"
+                            );
+                        } else {
+                            let rows = support::result_rows(result.unwrap());
+                            assert_eq!(
+                                rows[0][0].to_display_string(),
+                                if empty { "0" } else { "1" },
+                                "{data_type}; {sql}"
+                            );
+                        }
+                    };
+                    check(support::execute_materialized(&engine, &mut session, &sql));
                     let (statement, params, shape) =
                         QueryEngine::cached_text_statement(&engine, &session, &sql)
                             .expect("the parser must have published the literal shape");
                     for _ in 0..3 {
-                        let err = QueryEngine::execute_parsed_with_params(
+                        let result = QueryEngine::execute_parsed_with_params(
                             &engine,
                             &mut session,
                             &sql,
@@ -57,9 +77,8 @@ fn temporal_comparison_cached_text_shapes_keep_literal_errors() {
                             params.clone(),
                             shape.clone(),
                         )
-                        .and_then(QueryResponse::materialize)
-                        .unwrap_err();
-                        assert_eq!(err.code(), 1525, "{data_type}; empty={empty}; {sql}");
+                        .and_then(QueryResponse::materialize);
+                        check(result);
                     }
                 }
             }

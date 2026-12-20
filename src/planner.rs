@@ -4694,6 +4694,63 @@ fn canonical_scope_expr(expr: &Expr, scope: &ColumnScope<'_>) -> Expr {
     canonical
 }
 
+/// Window keys are materialized after grouping. Use the same scoped
+/// identifier comparison as GROUPING and ORDER BY so a qualified reference
+/// can reuse an unqualified group key only when it binds to the same source.
+pub(crate) fn bind_window_group_keys(
+    db: &Database,
+    select: &Select,
+    windows: &mut [(String, Expr)],
+) -> Result<(), QueryError> {
+    let complex = |key: &Expr| {
+        !matches!(
+            key,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Literal(_)
+        )
+    };
+    if !select.group_by.iter().any(complex) {
+        return Ok(());
+    }
+    let mut bindings = None;
+    for (_, window) in windows {
+        let Expr::WindowFunction { spec, .. } = window else {
+            continue;
+        };
+        let crate::parser::WindowSpec {
+            partition_by,
+            order_by,
+            ..
+        } = spec.as_mut();
+        for key in partition_by
+            .iter_mut()
+            .chain(order_by.iter_mut().map(|o| &mut o.expr))
+        {
+            if !complex(key) || select.group_by.contains(key) {
+                continue;
+            }
+            if bindings.is_none() {
+                let scope = build_column_scope(db, select, None)?;
+                let groups: Vec<_> = select
+                    .group_by
+                    .iter()
+                    .filter(|key| complex(key))
+                    .map(|key| (key, canonical_scope_expr(key, &scope)))
+                    .collect();
+                bindings = Some((scope, groups));
+            }
+            let (scope, groups) = bindings.as_ref().expect("initialized above");
+            let canonical = canonical_scope_expr(key, scope);
+            if let Some((group, _)) = groups
+                .iter()
+                .find(|(_, bound)| expr_semantically_eq(&canonical, bound))
+            {
+                *key = (*group).clone();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_select_column_references(
     db: &Database,
     select: &Select,

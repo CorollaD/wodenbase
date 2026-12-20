@@ -1165,7 +1165,11 @@ pub(crate) fn stored_function_domain(
 /// `:=` are forced onto the serial connection thread (see `execute`'s
 /// `sql_mentions_user_var_assign` guard), so the `&mut` re-borrow is sound and
 /// the write is immediately visible to later reads on the same thread.
-fn assign_session_user_variable(name: &str, value: Value) -> Result<Value, QueryError> {
+fn assign_session_user_variable(
+    name: &str,
+    value: Value,
+    collation: Option<u16>,
+) -> Result<Value, QueryError> {
     if crate::engine::rls::policy_active() {
         return Err(crate::engine::rls::violation(
             "Policy cannot assign session variables",
@@ -1176,7 +1180,7 @@ fn assign_session_user_variable(name: &str, value: Value) -> Result<Value, Query
         // valid for the installed scope and only touched on the serial
         // session-owning thread.
         let session = unsafe { &mut *ctx.session.as_ptr() };
-        session.set_user_variable(name, value.clone())
+        session.set_user_variable_with_metadata(name, value.clone(), None, collation)
     });
     if let Some(result) = written {
         result?;
@@ -2896,6 +2900,14 @@ pub(crate) fn checked_session_user_variable(name: &str) -> Result<Value, QueryEr
         ));
     }
     Ok(session_user_variable(name).unwrap_or(Value::Null))
+}
+
+pub(crate) fn session_user_variable_collation(name: &str) -> Option<u16> {
+    let key = crate::engine::api::normalize_user_variable_name(name);
+    with_session_view(|view| match view? {
+        SessionView::Borrowed(s) => s.user_variables.collation_id(&key),
+        SessionView::Owned(s) => s.user_variables.collation_id(&key),
+    })
 }
 
 pub(crate) fn session_user_variable(name: &str) -> Option<Value> {
@@ -6524,7 +6536,7 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         "CONNECTION_ID" => expect_arg_count(name, args, 0),
         "CONCAT" | "__GROUP_CONCAT_VALUE" => expect_min_args(name, args, 1),
         "CONCAT_WS" => expect_min_args(name, args, 2),
-        "__TEMPORAL_COMPARISON_KEY" => expect_arg_count(name, args, 1),
+        "__JSON_COMPARISON_KEY" | "__TEMPORAL_COMPARISON_KEY" => expect_arg_count(name, args, 1),
         "__DISTINCT_COLLATION_KEY" => expect_arg_count(name, args, 1),
         "REPLACE" => expect_arg_count(name, args, 3),
         "REGEXP_LIKE" => expect_arg_range(name, args, 2, 3),
@@ -6555,6 +6567,7 @@ pub(crate) fn validate_native_function_arity(name: &str, args: &[Expr]) -> Resul
         "__FIND_IN_SET_SET" | "__FIND_IN_SET_SET_BINARY" => expect_min_args(name, args, 3),
         "FIND_IN_SET" => expect_arg_count(name, args, 2),
         "FIELD" => expect_min_args(name, args, 2),
+        "__ENUM_TRUTH" | "__SET_TRUTH" => expect_arg_count(name, args, 1),
         "__ENUM_ORDINAL" => expect_min_args(name, args, 2),
         "__SET_ORDINAL" | "__SET_ORDINAL_BINARY" => expect_min_args(name, args, 2),
         "__COLLATION_SORT_KEY" => expect_arg_count(name, args, 2),
@@ -6788,7 +6801,12 @@ fn eval_function_inner(
                 }
                 expr => eval_arg(expr)?,
             };
-            assign_session_user_variable(&var_name, value)
+            let collation = if matches!(value, Value::String(_) | Value::SmallString(_)) {
+                expression_metadata_collation_id(&args[1])
+            } else {
+                None
+            };
+            assign_session_user_variable(&var_name, value, collation)
         }
         "__IS_FALSE" => {
             expect_arg_count(name, args, 1)?;
@@ -6944,6 +6962,10 @@ fn eval_function_inner(
                         .error("Invalid CONCAT_WS character string")
                 })?))
             }
+        }
+        "__JSON_COMPARISON_KEY" => {
+            expect_arg_count(name, args, 1)?;
+            Ok(json_comparison_key(eval_arg(&args[0])?))
         }
         "__TEMPORAL_COMPARISON_KEY" => {
             expect_arg_count(name, args, 1)?;
@@ -7572,7 +7594,7 @@ fn eval_function_inner(
                     } else {
                         0
                     };
-                    let converted = parse_time_value_components_with_rounding(&value, false).map(
+                    let converted = parse_time_value_components_in(&value, TimeInput::Cast).map(
                         |(negative, h, m, s, us)| {
                             let magnitude =
                                 (i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s))
@@ -8403,10 +8425,14 @@ fn eval_function_inner(
             let domain = bind_field_numeric_literals(args, &mut values, domain);
             eval_field_values(&values, domain)
         }
-        // Planner-internal (rewrite_enum_set_numeric_semantics): the
-        // declaration ordinal of an ENUM value — 0 for the empty error
-        // value or any non-member, NULL for NULL. Matching is
-        // case-insensitive like the constraint layer's value lookup.
+        "__ENUM_TRUTH" | "__SET_TRUTH" => {
+            expect_arg_count(name, args, 1)?;
+            Ok(enum_set_truth(
+                &eval_arg(&args[0])?,
+                upper == "__ENUM_TRUTH",
+            ))
+        }
+        // Declaration ordinal, with 0 for the error sentinel and NULL for NULL.
         "__ENUM_ORDINAL" => {
             expect_min_args(name, args, 2)?;
             let values = eval_args(args, &mut eval_arg)?;
@@ -8541,13 +8567,9 @@ fn eval_function_inner(
             let values = eval_args(args, &mut eval_arg)?;
             null_if_any(values, |values| {
                 let args = args.iter().collect::<Vec<_>>();
-                let resolved = if args.iter().any(|arg| {
-                    matches!(arg,
-                    Expr::Function { name, .. } if name.eq_ignore_ascii_case("COLLATE"))
-                }) {
-                    aggregate_static_expr_collations(&args, "comparison")?
-                } else {
-                    None
+                let resolved = match current_compare_collation_id() {
+                    Some(id) => Some(id),
+                    None => aggregate_static_expr_collations(&args, "comparison")?,
                 };
                 let cmp = match resolved {
                     Some(id) => with_compare_collation(Some(id), || {
@@ -9359,7 +9381,7 @@ fn eval_function_inner(
                 }
                 let second_time = if typed_temporal || date_only_time_prefix(&second_text).is_some()
                 {
-                    parse_time_value_components_inner(&values[1])
+                    parse_time_value_components_inner(&values[1], TimeInput::Duration)
                 } else {
                     parse_time_components(&second_text)
                 };
@@ -13215,7 +13237,9 @@ pub(crate) fn extract_datetime_part(
             | "MINUTE_MICROSECOND"
             | "HOUR_MICROSECOND"
     ) {
-        if let Ok((neg, h, m, s, us)) = parse_time_value_components(value) {
+        if let Ok((neg, h, m, s, us)) =
+            parse_time_value_components_in(value, TimeInput::CompoundExtract)
+        {
             let (h, m, s, us) = (h as i64, m as i64, s as i64, us as i64);
             let packed = match part.as_str() {
                 "HOUR_MINUTE" => h * 100 + m,
@@ -14848,6 +14872,20 @@ pub(crate) fn eval_enum_set_comparison_values(
         _ => false,
     };
     Ok(Value::Int(matched as i64))
+}
+
+/// Stored ENUM and SET display strings are canonical. Only zero is
+/// empty, except that ENUM stores a declared empty member as SmallString
+/// and its error sentinel as String (see row_codec).
+pub(crate) fn enum_set_truth(value: &Value, is_enum: bool) -> Value {
+    let nonzero = match value {
+        Value::Null => return Value::Null,
+        Value::SmallString(bytes) => is_enum || !bytes.is_empty(),
+        Value::String(text) => !text.is_empty(),
+        Value::Bytes(bytes) => !bytes.is_empty(),
+        _ => predicate_truthy(value),
+    };
+    Value::Int(i64::from(nonzero))
 }
 
 /// Declaration ordinal of an ENUM display string within `variants`:
@@ -21854,7 +21892,7 @@ fn derive_coercibility(expr: &Expr) -> i64 {
                 // non-character operand. The result is coercible (4), not a
                 // numeric/temporal value inheriting level 5.
                 "BIN" | "OCT" | "CONV" | "HEX" | "CHAR" | "FORMAT" => 4,
-                "JSON_UNQUOTE" => i64::from(JSON_UNQUOTE_COLLATION.coercibility),
+                "JSON_UNQUOTE" | "JSON_TYPE" => i64::from(JSON_UNQUOTE_COLLATION.coercibility),
                 "USER" | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "DATABASE"
                 | "SCHEMA" | "VERSION" | "CURRENT_ROLE" | "ICU_VERSION" => 3,
                 "CAST" | "CONVERT" => 2,
@@ -22095,6 +22133,11 @@ pub(crate) fn expr_type_descriptor(expr: &Expr, table: &TableSchema) -> ExprType
 /// metadata. Keeping charset introducers here is essential because the
 /// consumer query block only sees a column reference, not the source AST.
 pub(crate) fn expression_metadata_collation_id(expr: &Expr) -> Option<u16> {
+    // A variable has a runtime domain. The static descriptor has no
+    // column for it and would otherwise discard the assigned collation.
+    if let Expr::UserVariable(name) = expr {
+        return session_user_variable_collation(name);
+    }
     if matches!(
         expr,
         Expr::Function { name, args, .. }
@@ -22700,7 +22743,7 @@ fn expr_collation_checked(
         return Some(JSON_UNQUOTE_COLLATION);
     }
     if let Expr::Function { name, args, .. } = expr {
-        if name.eq_ignore_ascii_case("JSON_UNQUOTE") {
+        if name.eq_ignore_ascii_case("JSON_UNQUOTE") || name.eq_ignore_ascii_case("JSON_TYPE") {
             return Some(JSON_UNQUOTE_COLLATION);
         }
         if let Some(ty) = resolved_stored_function_type(name) {
@@ -23006,8 +23049,17 @@ fn expr_collation_checked(
                 coercibility,
             })
         }),
+        Expr::UserVariable(name) => {
+            let info = session_user_variable_collation(name)
+                .and_then(crate::charset::resolve_collation_id)
+                .unwrap_or_else(connection_collation_info);
+            Some(ExprCollation {
+                charset: info.charset,
+                collation_id: info.id,
+                coercibility: 2,
+            })
+        }
         Expr::Literal(Literal::String(_))
-        | Expr::UserVariable(_)
         | Expr::BoundValue(Value::String(_) | Value::SmallString(_)) => {
             let info = connection_collation_info();
             Some(ExprCollation {
@@ -23905,6 +23957,23 @@ pub(crate) fn coerce_binary_literal_operands(
         {
             r = Value::Json(value_to_jsonb_typed(&r, true));
         }
+        // A text column compared to a YEAR column uses the numeric
+        // domain shared by hash joins and materialized IN. Only literal
+        // years receive the two-digit mapping in the YEAR resolver.
+        if (matches!(l, Value::Year(_)) || matches!(r, Value::Year(_)))
+            && is_direct_column_reference(left)
+            && is_direct_column_reference(right)
+        {
+            if value_is_stringish(&r) {
+                if let Some(year) = year_value_number(&l) {
+                    l = Value::Double(year as f64);
+                }
+            } else if value_is_stringish(&l) {
+                if let Some(year) = year_value_number(&r) {
+                    r = Value::Double(year as f64);
+                }
+            }
+        }
         // See `eval_binary_op_row`: coerce a bit/hex literal to its
         // numeric value when compared against a numeric operand.
         if expr_is_numeric_hexbit_literal(left) && value_is_numeric(&r) {
@@ -24611,8 +24680,6 @@ where
             IN_LIST_COMPARISON_CONTEXT.with(|context| context.set(self.0));
         }
     }
-    let previous = IN_LIST_COMPARISON_CONTEXT.with(|context| context.replace(true));
-    let _guard = InListGuard(previous);
     if matches!(value, Value::Null) {
         return Ok(if next_item()?.is_none() {
             Value::Int(negated as i64)
@@ -24630,7 +24697,14 @@ where
             has_null = true;
             continue;
         }
-        let comparison = compare(&value, &item_val, current)?;
+        // Only the item comparison belongs to IN. A nested predicate
+        // producing an item keeps its own temporal conversion rules.
+        let comparison = {
+            let _guard = temporal_string_pair(&value, &item_val).then(|| {
+                InListGuard(IN_LIST_COMPARISON_CONTEXT.with(|context| context.replace(true)))
+            });
+            compare(&value, &item_val, current)?
+        };
         has_null |= comparison.is_none();
         if comparison == Some(Ordering::Equal) {
             found = true;
@@ -26200,10 +26274,10 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
             return value_text(value).map(|text| (text, false, numeric));
         }
         if expr_is_static_value(expr) {
-            return eval_const(expr)
-                .ok()
-                .and_then(value_text)
-                .map(|text| (text, true, false));
+            return eval_const(expr).ok().and_then(|value| {
+                let numeric = value_is_numeric(&value);
+                value_text(value).map(|text| (text, true, numeric))
+            });
         }
         None
     }
@@ -26213,10 +26287,11 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
         right: &Expr,
         resolve: &TemporalLiteralColumnResolver<'a>,
         allow_zero_date: bool,
+        list_or_range: bool,
     ) -> Result<(), QueryError> {
         if let (Expr::Tuple(left), Expr::Tuple(right)) = (left, right) {
             for (left, right) in left.iter().zip(right) {
-                validate_pair(left, right, resolve, allow_zero_date)?;
+                validate_pair(left, right, resolve, allow_zero_date, list_or_range)?;
             }
             return Ok(());
         }
@@ -26250,6 +26325,9 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
         else {
             return Ok(());
         };
+        if list_or_range && !numeric && non_calendar_text(&text) {
+            return Ok(());
+        }
         // A compact numeric compared with DATETIME is first rounded to the
         // column's declared fsp.  At the upper boundary that can carry into
         // year 10000 (for example DATETIME(0) versus
@@ -26383,7 +26461,7 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
                         | BinaryOp::Gt
                         | BinaryOp::GtEq
                 ) {
-                    validate_pair(left, right, resolve, false)?;
+                    validate_pair(left, right, resolve, false, false)?;
                 }
                 visit(left, table, resolve)?;
                 visit(right, table, resolve)
@@ -26443,7 +26521,7 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
                     );
                 }
                 for item in list {
-                    validate_pair(expr, item, resolve, false)?;
+                    validate_pair(expr, item, resolve, false, list.len() > 1)?;
                     visit(item, table, resolve)?;
                 }
                 visit(expr, table, resolve)
@@ -26459,8 +26537,8 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
                     })
                 });
                 if domain != BetweenComparisonDomain::Numeric {
-                    validate_pair(expr, low, resolve, true)?;
-                    validate_pair(expr, high, resolve, true)?;
+                    validate_pair(expr, low, resolve, true, true)?;
+                    validate_pair(expr, high, resolve, true, true)?;
                 }
                 visit(expr, table, resolve)?;
                 visit(low, table, resolve)?;
@@ -26480,7 +26558,7 @@ pub(crate) fn validate_expr_temporal_literals_with_resolver<'a>(
                 visit(left, table, resolve)?;
                 if let QuantifiedComparisonRight::List(items) = right {
                     for item in items {
-                        validate_pair(left, item, resolve, false)?;
+                        validate_pair(left, item, resolve, false, false)?;
                         visit(item, table, resolve)?;
                     }
                 }
@@ -28232,9 +28310,11 @@ pub(crate) fn eval_negate_typed(
 ) -> Result<Value, QueryError> {
     match value {
         Value::Null => Ok(Value::Null),
-        temporal @ (Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_) | Value::Time(_)) => {
-            numeric(&temporal).map(|number| Value::Double(-number))
-        }
+        temporal @ (Value::Date(_)
+        | Value::DateTime(_)
+        | Value::Timestamp(_)
+        | Value::Time(_)
+        | Value::Json(_)) => numeric(&temporal).map(|number| Value::Double(-number)),
         Value::Year(year) => Ok(Value::Int(if year == 0 {
             0
         } else {
@@ -30158,6 +30238,14 @@ pub(crate) fn compare_values_as_strings(
     }
 }
 
+// Text without a date prefix is a failed comparison item, distinct from
+// a well-shaped but out-of-range calendar value and from a real SQL NULL.
+fn non_calendar_text(text: &str) -> bool {
+    !text
+        .trim_start()
+        .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-'))
+}
+
 /// Preserve source-literal errors and genuine prepared-value diagnostics at
 /// both expression and deferred index-bound conversion sites.
 #[cold]
@@ -30364,6 +30452,15 @@ fn compare_temporal_string_values(
         }));
     }
     report_invalid_date_comparison(kind, literal)?;
+    if IN_LIST_COMPARISON_CONTEXT.with(std::cell::Cell::get)
+        && non_calendar_text(&str_value(literal))
+    {
+        return Ok(Some(if flipped {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }));
+    }
     if TEMPORAL_STRING_CONSTANT.with(|slot| slot.get()) != Some(false) {
         TEMPORAL_COMPARISON_CONVERSION_FAILED.with(|failed| failed.set(true));
     }
@@ -30885,6 +30982,13 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Result<Ordering, Qu
             let r_trim = crate::util::pad_space::pad_space_trim_end(r.as_bytes());
             Ok(l_trim.cmp(r_trim))
         }
+    }
+}
+
+pub(crate) fn json_comparison_key(value: Value) -> Value {
+    match value {
+        Value::Null | Value::Json(_) => value,
+        other => Value::Json(value_to_jsonb_for_compare(&other)),
     }
 }
 
@@ -31671,7 +31775,7 @@ pub(crate) fn coerce_result_to_expr_type(
     }
 }
 
-/// NULL selection has one result domain even when the selected operand is a
+/// Conditional selection has one result domain even when the selected operand is a
 /// constant or a user variable. Bind every branch without evaluating unused
 /// operands, preserving short-circuiting and exact arithmetic guard digits.
 pub(crate) fn coerce_null_selection_result(
@@ -31680,9 +31784,15 @@ pub(crate) fn coerce_null_selection_result(
     value: Value,
     mut infer: impl FnMut(&Expr) -> crate::engine::expr_type::ExprType,
 ) -> Result<Value, QueryError> {
-    if !(name.eq_ignore_ascii_case("IFNULL") || name.eq_ignore_ascii_case("COALESCE"))
-        || matches!(value, Value::Null)
-    {
+    let is_if = name.eq_ignore_ascii_case("IF") && args.len() == 3;
+    let args = if is_if {
+        &args[1..]
+    } else if name.eq_ignore_ascii_case("IFNULL") || name.eq_ignore_ascii_case("COALESCE") {
+        args
+    } else {
+        return Ok(value);
+    };
+    if matches!(value, Value::Null) {
         return Ok(value);
     }
     let mut types = args.iter().map(&mut infer);
@@ -31690,6 +31800,14 @@ pub(crate) fn coerce_null_selection_result(
         return Ok(value);
     };
     let result_type = types.fold(first, crate::engine::expr_type::aggregate_branch_types);
+    if is_if
+        && !matches!(
+            result_type.kind,
+            crate::engine::expr_type::ExprTypeKind::String { .. }
+        )
+    {
+        return Ok(value);
+    }
     let value = coerce_result_to_expr_type(value, result_type)?;
     if matches!(
         result_type.kind,
@@ -32154,13 +32272,31 @@ fn eval_between_truth_with_provenance(
         return Ok(Some(if negated { !inside } else { inside }));
     }
     // lower = (value >= low); higher = (value <= high); `None` == unknown (NULL).
-    let compare = |bound: &Value, index: usize| match provenance {
-        Some(provenance) => {
-            with_numeric_comparison_context_from_provenance(provenance[index], value, bound, || {
-                compare_nullable_values(value, bound)
-            })
+    let compare = |bound: &Value, index: usize| {
+        // In range comparisons an unparseable string sorts below valid
+        // dates. Keep NULL bounds in the three-valued comparison below.
+        if matches!(
+            value,
+            Value::Date(_) | Value::DateTime(_) | Value::Timestamp(_)
+        ) && value_is_stringish(bound)
+            && non_calendar_text(&str_value(bound))
+        {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_TRUNCATED_WRONG_VALUE,
+                format!("Incorrect temporal value: '{}'", string_value(bound)),
+            );
+            return Ok(Some(Ordering::Greater));
         }
-        None => compare_nullable_values(value, bound),
+        match provenance {
+            Some(provenance) => with_numeric_comparison_context_from_provenance(
+                provenance[index],
+                value,
+                bound,
+                || compare_nullable_values(value, bound),
+            ),
+            None => compare_nullable_values(value, bound),
+        }
     };
     let lower = compare(low, 0)?.map(|order| order != Ordering::Less);
     let higher = compare(high, 1)?.map(|order| order != Ordering::Greater);
@@ -32581,6 +32717,10 @@ pub(crate) fn numeric(value: &Value) -> Result<f64, QueryError> {
                     .as_str()
                     .is_some_and(|text| text.trim().parse::<f64>().is_err()),
                 crate::engine::json::JsonType::Null
+                | crate::engine::json::JsonType::Date
+                | crate::engine::json::JsonType::Time
+                | crate::engine::json::JsonType::Datetime
+                | crate::engine::json::JsonType::Timestamp
                 | crate::engine::json::JsonType::Array
                 | crate::engine::json::JsonType::Object => true,
                 _ => false,
@@ -33397,16 +33537,23 @@ pub(crate) fn value_to_time_string(value: &Value, fsp: u8) -> Result<Value, Quer
 pub(crate) fn parse_time_value_components(
     value: &Value,
 ) -> Result<(bool, u32, u32, u32, u32), QueryError> {
-    parse_time_value_components_with_rounding(value, true)
+    parse_time_value_components_in(value, TimeInput::Duration)
 }
 
 // CAST retains source digits until its target-FSP quantizer runs. Other TIME
 // consumers round once to microseconds here.
-fn parse_time_value_components_with_rounding(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeInput {
+    Cast,
+    Duration,
+    CompoundExtract,
+}
+
+fn parse_time_value_components_in(
     value: &Value,
-    round_fraction: bool,
+    context: TimeInput,
 ) -> Result<(bool, u32, u32, u32, u32), QueryError> {
-    let (negative, h, m, s, us) = parse_time_value_components_inner(value)?;
+    let (negative, h, m, s, us) = parse_time_value_components_inner(value, context)?;
     // Native TIME is already quantized to microseconds. In-range values need
     // neither textual fraction inspection nor a session-mode lookup.
     if matches!(value, Value::Time(micros)
@@ -33415,7 +33562,7 @@ fn parse_time_value_components_with_rounding(
         return Ok((negative, h, m, s, us));
     }
     let numeric_input = value_is_numeric(value);
-    let round_up = round_fraction
+    let round_up = context != TimeInput::Cast
         && session_temporal_sql_mode_bits()
             & crate::engine::api::TEMPORAL_MODE_TIME_TRUNCATE_FRACTIONAL
             == 0
@@ -33461,6 +33608,7 @@ fn parse_time_value_components_with_rounding(
 
 fn parse_time_value_components_inner(
     value: &Value,
+    context: TimeInput,
 ) -> Result<(bool, u32, u32, u32, u32), QueryError> {
     if let Value::Time(micros) = value {
         let magnitude = micros.unsigned_abs();
@@ -33473,9 +33621,10 @@ fn parse_time_value_components_inner(
         ));
     }
     if let Value::Json(bytes) = value {
-        return parse_time_value_components_inner(&Value::String(
-            crate::engine::json::unquote_text(bytes),
-        ));
+        return parse_time_value_components_inner(
+            &Value::String(crate::engine::json::unquote_text(bytes)),
+            context,
+        );
     }
 
     // Approximate numeric values above the largest compact MySQL datetime
@@ -33496,7 +33645,10 @@ fn parse_time_value_components_inner(
         ));
     }
     let text = str_value(value);
-    if let Some(prefix) = value_is_stringish(value)
+    // A compound EXTRACT reads the calendar's time fields, including
+    // midnight for a date alone. Let the normal datetime parser below
+    // handle these instead of reading the year as a compact duration.
+    if let Some(prefix) = (context != TimeInput::CompoundExtract && value_is_stringish(value))
         .then(|| date_only_time_prefix(&text))
         .flatten()
     {

@@ -3808,7 +3808,7 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
             Arc::new(TableSchema::synthetic_for_planning(&source.name, &columns)),
         ));
     }
-    let resolve = |expr: &Expr| {
+    let resolve_column = |expr: &Expr| {
         use std::borrow::Cow;
         let (name, qualifier) = match expr {
             Expr::Identifier(name) => (name.as_str(), None),
@@ -3846,12 +3846,27 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
                 if found.is_some() {
                     return None;
                 }
-                found = Some(&schema.columns[index].data_type);
+                found = Some((schema.as_ref(), index));
             }
         }
         found
     };
+    let resolve =
+        |expr: &Expr| resolve_column(expr).map(|(table, index)| &table.columns[index].data_type);
     validate_select_collations_with(stmt, |expr| {
+        // Bind each explicit COLLATE against its own source, before the
+        // optimizer extracts ON/WHERE equality keys or removes empty inputs.
+        crate::parser::visit::try_inspect_value_expr::<QueryError>(expr, |node| {
+            if let Expr::Function { name, args, .. } = node {
+                if name.eq_ignore_ascii_case("COLLATE") {
+                    if let Some((schema, _)) = args.first().and_then(&resolve_column) {
+                        crate::engine::expr::validate_expr_collations(node, schema)?;
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
         crate::engine::expr::validate_expr_temporal_literals_with_resolver(expr, None, &resolve)
     })
 }

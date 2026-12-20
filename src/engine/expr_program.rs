@@ -6951,6 +6951,17 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             args,
             distinct,
         } => {
+            // The introducer and source octets are syntax, not runtime values.
+            // A delegated kernel would turn TRUE into BoundValue(Int(1)) and
+            // silently use the ordinary CONVERT ... USING failure policy.
+            if name.eq_ignore_ascii_case("CONVERT_USING")
+                && matches!(args.get(2), Some(Expr::Literal(Literal::Bool(true))))
+                && args.iter().all(|arg| matches!(arg, Expr::Literal(_)))
+            {
+                return crate::engine::expr::eval_const(expr)
+                    .map(ExprNode::Const)
+                    .map_err(|_| CompileError::Unsupported);
+            }
             if name.eq_ignore_ascii_case("__TYPED_CONST") {
                 if crate::engine::expr_type::typed_constant_descriptor(args).is_none() {
                     return Err(CompileError::Unsupported);
@@ -9015,6 +9026,23 @@ impl FunctionKernel {
                 }
                 Ok(Value::String(output))
             }
+            FunctionKernel::EnumTruth | FunctionKernel::SetTruth => {
+                let is_enum = matches!(self, FunctionKernel::EnumTruth);
+                expect_len(
+                    if is_enum {
+                        "__ENUM_TRUTH"
+                    } else {
+                        "__SET_TRUTH"
+                    },
+                    args,
+                    1,
+                )?;
+                let value = args[0].eval_ref(row, scratch)?;
+                Ok(crate::engine::expr::enum_set_truth(
+                    value.as_value(),
+                    is_enum,
+                ))
+            }
             FunctionKernel::IsTrue | FunctionKernel::IsFalse => {
                 expect_len(
                     if matches!(self, FunctionKernel::IsTrue) {
@@ -9328,6 +9356,12 @@ impl FunctionKernel {
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
                 }))
+            }
+            FunctionKernel::JsonComparisonKey => {
+                expect_len("__JSON_COMPARISON_KEY", args, 1)?;
+                Ok(crate::engine::expr::json_comparison_key(
+                    args[0].eval(row, scratch)?,
+                ))
             }
             FunctionKernel::TemporalComparisonKey => {
                 expect_len("__TEMPORAL_COMPARISON_KEY", args, 1)?;
