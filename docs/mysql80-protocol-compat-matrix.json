@@ -62,7 +62,6 @@
     },
     "test_sources": [
       "src/engine/executor/tests/mysql84_compat.rs",
-      "reports/mysql84-nine/verify.py",
       "scripts/test_memory_admission.py",
       "src/mysql/session/auth_handshake_tests.rs",
       "src/mysql/session/stream_header_contract_tests.rs",
