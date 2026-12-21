@@ -279,7 +279,7 @@ available CPU cores (cgroup-aware where applicable):
 
 | Item | Default / formula | Bound |
 | --- | --- | --- |
-| Connection worker threads (`WB_TOKIO_WORKERS`) | cores × 4, min 16 | Positive `usize`, subject to OS/thread resources; connections are assigned to a fixed set of workers on Unix |
+| Connection worker threads (`WB_TOKIO_WORKERS`) | cores × 4, min 16, max 64 | Explicit 1..1024, subject to OS/thread resources; connections are assigned to a fixed set of workers on Unix |
 | Blocking pool baseline | cores × 4, clamp(16, 128), further limited by stack memory | Explicit baseline up to 4096; ordinary growth ceiling up to **8192** (`WB_BLOCKING_POOL_MAX`), also limited by stack memory |
 | Parallel query degree (`WB_PARALLEL_DEGREE`) | 4 | sysvar `wb_parallel_degree` 1 – **256**; startup degree and positive `/*+ PARALLEL(n) */` requests use u32 without that 256 clamp; hint 0 selects the default; actual DOP depends on operator/resource gates |
 | Parallel admission threshold | 100,000 rows (`WB_PARALLEL_MIN_PAGES` 64 pages) | — |

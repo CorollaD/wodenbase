@@ -455,12 +455,32 @@ JSON parsing and hash table growth use conservative estimates. For diagnosis,
 compare the `query_execution`, `controlled_memory` and `process_rss` rows of
 `SHOW WB MEMORY`. Their peaks can occur at different times.
 
-When the default `fast-alloc` build on Linux detects a cgroup limit below
-physical memory, it disables transparent huge pages for this process before
-startup (without modifying system settings), preventing the thread allocator's
-sparse pages from being amplified into 2 MiB of resident memory. When
-`MIMALLOC_ALLOW_THP` is set explicitly, the allocator configuration is respected;
-it is usually unnecessary to set it.
+Linux servers built with `fast-alloc` request that the kernel disable
+transparent huge pages (THP) for this process before starting workers,
+including on hosts with no cgroup ceiling. This reduces resident memory
+when many connection threads touch sparse heaps. An explicit
+`MIMALLOC_ALLOW_THP` leaves policy to mimalloc and the host. To opt in,
+set `MIMALLOC_ALLOW_THP=1` before startup and compare memory and latency
+under load. The server never changes the system-wide kernel policy.
+
+On shared hosts, assign each instance its own cgroup memory budget. Leave
+room for other services, system memory and file cache. A SQL memory limit
+alone does not cap RSS. Verify cold recovery, bulk loads and concurrent
+DDL on a separate copy before lowering the container ceiling.
+
+`information_schema.WB_ENGINE_STATUS` reports the Unix connection worker
+count (`connection_reactors`), process THP policy (`process_thp_policy`) and
+Linux `process_anon_huge_pages_bytes`. The latter is sampled on demand at
+most once per minute. Unavailable readings are marked `unknown` or
+`unsupported`. THP bytes are already included in anonymous memory.
+The process policy describes eligibility, not actual use.
+
+Allocator reclamation also schedules work on the reactors that own the
+heaps. The pressure worker sends at most eight requests per 200 ms, coalesces
+outstanding requests and waits at least a second between sweeps. Connections
+never wait for sweep completion. `reactor_heap_collections` and
+`reactor_heap_collection_us` report the cumulative count and elapsed time of
+owner-thread collections. A collection cannot return live allocations.
 
 Required allocations can trigger bounded retries that reclaim optional
 SQL and derived caches, eligible buffer pages and allocator reserves. A stable
@@ -848,6 +868,10 @@ including unsupported whole-graph envelopes, stored-function bodies, triggers,
 and blocking scalar calls, use an explicit LOW fallback. No user rows or
 routine bodies are evaluated to classify a request.
 Short, simple session SET statements that qualify for inline execution use HIGH.
+Simple identity projections of `information_schema.COLUMNS` can use the known
+width of an exact system relation, or a bounded column-name filter on the
+MySQL catalog, to estimate work. Unbounded metadata scans keep the fallback.
+The original filters and privilege checks still apply.
 
 The blocking execution queues use weighted HIGH:NORMAL:LOW dispatch of 8:3:1,
 with FIFO order within each class. Empty queues lend their opportunities to
@@ -875,6 +899,12 @@ helpers reset inherited background QoS before executing query work. Reused
 workers restore both the previous QoS class and relative priority when the
 task completes or unwinds. Cost classes, admission limits and dispatch weights
 are independent of these best-effort operating-system hints.
+
+When physical headroom drops to 5% or less of the sampled ordinary
+admission budget, `memory_pressure_backoff` becomes 1. New LOW work uses
+half its normal class limit rounded up and speculative scan prefetch pauses.
+Existing work keeps its leases. Normal limits resume above 12.5% headroom.
+This policy leaves transaction progress and hard memory checks in force.
 
 Parallel operators and nested execution share their statement's identity.
 Multi-statement packets normally admit each child separately. Eligible

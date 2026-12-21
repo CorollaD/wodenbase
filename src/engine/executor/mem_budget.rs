@@ -1197,6 +1197,7 @@ pub(crate) fn spawn_memory_pressure_worker(
         "wodenbase-memory-pressure",
         move |shutdown| {
             while !shutdown.wait_timeout(std::time::Duration::from_millis(200)) {
+                crate::util::connection_dispatch::poll_reactor_reclaim();
                 // Hard admission remains active with idle reclaim disabled.
                 #[cfg(not(test))]
                 crate::engine::memory_reclaimer::refresh_pressure_if_due();

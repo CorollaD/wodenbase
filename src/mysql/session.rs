@@ -5008,8 +5008,8 @@ where
         &mut self,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
-        let result = result.and_then(|response| response.retain_for_delivery(&self.context));
-        self.release_workload(&result);
+        let mut result = result.and_then(|response| response.retain_for_delivery(&self.context));
+        self.release_workload(&mut result);
         let original = self.command_response_sequence;
         if let Some(sequence) = self.routine_response_sequence.take() {
             self.command_response_sequence = sequence;
@@ -6808,7 +6808,7 @@ where
                 prepared.warnings_from_cursor = prepared.counters.observe(response, None);
             }
         }
-        self.release_workload(&result);
+        self.release_workload(&mut result);
         let original = self.command_response_sequence;
         if let Some(sequence) = self.routine_response_sequence.take() {
             self.command_response_sequence = sequence;
@@ -7821,7 +7821,8 @@ where
         statement_id: u32,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
-        let result = result.and_then(|response| response.retain_for_delivery(&self.context));
+        let mut result = result.and_then(|response| response.retain_for_delivery(&self.context));
+        self.release_workload(&mut result);
         if let Some(handle) = &self.handle {
             handle.set_base_state(ProcessState::QueryEnd);
         }
@@ -8737,24 +8738,21 @@ where
         query_join_error(err)
     }
 
-    /// Acquire a transaction-admission permit for this session's current
-    /// transaction, unless the feature is disabled (`WB_TXN_ADMISSION=0`)
-    /// or we already hold one. Awaited on the session's async task — it never
-    /// occupies a blocking-pool/worker thread and holds no lock while waiting,
-    /// so a session parked here cannot block an already-admitted transaction.
-    fn release_workload(&mut self, result: &Result<QueryResponse, QueryError>) {
+    /// Return the statement lease before sending rows. A stream keeps the
+    /// ticket for subsequent pulls and owns the terminal accounting event.
+    fn release_workload(&mut self, result: &mut Result<QueryResponse, QueryError>) {
         self.workload_permit.take();
         if let Some(execution) = self.context.workload.take() {
-            if !matches!(
-                result,
-                Ok(QueryResponse::StreamingResultSet(_) | QueryResponse::MultiResult(_))
-            ) {
-                execution.ticket.finish(
-                    result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| matches!(error.code(), 1317 | 3024)),
-                );
+            match result {
+                Ok(
+                    response @ (QueryResponse::StreamingResultSet(_)
+                    | QueryResponse::MultiResult(_)),
+                ) => crate::engine::executor::workload_execution::wrap_response(
+                    response,
+                    &execution.ticket,
+                ),
+                Ok(_) => execution.ticket.finish(false),
+                Err(error) => execution.ticket.finish(matches!(error.code(), 1317 | 3024)),
             }
             self.context.workload_spare = Some(execution);
         }
@@ -8908,6 +8906,11 @@ where
         }
     }
 
+    /// Acquire a transaction-admission permit for this session's current
+    /// transaction, unless the feature is disabled (`WB_TXN_ADMISSION=0`)
+    /// or we already hold one. Awaited on the session's async task — it never
+    /// occupies a blocking-pool/worker thread and holds no lock while waiting,
+    /// so a session parked here cannot block an already-admitted transaction.
     async fn acquire_txn_admission(&mut self) {
         if self.txn_admission.is_some() {
             return;
