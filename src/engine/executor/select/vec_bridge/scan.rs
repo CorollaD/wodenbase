@@ -372,10 +372,26 @@ impl BatchOperator for StorageBatchStream {
                 self.pending.extend(output.finish()?);
                 continue;
             }
+            // The input plan checks storage kinds per layout. Check the
+            // destination kinds once per morsel to preserve all conversions.
+            let signed_lanes = output
+                .columns
+                .iter()
+                .all(|column| matches!(column, ColumnAccumulator::I64 { .. }));
             let mut fallback_values = Vec::with_capacity(self.schema_cols.len());
             let mut consume = |hit: crate::storage::PayloadStreamHit<'_>| {
                 match hit {
                     crate::storage::PayloadStreamHit::Payload(payload) => {
+                        if signed_lanes
+                            && payload.plan.decode_signed_scan(
+                                payload.payload,
+                                payload.layout_id,
+                                payload.has_external,
+                                |dest, value| output.columns[dest].push_lossless_i64(value),
+                            )?
+                        {
+                            return output.finish_row();
+                        }
                         let fast = crate::storage::decode_row_into_sink_fast(
                             payload.payload,
                             payload.codec,

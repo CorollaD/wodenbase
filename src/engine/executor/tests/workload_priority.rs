@@ -853,3 +853,53 @@ fn rows_of(response: QueryResponse) -> Vec<Vec<Value>> {
         other => panic!("expected rows: {other:?}"),
     }
 }
+
+#[test]
+fn workload_columns_probes_only_promote_bounded_identity_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let probe = "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME IN ('user','host')";
+    let prepared = engine
+        .prepare_execution(&mut session, probe, None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.ticket.priority, Priority::Normal, "{prepared:?}");
+    let rows = rows_of(engine.execute(probe).unwrap());
+    assert!(!rows.is_empty());
+    let mut residual = rows_of(engine.execute(
+        "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND (COLUMN_NAME='user' OR COLUMN_NAME='host')"
+    ).unwrap());
+    let mut rows = rows;
+    rows.sort_by_key(|r| format!("{r:?}"));
+    residual.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(rows, residual);
+    for sql in [
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' OR COLUMN_NAME='user'",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME IN ('user',0)",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME NOT IN ('user','host')",
+        "SELECT TABLE_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='app' AND COLUMN_NAME='user'",
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND COLUMN_NAME='user'",
+    ] {
+        let prepared = engine.prepare_execution(&mut session, sql, None, &[]).unwrap().unwrap();
+        assert_eq!(prepared.ticket.priority, Priority::Low, "{sql}");
+    }
+    engine
+        .execute("CREATE TABLE mysql.local_meta(user INT, host INT)")
+        .unwrap();
+    let prepared = engine
+        .prepare_execution(&mut session, probe, None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.ticket.priority, Priority::Low);
+    assert_eq!(
+        rows_of(engine.execute(probe).unwrap()).len(),
+        rows.len() + 2
+    );
+    let memory = engine
+        .prepare_execution(&mut session, "SHOW WB MEMORY", None, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(memory.ticket.priority, Priority::High);
+}

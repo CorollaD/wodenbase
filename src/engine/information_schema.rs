@@ -173,11 +173,27 @@ pub(crate) struct SystemScanRequest {
     pub table_schema: Option<String>,
     pub table_name: Option<String>,
     pub column_name: Option<String>,
+    /// Optional ASCII candidate set. Full SQL predicates are still evaluated.
+    pub column_candidates: Vec<String>,
     pub storage_id: Option<u64>,
     /// Safe equality conjuncts extracted from the original predicate. System
     /// producers may use these for direct lookup; the executor always
     /// re-evaluates the complete predicate as the correctness oracle.
     pub equalities: Vec<(String, Value)>,
+}
+
+impl SystemScanRequest {
+    fn matches_column(&self, column: &str) -> bool {
+        self.column_name
+            .as_deref()
+            .is_none_or(|wanted| wanted.eq_ignore_ascii_case(column))
+            && (self.column_candidates.is_empty()
+                || !column.is_ascii()
+                || self
+                    .column_candidates
+                    .iter()
+                    .any(|wanted| wanted.eq_ignore_ascii_case(column.trim_end_matches(' '))))
+    }
 }
 
 /// A conservative candidate filter. Keep non-ASCII, control characters
@@ -3968,11 +3984,7 @@ impl ColumnMetadataCursor {
                         ColumnSource::View(v) => &v.columns[idx].name,
                         _ => unreachable!(),
                     };
-                    if request
-                        .column_name
-                        .as_deref()
-                        .is_some_and(|w| !w.eq_ignore_ascii_case(col))
-                    {
+                    if !request.matches_column(col) {
                         continue;
                     }
                     let privileges = checker.for_column(col);
@@ -4043,11 +4055,7 @@ fn append_table_column_rows(
     }
     let mut privilege_checker = vis.column_privilege_checker(&table.database, &table.name);
     for (ordinal, (_, column)) in table.iter_visible_columns().enumerate() {
-        if request
-            .column_name
-            .as_deref()
-            .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&column.name))
-        {
+        if !request.matches_column(&column.name) {
             continue;
         }
         let privileges = privilege_checker.for_column(&column.name);
@@ -4072,11 +4080,7 @@ fn append_view_column_rows(
     }
     let mut privilege_checker = vis.column_privilege_checker(&view.database, &view.name);
     for (idx, column) in view.columns.iter().enumerate() {
-        if request
-            .column_name
-            .as_deref()
-            .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(&column.name))
-        {
+        if !request.matches_column(&column.name) {
             continue;
         }
         let privileges = privilege_checker.for_column(&column.name);
@@ -4105,11 +4109,7 @@ fn append_system_columns_rows(
     let mut privilege_checker = vis.column_privilege_checker(def.schema, def.name);
     for idx in range {
         let column = &def.columns[idx];
-        if request
-            .column_name
-            .as_deref()
-            .is_some_and(|wanted| !wanted.eq_ignore_ascii_case(column.name))
-        {
+        if !request.matches_column(column.name) {
             continue;
         }
         let privileges = privilege_checker.for_column(column.name);

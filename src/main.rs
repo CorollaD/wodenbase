@@ -161,8 +161,10 @@ fn run_server(startup: StartupConfig, startup_started: Instant) -> std::io::Resu
             let n = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            n.saturating_mul(4).max(16)
+            wodenbase::util::connection_dispatch::default_worker_count(n)
         });
+    #[cfg(target_os = "linux")]
+    wodenbase::util::system_memory::log_allocator_policy(worker_threads);
     #[cfg(unix)]
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
