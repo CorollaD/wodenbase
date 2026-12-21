@@ -34,6 +34,12 @@ engine initialization, and binary log initialization diagnostics. The default is
 The `engine_init` timing covers database initialization and is distinct from
 the total server startup time. This option does not control runtime query logs.
 
+On Windows, when a MySQL or HTTPS listener uses TLS, a worker initializes
+the TLS provider's secure random source before the server reports readiness.
+This one-time work can overlap storage recovery and replication startup. A failure
+stops startup. Debug logging reports the worker time as `tls_random_init`.
+Each connection still performs its own negotiated handshake.
+
 On Unix, the single-use binlog recovery handoff checks file contents with
 streaming SHA-256 fingerprints as well as file metadata. Same-size writes
 within one filesystem timestamp tick cannot reuse stale validation. These
