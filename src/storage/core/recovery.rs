@@ -277,15 +277,8 @@ fn recover_from_wal_with_options(
     )?;
     let has_index_redo = !index_partitions.is_empty();
     let partition_count = heap_partitions.len();
-    let parallel = recovery_parallel_enabled() && partition_count > 1;
-    let parallelism = if parallel {
-        crate::util::thread_spawn::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(2)
-            .min(partition_count)
-    } else {
-        1
-    };
+    let parallelism = recovery_worker_count(partition_count);
+    let parallel = parallelism > 1;
     if startup_progress_logging_enabled() {
         log_startup_debug(format_args!(
             "wodenbase recovery: starting REDO phase ({} records, {} data files, parallelism={}, index_redo={})",
@@ -381,7 +374,8 @@ fn recover_from_wal_with_options(
     // --- Pass 2: index redo, ordered per file and parallel across files ---
     let mut recovery_log: Option<Arc<crate::wal::LogMutex>> = None;
     if has_index_redo {
-        let index_parallel = recovery_parallel_enabled() && index_partitions.len() > 1;
+        let worker_count = recovery_worker_count(index_partitions.len());
+        let index_parallel = worker_count > 1;
         if !index_parallel {
             let log = Arc::new(parking_lot::Mutex::new(LogManager::open_from_replay(
                 data_dir, &scan,
@@ -417,10 +411,7 @@ fn recover_from_wal_with_options(
             )?));
             shared_log.lock().set_local_recovery(context.is_restore());
             let work = index_partitions.values().collect::<Vec<_>>();
-            let worker_count = crate::util::thread_spawn::available_parallelism()
-                .map(|value| value.get())
-                .unwrap_or(2)
-                .min(work.len());
+
             let next = std::sync::atomic::AtomicUsize::new(0);
             let first_err = std::sync::Mutex::new(None::<QueryError>);
             let redone_total = std::sync::atomic::AtomicUsize::new(0);
@@ -1688,6 +1679,38 @@ fn existing_file_generation_covers_lsn_with_context(
     let mut page = vec![0; PAGE_SIZE];
     file.read_exact(&mut page).map_err(io_err)?;
     Ok(recovery_page_valid(&page) && page_lsn(&page) >= record_lsn)
+}
+
+// Leave half of unowned admission capacity for WAL decoding, coordinator
+// state and index repair. Each worker can own a 16 MiB page cache, a 4 MiB
+// decode pool, a stack and an active decoded record. Recompute between phases.
+fn recovery_workers_for_headroom(partitions: usize, cpus: usize, headroom: usize) -> usize {
+    const WORKER_ENVELOPE: usize = 32 * 1024 * 1024;
+    partitions.min(cpus).min(headroom / 2 / WORKER_ENVELOPE).max(1)
+}
+
+fn recovery_worker_count(partitions: usize) -> usize {
+    if !recovery_parallel_enabled() {
+        return 1;
+    }
+    use crate::engine::executor::mem_budget;
+    let used = mem_budget::controlled_memory_snapshot().0;
+    let headroom = mem_budget::operational_memory_limit_bytes().saturating_sub(used);
+    recovery_workers_for_headroom(
+        partitions,
+        crate::util::thread_spawn::available_parallelism().map(|p| p.get()).unwrap_or(2),
+        headroom,
+    )
+}
+
+#[test]
+fn recovery_parallelism_reserves_progress_headroom() {
+    let mb = 1024 * 1024;
+    assert_eq!(recovery_workers_for_headroom(20, 12, 100 * mb), 1);
+    assert_eq!(recovery_workers_for_headroom(20, 12, 192 * mb), 3);
+    assert_eq!(recovery_workers_for_headroom(2, 12, 1024 * mb), 2);
+    assert_eq!(recovery_workers_for_headroom(20, 4, 1024 * mb), 4);
+    assert_eq!(recovery_workers_for_headroom(20, 12, 0), 1);
 }
 
 /// Whether parallel redo is enabled (`WB_RECOVERY_PARALLEL`, default
