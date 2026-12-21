@@ -5,7 +5,7 @@ This checkout builds wodenbase **1.1.3**. See the
 including query optimization, SQL semantics, online COPY, retrieval and recovery.
 
 The [official 1.1.3 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
-was published on December 21, 2026. Its
+was published on December 21, 2026 from source commit `1ac38410`. Its
 [distribution notes](release-notes-1.1.3.md#validation-and-distribution) describe
 PGO builds, platform validation and download verification.
 Physical compatibility is determined by the format versions below. For a

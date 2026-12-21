@@ -2,7 +2,8 @@
 
 Released on December 21, 2026. See the
 [official release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
-for downloads. The release tag identifies the packaged source revision.
+for downloads. The release tag identifies source commit
+[`1ac38410`](https://github.com/yzsind/wodenbase/commit/1ac384106cc8f1d8ae51b345c2d5c276aefa6d57).
 
 These notes cover changes since [v1.1.2](release-notes-1.1.2.md) through
 mainline commit [`45377630`](https://github.com/yzsind/wodenbase/commit/4537763032fd44464fe9adea914cb7c905d012d8),
@@ -28,38 +29,6 @@ and fixes memory admission and interrupted-restore handling. Review the
 | SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/SHA256SUMS) |
 
 Verify the selected archive against `SHA256SUMS` before extracting it.
-
-## Moving from 1.1.2 to 1.1.3
-
-The [recorded format versions](storage-format-versions.md) are unchanged from
-v1.1.2, including catalog **80**, WAL **45**, backup bundle
-**4** and native replication protocol **5**. No persistent-format conversion
-is introduced by this update.
-
-1. Complete pending DDL and recovery. Take and verify a full backup, keep
-   the original binary, configuration and keys, and rehearse the upgrade
-   on a separate copy before switching writers.
-2. **Review application results and metadata.** Changes below affect ENUM/SET
-   truth values, temporal comparisons, JSON conversions, collations and grouped
-   windows. Check applications that depended on the earlier results.
-   Untyped prepared arithmetic such as `SELECT ? + ?` returns DOUBLE;
-   use explicit integer or decimal casts where exact large sums are required.
-3. **Check memory under representative load.** `memory_limit` continues to
-   cap controlled SQL allocations. It is now evaluated independently from
-   physical headroom, allowing a small quota below the process's runtime
-   baseline when controlled allocations and OS headroom permit it. This does
-   not make the setting a cap on total RSS.
-4. **Plan for online COPY write drains.** Expensive indexes can cause an
-   earlier catch-up pass. The existing final-replay limits and
-   `DRAINING_WRITES` phase still apply, including with `LOCK=NONE`.
-5. Stop the old instance cleanly before switching. Check `SELECT VERSION()`,
-   representative reads and writes, replica progress and backup status.
-   Keep the original instance stopped for rollback and reconcile writes
-   made after cutover before returning to it.
-
-For upgrades from 1.1.1 or earlier, also follow the
-[1.1.2 checklist](release-notes-1.1.2.md#moving-from-111-to-112) and
-[changing versions](changing-versions.md).
 
 ## Query planning and execution
 
@@ -262,15 +231,23 @@ after savepoint rollback, are unchanged.
 
 ## Validation and distribution
 
-GitHub checks for the reviewed mainline commit completed successfully in
-[core CI](https://github.com/yzsind/wodenbase/actions/runs/50645376597),
-[safety tests](https://github.com/yzsind/wodenbase/actions/runs/50645376661)
-and the [cross-platform CLI workflow](https://github.com/yzsind/wodenbase/actions/runs/50645376564).
-These cover the configured test shards, recovery and binary protocol gates,
-MySQL MTR cases, feature builds, ASan fuzzing and Linux/macOS/Windows clients.
-The separately triggered [safety run](https://github.com/yzsind/wodenbase/actions/runs/50683284355)
-also passed the MySQL ROW/FULL receiver regression job, which was skipped by
-the ordinary push run's conditions.
+The release source passed [core CI](https://github.com/yzsind/wodenbase/actions/runs/50717635995),
+[safety tests](https://github.com/yzsind/wodenbase/actions/runs/50717694644),
+[cross-platform CLI checks](https://github.com/yzsind/wodenbase/actions/runs/50717697654) and the
+[Windows PGO package workflow](https://github.com/yzsind/wodenbase/actions/runs/50717632326). The complete nextest run
+passed **14,671 tests** across three shards, with
+3 successful seed preparations and
+0 selected tests skipped. The aggregate coverage audit passed.
+
+All four extracted packages passed version, TLS, SQL type, transaction rollback,
+online index, crash recovery and offline backup checks. Linux x86_64 and ARM64
+also passed ELF ABI inspection and isolated glibc 2.17 runtime checks. ARM64
+execution used QEMU user-mode emulation on the designated x86_64 build server.
+
+Cross-version checks using the published 1.1.2 Linux binary and the packaged
+1.1.3 binary passed crash recovery, backup restore, native replica seed/resume
+and rejection of five incompatible or corrupt format cases. The downloadable
+build information records the exact binaries and validation evidence.
 
 All four platform packages use profile-guided optimization (PGO) for the
 server, CLI, backup launcher and their Rust dependencies. Builds use the
@@ -288,3 +265,35 @@ The build information file records source identity, compiler and PGO settings,
 archive contents and package validation. GitHub and the OSS China acceleration
 links serve identical files. Existing dated performance reports retain their
 original revisions and measurement scope.
+
+## Moving from 1.1.2 to 1.1.3
+
+The [recorded format versions](storage-format-versions.md) are unchanged from
+v1.1.2, including catalog **80**, WAL **45**, backup bundle
+**4** and native replication protocol **5**. No persistent-format conversion
+is introduced by this update.
+
+1. Complete pending DDL and recovery. Take and verify a full backup, keep
+   the original binary, configuration and keys, and rehearse the upgrade
+   on a separate copy before switching writers.
+2. **Review application results and metadata.** The changes described above affect ENUM/SET
+   truth values, temporal comparisons, JSON conversions, collations and grouped
+   windows. Check applications that depended on the earlier results.
+   Untyped prepared arithmetic such as `SELECT ? + ?` returns DOUBLE;
+   use explicit integer or decimal casts where exact large sums are required.
+3. **Check memory under representative load.** `memory_limit` continues to
+   cap controlled SQL allocations. It is now evaluated independently from
+   physical headroom, allowing a small quota below the process's runtime
+   baseline when controlled allocations and OS headroom permit it. This does
+   not make the setting a cap on total RSS.
+4. **Plan for online COPY write drains.** Expensive indexes can cause an
+   earlier catch-up pass. The existing final-replay limits and
+   `DRAINING_WRITES` phase still apply, including with `LOCK=NONE`.
+5. Stop the old instance cleanly before switching. Check `SELECT VERSION()`,
+   representative reads and writes, replica progress and backup status.
+   Keep the original instance stopped for rollback and reconcile writes
+   made after cutover before returning to it.
+
+For upgrades from 1.1.1 or earlier, also follow the
+[1.1.2 checklist](release-notes-1.1.2.md#moving-from-111-to-112) and
+[changing versions](changing-versions.md).
