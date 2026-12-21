@@ -78,6 +78,12 @@ or default correctness runs. `test_lifecycle_audit_1031.py` is a retained standa
 Unix process/protocol integration driver: run it explicitly with `--binary` on a
 disposable local instance. It declares no unittest classes and is excluded from
 `run_script_tests.py`. It remains public to retain those process-boundary checks.
+
+`test_pre_release_audit_202612_protocol.py` and
+`test_release_wal_audit_20261207.py` remain public shared harnesses for maintained
+JSON_UNQUOTE and binlog regressions. Keep these dependencies available in public
+checkouts even though their filenames retain historical audit dates.
+
 Use `test_backup_recovery.py` for backup acceptance and native
 `wodenbase-backup restore` for physical backup and WAL recovery; see the
 [backup and recovery guide](../docs/backup-and-recovery.md).
