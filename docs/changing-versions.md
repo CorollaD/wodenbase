@@ -6,10 +6,8 @@ data directory and backup repository, with native replicas recreated using
 the destination build.
 
 The [1.1.3 upgrade checklist](release-notes-1.1.3.md#moving-from-112-to-113)
-covers the planned mainline integration for the unreleased version. The
-reviewed snapshot retains the persistent formats of 1.1.2, with changes to
-SQL results and metadata, memory admission and online COPY behavior. See the
-release notes for the source scope and integration status.
+covers changes to SQL results and metadata, memory admission and online COPY.
+The recorded persistent formats match 1.1.2.
 
 The [1.1.2 upgrade checklist](release-notes-1.1.2.md#moving-from-111-to-112)
 covers disk reserves, SQL memory limits, online COPY and checks for JSON

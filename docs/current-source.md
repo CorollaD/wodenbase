@@ -1,17 +1,13 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.1.3**, with matching server and CLI package
-versions. The [draft 1.1.3 notes](release-notes-1.1.3.md) describe the planned
-integration of GitHub main through `45377630`; that runtime snapshot is not
-yet merged into this preparation branch. Persistent format versions are
-unchanged from 1.1.2. See the
-[1.1.2 release notes](release-notes-1.1.2.md) for changes since `v1.1.1`,
-including analytical SQL, JSON writes, resource limits and online COPY.
+This checkout builds wodenbase **1.1.3**. See the
+[1.1.3 release notes](release-notes-1.1.3.md) for changes since `v1.1.2`,
+including query optimization, SQL semantics, online COPY, retrieval and recovery.
 
-The [official 1.1.2 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2)
-was published on December 17, 2026 from source commit `0180a1c8`. Its
-[distribution notes](release-notes-1.1.2.md#distribution) describe PGO builds,
-platform validation and download verification.
+The [official 1.1.3 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
+was published on December 21, 2026. Its
+[distribution notes](release-notes-1.1.3.md#validation-and-distribution) describe
+PGO builds, platform validation and download verification.
 Physical compatibility is determined by the format versions below. For a
 downloaded package, use the documentation at its matching Git tag.
 

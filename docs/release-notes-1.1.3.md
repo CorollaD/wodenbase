@@ -1,15 +1,14 @@
 # wodenbase 1.1.3
 
-**Unreleased — release preparation draft.** These notes cover changes since
-[v1.1.2](release-notes-1.1.2.md) through GitHub main commit
-[`45377630`](https://github.com/yzsind/wodenbase/commit/4537763032fd44464fe9adea914cb7c905d012d8),
-merged on December 20, 2026. The MySQL compatibility baseline remains **8.0.46**.
-See the [source comparison](https://github.com/yzsind/wodenbase/compare/v1.1.2...4537763032fd44464fe9adea914cb7c905d012d8).
+Released on December 21, 2026. See the
+[official release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
+for downloads. The release tag identifies the packaged source revision.
 
-The release preparation branch has the 1.1.3 version updates; integration of
-the mainline snapshot described below is still pending. These notes describe
-the planned release scope, not a published binary or the runtime behavior of
-the preparation branch before that integration.
+These notes cover changes since [v1.1.2](release-notes-1.1.2.md) through
+mainline commit [`45377630`](https://github.com/yzsind/wodenbase/commit/4537763032fd44464fe9adea914cb7c905d012d8),
+plus the 1.1.3 version and release documentation updates. The MySQL
+compatibility baseline remains **8.0.46**. See the
+[source comparison](https://github.com/yzsind/wodenbase/compare/v1.1.2...v1.1.3).
 
 This update improves selective joins, correlated subqueries, DISTINCT counts
 and online table rebuilds. It also corrects SQL type and collation handling,
@@ -19,16 +18,21 @@ and fixes memory admission and interrupted-restore handling. Review the
 
 ## Downloads
 
-The latest published packages remain
-[wodenbase 1.1.2](release-notes-1.1.2.md#downloads), including the server,
-CLI, backup launcher and platform installation scripts. Download URLs,
-checksums and platform validation for 1.1.3 will be added when its packages
-are published.
+| Platform | GitHub | China download acceleration |
+| --- | --- | --- |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/SHA256SUMS) |
+
+Verify the selected archive against `SHA256SUMS` before extracting it.
 
 ## Moving from 1.1.2 to 1.1.3
 
-The reviewed mainline changes leave the [recorded format versions](storage-format-versions.md)
-unchanged from v1.1.2, including catalog **80**, WAL **45**, backup bundle
+The [recorded format versions](storage-format-versions.md) are unchanged from
+v1.1.2, including catalog **80**, WAL **45**, backup bundle
 **4** and native replication protocol **5**. No persistent-format conversion
 is introduced by this update.
 
@@ -268,7 +272,19 @@ The separately triggered [safety run](https://github.com/yzsind/wodenbase/action
 also passed the MySQL ROW/FULL receiver regression job, which was skipped by
 the ordinary push run's conditions.
 
-These are upstream checks for the identified source snapshot. Final 1.1.3
-package builds, platform validation, build information and checksums remain
-part of release preparation. Existing dated performance reports and published
-1.1.2 package URLs retain their original scope.
+All four platform packages use profile-guided optimization (PGO) for the
+server, CLI, backup launcher and their Rust dependencies. Builds use the
+pinned Rust 1.95.0 toolchain and the existing release profile, with isolated
+training on a general SQL application workload.
+
+Each archive contains one top-level directory with the server, CLI, backup
+launcher, runtime README and license materials. Linux archives include the
+systemd installer; Windows includes the native service installer. Linux
+x86_64 and ARM64 packages are built on the designated Ubuntu x86_64 test
+server for glibc 2.17 or newer. ARM64 runtime checks use user-mode emulation.
+macOS ARM64 and Windows x64 packages are built and checked on native platforms.
+
+The build information file records source identity, compiler and PGO settings,
+archive contents and package validation. GitHub and the OSS China acceleration
+links serve identical files. Existing dated performance reports retain their
+original revisions and measurement scope.

@@ -6,7 +6,7 @@ classic protocol. The client is an independent crate and does not link the serve
 engine. Packages built from this checkout include it alongside the server and
 the backup tool.
 
-The [1.1.2 release packages](release-notes-1.1.2.md#downloads) include a
+The [1.1.3 release packages](release-notes-1.1.3.md#downloads) include a
 PGO-built client for each published platform. Extract the archive and run
 `./wodenbase-cli` on macOS/Linux or `wodenbase-cli.exe` on Windows.
 
