@@ -314,6 +314,38 @@ impl QuantArena {
     }
 }
 
+/// Online two-region statistics expose local variation hidden by distant
+/// clusters. Storage is bounded by dimension, independent of row count.
+#[derive(Clone, Copy, Debug, Default)]
+struct AxisRegion {
+    count: usize,
+    mean: f64,
+    deviation: f64,
+}
+impl AxisRegion {
+    fn observe(&mut self, value: f64) {
+        self.count += 1;
+        let delta = value - self.mean;
+        self.mean += delta / self.count as f64;
+        self.deviation += delta * (value - self.mean);
+    }
+    fn merge(&mut self, other: Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other;
+            return;
+        }
+        let total = (self.count + other.count) as f64;
+        let delta = other.mean - self.mean;
+        self.deviation +=
+            other.deviation + delta * delta * (self.count as f64 * other.count as f64 / total);
+        self.mean += delta * other.count as f64 / total;
+        self.count += other.count;
+    }
+}
+
 /// First-pass statistics for the memory-bounded paged-HNSW cold builder.
 #[derive(Clone, Debug)]
 pub(crate) struct CompactHnswStats {
@@ -324,6 +356,7 @@ pub(crate) struct CompactHnswStats {
     vmax: f32,
     means: Vec<f64>,
     deviations: Vec<f64>,
+    regions: Vec<[AxisRegion; 2]>,
     /// Per-dimension coded-space extremes, for the per-dimension navigation
     /// code. Unlike `valid`, `ranged` holds for every metric.
     lows: Vec<f32>,
@@ -361,6 +394,7 @@ impl CompactHnswStats {
             vmax: f32::NEG_INFINITY,
             means: Vec::new(),
             deviations: Vec::new(),
+            regions: Vec::new(),
             lows: Vec::new(),
             highs: Vec::new(),
             valid: metric != Metric::Dot,
@@ -377,6 +411,7 @@ impl CompactHnswStats {
             self.dim = vector.len();
             self.means.resize(self.dim, 0.0);
             self.deviations.resize(self.dim, 0.0);
+            self.regions.resize(self.dim, [AxisRegion::default(); 2]);
             self.lows.resize(self.dim, f32::INFINITY);
             self.highs.resize(self.dim, f32::NEG_INFINITY);
         } else if self.dim != vector.len() {
@@ -392,12 +427,13 @@ impl CompactHnswStats {
         self.degenerate_cosine |= !norm.is_normal();
         let inv_norm = if norm > 0.0 { norm.recip() } else { 1.0 };
         let inv_rows = ((self.rows + 1) as f64).recip();
-        for ((((&x, mean), deviation), low), high) in vector
+        for (((((&x, mean), deviation), low), high), regions) in vector
             .iter()
             .zip(self.means.iter_mut())
             .zip(self.deviations.iter_mut())
             .zip(self.lows.iter_mut())
             .zip(self.highs.iter_mut())
+            .zip(self.regions.iter_mut())
         {
             let x = (x as f64 * inv_norm) as f32;
             if !x.is_finite() {
@@ -412,6 +448,16 @@ impl CompactHnswStats {
             let delta = x as f64 - *mean;
             *mean += delta * inv_rows;
             *deviation += delta * (x as f64 - *mean);
+            let region = if regions[0].count == 0 {
+                0
+            } else if regions[1].count == 0 {
+                usize::from(f64::from(x) != regions[0].mean)
+            } else {
+                usize::from(
+                    (f64::from(x) - regions[1].mean).abs() < (f64::from(x) - regions[0].mean).abs(),
+                )
+            };
+            regions[region].observe(f64::from(x));
         }
         self.rows += 1;
     }
@@ -453,6 +499,33 @@ impl CompactHnswStats {
             let delta = other.means[i] - self.means[i];
             self.means[i] += delta * (b / total);
             self.deviations[i] += other.deviations[i] + delta * delta * (a * b / total);
+            let mut regions = [
+                self.regions[i][0],
+                self.regions[i][1],
+                other.regions[i][0],
+                other.regions[i][1],
+            ];
+            for remaining in (3..=4).rev() {
+                let mut pair = (0, 1);
+                let mut closest = f64::INFINITY;
+                for left in 0..remaining {
+                    for right in left + 1..remaining {
+                        let distance = if regions[left].count == 0 || regions[right].count == 0 {
+                            -1.0
+                        } else {
+                            (regions[left].mean - regions[right].mean).abs()
+                        };
+                        if distance < closest {
+                            closest = distance;
+                            pair = (left, right);
+                        }
+                    }
+                }
+                let source = regions[pair.1];
+                regions[pair.0].merge(source);
+                regions[pair.1] = regions[remaining - 1];
+            }
+            self.regions[i] = [regions[0], regions[1]];
         }
         self.rows += other.rows;
     }
@@ -481,6 +554,17 @@ impl CompactHnswStats {
                     // axis. Outliers and mixed units otherwise erase neighborhoods.
                     (self.vmax as f64 - self.vmin as f64) / 254.0
                         <= (variance / self.rows as f64).sqrt() * 0.125
+                })
+            && self
+                .regions
+                .iter()
+                .flatten()
+                .filter(|region| region.count >= 8 && region.deviation > 0.0)
+                .all(|region| {
+                    // Between-cluster distance cannot justify erasing the
+                    // variation within either populated region.
+                    (self.vmax as f64 - self.vmin as f64) / 254.0
+                        <= (region.deviation / region.count as f64).sqrt() * 0.125
                 })
     }
 
@@ -516,8 +600,26 @@ impl CompactHnswStats {
         for i in 0..self.dim {
             let sigma = (self.deviations[i].max(0.0) / rows).sqrt();
             let spread = NAV_CODE_CLIP_SIGMA * sigma;
-            let lo = f64::from(self.lows[i]).max(self.means[i] - spread);
-            let hi = f64::from(self.highs[i]).min(self.means[i] + spread);
+            let mut lo = f64::from(self.lows[i]).max(self.means[i] - spread);
+            let mut hi = f64::from(self.highs[i]).min(self.means[i] + spread);
+            let step = (hi - lo).abs() / 255.0;
+            if let Some(region) = self.regions[i]
+                .iter()
+                .filter(|region| region.count >= 8 && region.deviation > 0.0)
+                .filter(|region| step > (region.deviation / region.count as f64).sqrt() * 0.125)
+                .min_by(|left, right| {
+                    (left.deviation / left.count as f64)
+                        .total_cmp(&(right.deviation / right.count as f64))
+                })
+            {
+                // Resolve the narrow populated region instead of widening its
+                // codes for distant clusters/outliers. Clipped rows retain
+                // their exact residual and use the existing exact lane.
+                let local_spread =
+                    NAV_CODE_CLIP_SIGMA * (region.deviation / region.count as f64).sqrt();
+                lo = f64::from(self.lows[i]).max(region.mean - local_spread);
+                hi = f64::from(self.highs[i]).min(region.mean + local_spread);
+            }
             low.push(lo.min(hi));
             high.push(hi.max(lo));
         }
@@ -571,6 +673,10 @@ impl CompactHnswStats {
             .saturating_add(topology)
             .saturating_add(scratch)
             .saturating_add(2 * 1024 * 1024)
+            .saturating_add(
+                self.dim
+                    .saturating_mul(std::mem::size_of::<[AxisRegion; 2]>()),
+            )
     }
 }
 
@@ -4561,6 +4667,49 @@ use crc32fast::hash as crc32;
 #[allow(unused_must_use)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_audit_sq8_preserves_variation_within_distant_clusters() {
+        for interleaved in [false, true] {
+            let mut serial = CompactHnswStats::new(Metric::L2);
+            let mut parts = (0..8)
+                .map(|_| CompactHnswStats::new(Metric::L2))
+                .collect::<Vec<_>>();
+            for row in 0..12000 {
+                let id = if interleaved { row * 7919 % 12000 } else { row };
+                let vector = (0..16)
+                    .map(|axis| {
+                        let local = ((id * (axis * 2 + 3) + axis * axis) % 997) as f32 / 997.0;
+                        if id < 6000 {
+                            local * 2.0 - 1.0
+                        } else {
+                            1000.5 + local
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                serial.observe(&vector);
+                parts[row / 1500].observe(&vector);
+            }
+            assert!(serial.quantization_params().is_none());
+            let codec = serial.navigation_codec().unwrap();
+            let mut record = vec![0; codec.record_len()];
+            let needs_exact = |point: &[f32], record: &mut [u8]| {
+                !codec.encode(point, record)
+                    || ScanCodec::record_residual(record) > codec.exact_residual_limit()
+            };
+            assert!(
+                needs_exact(&vec![0.0; 16], &mut record)
+                    || needs_exact(&vec![1001.0; 16], &mut record)
+            );
+            let mut merged = CompactHnswStats::new(Metric::L2);
+            for part in parts {
+                merged.merge(part);
+            }
+            assert!(merged.quantization_params().is_none());
+            assert!(merged.navigation_codec().is_some());
+            assert_eq!(merged.rows(), serial.rows());
+        }
+    }
 
     #[test]
     fn compact_stats_merge_matches_serial_observation() {

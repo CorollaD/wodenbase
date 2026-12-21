@@ -1,23 +1,15 @@
 //! IN/EXISTS lifting and semi/anti join eligibility.
 use super::*;
 
+mod lift;
+
 // ============================================================
 // Phase B #B1: IN/EXISTS/NOT EXISTS → Semi/Anti join rewrite
 //
-// Removes the per-outer-row subquery evaluation by lifting an
-// uncorrelated `IN (SELECT y FROM t WHERE pred)` (or EXISTS variant)
-// into an additional `Join { table: t, join_type: Semi }` against
-// the outer SELECT. The join condition for IN is `outer = t.y`;
-// for EXISTS we synthesize a trivially-true condition (the subquery
-// already proves "any row exists in t after pred").
-//
-// Conservative gates ensure correctness without column-nullability
-// info or correlation-handling: only "simple" subqueries (single
-// FROM table, no joins/aggregates/group/having/order/limit/distinct/
-// derived) and only when the subquery doesn't reference outer
-// columns. NOT IN is intentionally skipped — its NULL semantics
-// require either nullability metadata or a NULL-aware Anti probe,
-// neither of which we wire up in this phase.
+// Lift eligible correlation predicates into the join condition. A simple
+// EXISTS can use its source directly; multi-table bodies need a distinct
+// correlation key set. NOT IN has its own nullability checks in the
+// decorrelation pass.
 // ============================================================
 
 pub(super) fn rewrite_subqueries_to_semi_anti(db: &Database, select: &mut Select) {
@@ -55,7 +47,15 @@ pub(super) fn rewrite_subqueries_to_semi_anti(db: &Database, select: &mut Select
     let sibling_conjuncts = conjuncts.clone();
     let mut keep: Vec<Expr> = Vec::new();
     let mut subquery_extra_conjuncts: Vec<Expr> = Vec::new();
+    // A new lift must not change the number of evaluations of a volatile
+    // sibling. Keep unrelated membership/lookup strategies unchanged.
+    let volatile_sibling =
+        conjuncts.len() > 1 && conjuncts.iter().any(expr_has_volatile_evaluation);
     for conj in conjuncts {
+        if volatile_sibling && lift::contains_shadowed_exists(select, &conj) {
+            keep.push(conj);
+            continue;
+        }
         match try_rewrite_subquery_predicate(
             db,
             select,
@@ -637,10 +637,9 @@ fn build_exists_semi_join(
     if !subquery_is_simple_for_semi(subquery) {
         return None;
     }
+    let body = lift::exists_body(db, outer, subquery)?;
+    let subquery = body.as_ref();
     let sub_table = subquery.from.first()?.clone();
-    if outer_uses_table(outer, &sub_table.name, sub_table.alias.as_deref()) {
-        return None;
-    }
     // The subquery's WHERE becomes the join condition. A bare inner-column
     // identifier resolves to the inner table in the subquery scope, but once
     // the inner table is lifted next to the outer it becomes ambiguous when the
@@ -960,18 +959,10 @@ fn exists_subquery_to_keyset_branch(
     {
         return None;
     }
+    let body = lift::exists_body(db, outer, subquery)?;
+    let subquery = body.as_ref();
     let outer_scope = crate::planner_decorrelate::select_scope(db, outer);
     let inner_scope = crate::planner_decorrelate::select_scope(db, subquery);
-
-    let body_tables = subquery
-        .from
-        .iter()
-        .chain(subquery.joins.iter().map(|j| &j.table));
-    for t in body_tables {
-        if outer_uses_table(outer, &t.name, t.alias.as_deref()) {
-            return None;
-        }
-    }
     for j in &subquery.joins {
         if !matches!(j.join_type, JoinType::Inner | JoinType::Cross) {
             return None;
@@ -1031,7 +1022,7 @@ fn exists_subquery_to_keyset_branch(
         return None;
     }
 
-    let mut inner_select = subquery.clone();
+    let mut inner_select = body.into_owned();
     inner_select.selection = combine_conjuncts(residue);
     inner_select.for_update = false;
     inner_select.lock_clause = None;

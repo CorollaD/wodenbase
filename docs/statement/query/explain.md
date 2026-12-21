@@ -25,7 +25,9 @@ Shows the physical plan of a SELECT or DML statement, or previews the execution 
   average time to the first result and to completion per loop, `rows` is the average output
   row count per loop, and `loops` is the real number of opens. Nodes never opened show
   `never executed`; nodes fused by the compiled executor show `included in operator #N`
-  and do not duplicate parent-node statistics.
+  and do not duplicate parent-node statistics. TREE keeps a projection visible
+  when it owns the measurements of a fused lookup so the plan still reports
+  elapsed time, output rows and loops.
 - The external-memory sort nodes of set operations additionally show `peak_mem`, `spill_bytes`,
   `spill_partitions`, `spill_file_opens`, `spill_repartitions`,
   `spill_max_depth`, and `spill_passes`. A derived set operation inside WITH/CTE shows

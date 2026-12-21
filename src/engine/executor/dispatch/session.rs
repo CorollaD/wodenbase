@@ -453,7 +453,10 @@ fn execute_set_statement_validated(
                 }
                 _ => None,
             };
-            session.set_user_variable_with_precision(&name, value, fsp)?;
+            let collation = matches!(value, Value::String(_) | Value::SmallString(_))
+                .then(|| crate::engine::expr::expression_metadata_collation_id(&assignment.value))
+                .flatten();
+            session.set_user_variable_with_metadata(&name, value, fsp, collation)?;
             continue;
         }
 

@@ -189,6 +189,51 @@ pub(super) struct DirectoryOperation {
     keep_payload: bool,
 }
 impl DirectoryOperation {
+    pub(super) fn validate_database_startup(path: &Path) -> Result<(), QueryError> {
+        // Resolve existing ancestors, including symlink aliases, without
+        // creating the restore destination. Normal database opens also accept
+        // relative paths; workspace ownership always uses canonical paths.
+        let absolute =
+            std::path::absolute(path).map_err(|e| io_err("resolve data directory", e))?;
+        let mut ancestor = absolute.as_path();
+        while !ancestor
+            .try_exists()
+            .map_err(|e| io_err("inspect data directory", e))?
+        {
+            ancestor = ancestor
+                .parent()
+                .ok_or_else(|| backup_err("data directory has no existing ancestor"))?;
+        }
+        let destination = fs::canonicalize(ancestor)
+            .map_err(|e| io_err("resolve data directory ancestor", e))?
+            .join(absolute.strip_prefix(ancestor).unwrap());
+        let state = Self::inspect(&destination, "restore-work")?;
+        match state["workspace"].as_str() {
+            Some("ACTIVE") => Err(backup_err(format!(
+                "restore operation is active for {}; wait for it to finish before starting the server",
+                destination.display()
+            ))),
+            Some("INTERRUPTED_PRIVATE") => {
+                // A crash after atomic image publication can leave private
+                // payload behind. Admit only the completed installed image,
+                // whose metadata is validated by the normal image open path.
+                let installed = crate::storage::image::inspect(&destination)?
+                    .is_some_and(|image| {
+                        image.kind == crate::storage::image::ImageKind::RestoredImage
+                            && image.state != crate::storage::image::State::Preparing
+                    });
+                if installed {
+                    return Ok(());
+                }
+                Err(backup_err(format!(
+                    "interrupted restore operation for {}; resume the original restore with --resume, or inspect and explicitly clean its restore-work operation before using this data directory",
+                    destination.display()
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn prefix(destination: &Path, kind: &str) -> String {
         format!(
             ".wodenbase-{kind}-{}",
@@ -229,7 +274,6 @@ impl DirectoryOperation {
         }
         let mut guard = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
             .open(&path)
             .map_err(|e| io_err("inspect workspace guard", e))?;
         match guard.try_lock() {

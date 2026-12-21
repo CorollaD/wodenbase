@@ -1620,6 +1620,7 @@ struct IntegerMembership {
 }
 
 struct InSubqueryValueSet {
+    year_text: bool,
     integers: Option<IntegerMembership>,
     has_null: bool,
     keys: hashbrown::HashSet<ValueKey, ahash::RandomState>,
@@ -2358,6 +2359,17 @@ fn with_outer_bind_collection<R>(f: impl FnOnce() -> R) -> (R, Vec<ValueKey>) {
     (r, bound)
 }
 
+// YEAR and text *columns* compare in the DOUBLE domain, as in the
+// semi-join key normalization. Keep literal YEAR comparisons separate:
+// those apply the historical two-digit year mapping.
+fn year_text_pair(left: ColumnType, right: ColumnType) -> bool {
+    matches!(
+        (left, right),
+        (ColumnType::Year, ColumnType::VarString | ColumnType::Blob)
+            | (ColumnType::VarString | ColumnType::Blob, ColumnType::Year)
+    )
+}
+
 /// Three-valued-logic evaluation of `value [NOT] IN (subquery)` over the
 /// materialized result-set keys (issue #69). `values` is the subquery's
 /// first-column key set, which includes `ValueKey::Null` for any NULL rows
@@ -2378,6 +2390,12 @@ fn in_subquery_result_3vl(
         && values.numeric_domain)
         .then(|| crate::engine::expr::coerce_hex_bytes_to_uint(value.clone()));
     let value = numeric_probe.as_ref().unwrap_or(value);
+    let year_probe = if values.year_text && !matches!(value, Value::Null) {
+        Some(Value::Double(crate::engine::expr::numeric(value)?))
+    } else {
+        None
+    };
+    let value = year_probe.as_ref().unwrap_or(value);
     let value_is_null = matches!(value, Value::Null);
     let set_has_null = values.has_null;
     let had_rows = values
@@ -2662,9 +2680,13 @@ fn eval_plan_expr_with_db_inner(
             let mut construction = ScopedCharge::tracked();
             let count = result.rows.len();
             construction.add_force(count.saturating_mul(std::mem::size_of::<Value>()))?;
+            let year_text = year_text_pair(left_type.column_type(), result.columns[0].column_type);
             let mut raw = Vec::with_capacity(count);
             for row in result.rows {
-                if let Some(value) = row.into_iter().next() {
+                if let Some(mut value) = row.into_iter().next() {
+                    if year_text && !matches!(value, Value::Null) {
+                        value = Value::Double(crate::engine::expr::numeric(&value)?);
+                    }
                     construction.add_force(value.allocated_bytes())?;
                     raw.push(value);
                 }
@@ -2717,6 +2739,7 @@ fn eval_plan_expr_with_db_inner(
                 }
             }
             let values = InSubqueryValueSet {
+                year_text,
                 integers,
                 has_null,
                 keys,
@@ -5896,11 +5919,23 @@ pub(super) fn resolve_batch_constant_scalar_subqueries(
                     *fully_resolved = false;
                     return Ok(());
                 }
+                // Materialization must not turn the subquery column into a
+                // list of literal years (or two-digit year strings).
+                let year_text = matches!(
+                    result.columns[0].column_type,
+                    ColumnType::Year | ColumnType::VarString | ColumnType::Blob
+                ) && year_text_pair(
+                    super::plan::plan_bound_expr_type(tested_expr, outer_template).column_type(),
+                    result.columns[0].column_type,
+                );
                 let mut list = Vec::with_capacity(result.rows.len());
                 for row in result.rows {
-                    let Some(value) = row.into_iter().next() else {
+                    let Some(mut value) = row.into_iter().next() else {
                         return Err(crate::engine::expr::operand_columns_error(1));
                     };
+                    if year_text && !matches!(value, Value::Null) {
+                        value = Value::Double(crate::engine::expr::numeric(&value)?);
+                    }
                     list.push(Expr::BoundValue(value));
                 }
                 // Account for both the retained AST constants and the
@@ -5915,6 +5950,18 @@ pub(super) fn resolve_batch_constant_scalar_subqueries(
                     .saturating_add(payload_bytes);
                 let tested =
                     std::mem::replace(tested_expr, Box::new(Expr::BoundValue(Value::Null)));
+                let tested = if year_text {
+                    Box::new(Expr::Function {
+                        name: "CAST".into(),
+                        args: vec![
+                            *tested,
+                            Expr::Literal(crate::parser::Literal::String("DOUBLE".into())),
+                        ],
+                        distinct: false,
+                    })
+                } else {
+                    tested
+                };
                 *expr = Expr::InList {
                     expr: tested,
                     list,

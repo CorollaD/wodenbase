@@ -425,3 +425,92 @@ fn scalar_aggregate_sharing_rejects_correlations_diagnostics_and_index_paths() {
         assert_eq!(SHARED_DERIVED_AGGREGATE_HITS.load(Relaxed),before,"{sql}");
     }
 }
+
+#[test]
+fn derived_join_key_estimates_cover_all_parts_and_keep_duplicate_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events (k INT, seq INT, v INT, UNIQUE KEY uq(k,seq))",
+        "INSERT INTO events SELECT n DIV 4, n % 4, n FROM generate_series(0,3999) gs(n)",
+        "INSERT INTO events VALUES (NULL,1,3),(NULL,1,7),(1,NULL,2),(1,NULL,5)",
+        "ANALYZE TABLE events",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let run = |sql: &str| rows_of(engine.execute(sql).unwrap().materialize().unwrap());
+    let estimate = |sql: &str| {
+        let plan = run(&format!("EXPLAIN FORMAT=TREE {sql}"))[0][0].to_display_string();
+        let join = plan
+            .lines()
+            .find(|l| l.contains(" join "))
+            .unwrap_or_else(|| panic!("{plan}"));
+        join.split("rows=")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let grouped = "SELECT a.v FROM (SELECT * FROM events) a JOIN
+        (SELECT k AS g, MAX(seq) AS s FROM events GROUP BY k) b ON a.k=b.g";
+    assert_eq!(run(grouped).len(), 4002);
+    assert!(
+        estimate(grouped) <= 4004,
+        "grouped input must not multiply the other input"
+    );
+    let full = "SELECT a.v FROM (SELECT k,MOD(v,4) AS step,v FROM events) a JOIN
+        (SELECT seq AS n, k AS g FROM events) b ON a.k=b.g AND a.step=b.n";
+    assert_eq!(run(full).len(), 4002);
+    assert!(
+        estimate(full) <= 4004,
+        "a projected unique tuple cannot multiply matches"
+    );
+    let partial = full.replace(" AND a.step=b.n", "");
+    assert_eq!(run(&partial).len(), 16020);
+    assert!(estimate(&partial) > 4004);
+}
+
+#[test]
+fn wide_scan_mixed_predicate_skips_false_prefix_before_scalar_evaluation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let run = |sql: &str| rows_of(engine.execute(sql).unwrap().materialize().unwrap());
+    engine.execute("CREATE TABLE readings (k INT, tag VARCHAR(10), d DATETIME, a INT,b INT,c INT,e INT,f INT,g INT,h INT,i INT,j INT,l INT)").unwrap();
+    engine.execute("INSERT INTO readings(k,tag,d,a) SELECT n, IF(n%100=0,'Hit','skip'), '2025-01-02',n FROM generate_series(1,4000) gs(n)").unwrap();
+    engine
+        .execute("INSERT INTO readings(k,tag,d) VALUES (4001,NULL,NULL),(4002,'hit',NULL)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE readings").unwrap();
+    let sql =
+        "SELECT * FROM readings WHERE !ISNULL(k) AND tag='hit' AND DATEDIFF(NOW(),d) IS NOT NULL";
+    let rows = run(sql);
+    assert_eq!(rows.len(), 40);
+    assert!(rows.iter().all(|r| r[0] == r[3] && r.len() == 13));
+    let plan = run(&format!("EXPLAIN ANALYZE {sql}"))[0][0].to_display_string();
+    let fallback: usize = plan
+        .split("fallback_expression_rows=")
+        .nth(1)
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok())
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!((40..400).contains(&fallback), "{plan}");
+
+    // UNKNOWN still evaluates the next term. A later cheap test must
+    // never suppress diagnostics from an earlier scalar expression.
+    for (predicate, expected) in [
+        ("tag='hit' AND 1/(k-4001)>0", 0),
+        ("1/(k-1)>0 AND tag='hit'", 40),
+    ] {
+        let mut session = SessionContext::default();
+        let mut read =
+            |q: &str| support::result_rows(engine.execute_with_session(&mut session, q).unwrap());
+        let q =
+            format!("SELECT * FROM readings WHERE {predicate} AND DATEDIFF(NOW(),d) IS NOT NULL");
+        assert_eq!(read(&q).len(), expected);
+        let warnings = read("SHOW WARNINGS");
+        assert_eq!(warnings.len(), 1, "{q}");
+        assert_eq!(warnings[0][1].to_display_string(), "1365");
+    }
+}

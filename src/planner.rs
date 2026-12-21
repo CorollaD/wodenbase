@@ -31,7 +31,8 @@ pub use explain_fmt::{explain_result_columns, explain_rows, explain_rows_to_valu
 mod estimate;
 use estimate::*;
 pub(crate) use estimate::{
-    estimate_equijoin_rows, estimate_filter_rows, estimate_group_by_rows_for_plan,
+    derived_join_keys, estimate_equijoin_rows, estimate_filter_rows,
+    estimate_group_by_rows_for_plan,
 };
 #[cfg(test)]
 mod expr_visit_tests;
@@ -4693,6 +4694,63 @@ fn canonical_scope_expr(expr: &Expr, scope: &ColumnScope<'_>) -> Expr {
     canonical
 }
 
+/// Window keys are materialized after grouping. Use the same scoped
+/// identifier comparison as GROUPING and ORDER BY so a qualified reference
+/// can reuse an unqualified group key only when it binds to the same source.
+pub(crate) fn bind_window_group_keys(
+    db: &Database,
+    select: &Select,
+    windows: &mut [(String, Expr)],
+) -> Result<(), QueryError> {
+    let complex = |key: &Expr| {
+        !matches!(
+            key,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Literal(_)
+        )
+    };
+    if !select.group_by.iter().any(complex) {
+        return Ok(());
+    }
+    let mut bindings = None;
+    for (_, window) in windows {
+        let Expr::WindowFunction { spec, .. } = window else {
+            continue;
+        };
+        let crate::parser::WindowSpec {
+            partition_by,
+            order_by,
+            ..
+        } = spec.as_mut();
+        for key in partition_by
+            .iter_mut()
+            .chain(order_by.iter_mut().map(|o| &mut o.expr))
+        {
+            if !complex(key) || select.group_by.contains(key) {
+                continue;
+            }
+            if bindings.is_none() {
+                let scope = build_column_scope(db, select, None)?;
+                let groups: Vec<_> = select
+                    .group_by
+                    .iter()
+                    .filter(|key| complex(key))
+                    .map(|key| (key, canonical_scope_expr(key, &scope)))
+                    .collect();
+                bindings = Some((scope, groups));
+            }
+            let (scope, groups) = bindings.as_ref().expect("initialized above");
+            let canonical = canonical_scope_expr(key, scope);
+            if let Some((group, _)) = groups
+                .iter()
+                .find(|(_, bound)| expr_semantically_eq(&canonical, bound))
+            {
+                *key = (*group).clone();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_select_column_references(
     db: &Database,
     select: &Select,
@@ -7506,6 +7564,97 @@ fn try_plan_ordered_limit_join(
     Ok(best)
 }
 
+/// Moving a predicate across a join can change how often it runs. Keep
+/// arithmetic, casts and comparisons requiring implicit conversion in place
+/// even if deterministic, since they may raise errors or warnings.
+fn predicate_safe_to_reorder(
+    expr: &Expr,
+    column: &impl Fn(Option<&str>, &str) -> Option<ColumnType>,
+) -> bool {
+    use ColumnType::*;
+    let domain = |arg: &Expr| {
+        let ty = match arg {
+            Expr::Identifier(name) => column(None, name)?,
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                column(Some(&parts[0]), &parts[1])?
+            }
+            Expr::Literal(Literal::Int(_) | Literal::UInt(_) | Literal::Bool(_))
+            | Expr::BoundValue(Value::Int(_) | Value::UInt(_)) => LongLong,
+            Expr::Literal(Literal::String(_))
+            | Expr::BoundValue(Value::String(_) | Value::SmallString(_)) => VarString,
+            _ => return None,
+        };
+        match ty {
+            Tiny | Short | MediumInt | Long | LongLong => Some(LongLong),
+            VarString
+            | Blob
+            | Decimal { .. }
+            | Float
+            | Double
+            | Date
+            | DateTime
+            | Time
+            | Timestamp => Some(ty),
+            _ => None,
+        }
+    };
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Binary {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        }
+        | Expr::Unary {
+            op: UnaryOp::Not, ..
+        } => Ok(true),
+        Expr::Binary { op, left, right }
+            if crate::parser::boolean::is_comparison!(op)
+                && domain(left).is_some_and(|l| Some(l) == domain(right)) =>
+        {
+            Ok(false)
+        }
+        // WHERE on a NOT NULL DATE/DATETIME can match a zero date.
+        // The same IS NULL in a lifted ON clause has ordinary NULL semantics.
+        Expr::IsNull(value) if domain(value).is_some_and(|ty| !matches!(ty, Date | DateTime)) => {
+            Ok(false)
+        }
+        Expr::IsNotNull(value) if matches!(value.as_ref(), Expr::CompoundIdentifier(_)) => {
+            Ok(false)
+        }
+        _ => Err(()),
+    })
+    .is_ok()
+}
+
+fn wildcard_join_predicates_safe(select: &Select, tables: &[PlanTable]) -> bool {
+    let column_type = |qualifier: Option<&str>, name: &str| {
+        let mut owners = tables.iter().filter_map(|table| {
+            if qualifier
+                .is_some_and(|q| !matches_table(q, &table.schema.name, table.alias.as_deref()))
+            {
+                return None;
+            }
+            table.schema.live_column(name)
+        });
+        let column = owners.next()?;
+        owners
+            .next()
+            .is_none()
+            .then(|| column.data_type.column_type())
+    };
+    // Check the original predicates, including conditions already pushed to
+    // scans. A different driving side can skip a scan or probe it repeatedly.
+    select
+        .selection
+        .iter()
+        .chain(
+            select
+                .joins
+                .iter()
+                .filter_map(|join| join.condition.as_ref()),
+        )
+        .all(|expr| predicate_safe_to_reorder(expr, &column_type))
+}
+
 /// (A LEFT/SEMI/ANTI B) INNER C = (A INNER C) LEFT/SEMI/ANTI B
 /// when C's conditions never reference B. Enumerate the preserved-side inner
 /// island as an additional costed candidate, retaining the original plan too.
@@ -7525,7 +7674,6 @@ fn try_plan_preserved_join_island(
         )
         || select.for_update
         || select.lock_clause.is_some()
-        || select_has_wildcard_projection(select)
         || first.lateral
         || first.natural
         || !first.using_columns.is_empty()
@@ -7537,6 +7685,27 @@ fn try_plan_preserved_join_island(
         })
     {
         return None;
+    }
+    // finish_plan freezes both * and alias.* in the original SQL scope.
+    // Only reorder physical inputs, leaving projection order and visibility
+    // untouched. Preserve the existing eligibility of explicit projections.
+    let wildcard = select_has_wildcard_projection(select);
+    if wildcard {
+        // For small drivers the extra planning and lookup setup can cost
+        // more than scanning the preserved input, especially on a cache hit.
+        const MIN_DRIVER_ROWS: f64 = 4096.0;
+        if estimated_rows(&scans[0]) < MIN_DRIVER_ROWS {
+            return None;
+        }
+        // An empty materialized inner input already lets the hash join skip
+        // its probe. Avoid enumerating a second plan for that case. A zero
+        // estimate only affects cost search, never the result or scan itself.
+        if scans.iter().skip(2).any(|scan| {
+            matches!(scan, PhysicalPlan::CteScan { estimated_rows, .. } if *estimated_rows == 0.0)
+        }) || !wildcard_join_predicates_safe(select, tables)
+        {
+            return None;
+        }
     }
     let unsafe_expr =
         |expr: &Expr| sip_expr_has_subquery(expr) || expr_has_volatile_evaluation(expr);
@@ -7596,6 +7765,15 @@ fn try_plan_preserved_join_island(
         .map(|(_, scan)| scan.clone())
         .collect();
     let island = plan_inner_join_island(ctx, island_scans, predicates, select);
+    // Wildcards keep full rows live. Index probes that fetch a substantial
+    // fraction of the driver can lose to a vector scan even when their
+    // estimated cost is lower. Require a selective island before moving
+    // the optional join. Compare output rows, not just dimension size:
+    // a few keys can still fan out to most of the preserved input.
+    const MIN_WILDCARD_REDUCTION: f64 = 32.0;
+    if wildcard && estimated_rows(&island) * MIN_WILDCARD_REDUCTION > estimated_rows(&scans[0]) {
+        return None;
+    }
     let mut candidate = choose_join_with_hints(
         ctx,
         island,
@@ -8867,7 +9045,7 @@ fn count_star_predicate_keeps_every_group(expr: &Expr) -> bool {
     }
 }
 
-fn is_count_star_expr(expr: &Expr) -> bool {
+pub(crate) fn is_count_star_expr(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::Function {
@@ -11365,7 +11543,7 @@ fn decimal_precision_for(start: i128, stop: i128, scale: u8) -> u8 {
 }
 
 /// True when `expr` is a desugared `INTERVAL ...` literal (`__INTERVAL(..)`).
-fn expr_is_interval(expr: &Expr) -> bool {
+pub(crate) fn expr_is_interval(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("__INTERVAL"))
 }
 
@@ -20931,7 +21109,21 @@ pub(crate) fn choose_join_with_hints(
         })
         .map(adaptive_candidate_choice)
         .unwrap_or(AdaptiveJoinChoice::NestedLoop);
-    let preferred = if adaptive_enabled {
+    // A leading range can revisit a large fraction of the same inner
+    // index per outer row. Let a single scan and batched comparison compete
+    // on cost even without adaptive execution. Exact/prefix lookups and
+    // hash alternatives keep their existing preference; hints ran above.
+    let compare_range_scan = join_type == JoinType::Inner
+        && hj_data.is_none()
+        && matches!(inlj_candidate, Some((_, _, 0, true, _)))
+        && matches!(
+            condition,
+            Some(Expr::Binary {
+                op: BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+                ..
+            })
+        );
+    let preferred = if adaptive_enabled || compare_range_scan {
         cost_preferred
     } else if let Some(non_nlj_preferred) = candidates
         .iter()
@@ -24994,8 +25186,35 @@ pub(crate) fn extract_join_keys_for_plans(
     let right_tables = collect_physical_plan_tables(right);
     let left_eq = PlanColumnEquivalences::new(left);
     let right_eq = PlanColumnEquivalences::new(right);
+    fn split_join_conjuncts(expr: &Expr, out: &mut Vec<Expr>) {
+        if let Expr::Binary { left, op, right } = expr {
+            if *op == BinaryOp::And {
+                split_join_conjuncts(left, out);
+                split_join_conjuncts(right, out);
+                return;
+            }
+            if matches!(op, BinaryOp::Eq | BinaryOp::NullSafeEq) {
+                if let (Expr::Tuple(left), Expr::Tuple(right)) = (left.as_ref(), right.as_ref()) {
+                    if !left.is_empty() && left.len() == right.len() {
+                        for (left, right) in left.iter().zip(right) {
+                            split_join_conjuncts(
+                                &Expr::Binary {
+                                    left: Box::new(left.clone()),
+                                    op: *op,
+                                    right: Box::new(right.clone()),
+                                },
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        out.push(expr.clone());
+    }
     let mut conjuncts = Vec::new();
-    split_conjuncts(expr, &mut conjuncts);
+    split_join_conjuncts(expr, &mut conjuncts);
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
     let mut null_safe = Vec::new();
@@ -25009,6 +25228,12 @@ pub(crate) fn extract_join_keys_for_plans(
         {
             let is_null_safe = *op == BinaryOp::NullSafeEq;
             if *op == BinaryOp::Eq || is_null_safe {
+                // Invalid row shapes remain a residual and retain the ordinary
+                // expression evaluator's cardinality error.
+                if matches!(a.as_ref(), Expr::Tuple(_)) || matches!(b.as_ref(), Expr::Tuple(_)) {
+                    residuals.push(conj);
+                    continue;
+                }
                 let a_side = expr_side_purity(a, &left_tables, &right_tables);
                 let b_side = expr_side_purity(b, &left_tables, &right_tables);
                 if !expr_is_deterministic(a) || !expr_is_deterministic(b) {

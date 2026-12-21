@@ -1287,7 +1287,7 @@ fn is_reserved_system_table_name(name: &str) -> bool {
     crate::engine::information_schema::find_system_table_name(name).is_some()
 }
 
-fn pfs_command_denied(session: &SessionContext, command: &str, table: &str) -> QueryError {
+fn table_command_denied(session: &SessionContext, command: &str, table: &str) -> QueryError {
     error(
         crate::error::catalog::ER_TABLEACCESS_DENIED_ERROR,
         format!(
@@ -1347,7 +1347,7 @@ fn try_pfs_dml_update(
             }))
         }
         crate::engine::perf_setup::Disposition::ReadOnly => {
-            Err(pfs_command_denied(session, "UPDATE", &table))
+            Err(table_command_denied(session, "UPDATE", &table))
         }
     }
 }
@@ -1362,7 +1362,7 @@ fn try_pfs_dml_insert(
     match crate::engine::perf_setup::disposition(&table) {
         crate::engine::perf_setup::Disposition::Writable => {
             if !matches!(table.as_str(), "setup_actors" | "setup_objects") {
-                return Err(pfs_command_denied(session, "INSERT", &table));
+                return Err(table_command_denied(session, "INSERT", &table));
             }
             let rows = match &stmt.source {
                 crate::parser::InsertSource::Values(rows) => rows.as_slice(),
@@ -1380,7 +1380,7 @@ fn try_pfs_dml_insert(
             }))
         }
         crate::engine::perf_setup::Disposition::ReadOnly => {
-            Err(pfs_command_denied(session, "INSERT", &table))
+            Err(table_command_denied(session, "INSERT", &table))
         }
     }
 }
@@ -1395,7 +1395,7 @@ fn try_pfs_dml_delete(
     match crate::engine::perf_setup::disposition(&table) {
         crate::engine::perf_setup::Disposition::Writable => {
             if !matches!(table.as_str(), "setup_actors" | "setup_objects") {
-                return Err(pfs_command_denied(session, "DELETE", &table));
+                return Err(table_command_denied(session, "DELETE", &table));
             }
             let affected = crate::engine::perf_setup::delete(&table, stmt.selection.as_ref())?;
             Ok(Some(QueryResponse::OkAffected {
@@ -1403,7 +1403,7 @@ fn try_pfs_dml_delete(
             }))
         }
         crate::engine::perf_setup::Disposition::ReadOnly => {
-            Err(pfs_command_denied(session, "DELETE", &table))
+            Err(table_command_denied(session, "DELETE", &table))
         }
     }
 }
@@ -3331,6 +3331,8 @@ fn execute_create_temp_table_like(
 
 fn grant_access_denied(session: &SessionContext, scope: &PrivilegeScope) -> QueryError {
     match scope {
+        // Both GRANT and REVOKE check the GRANT privilege at table scope.
+        PrivilegeScope::Table { table, .. } => table_command_denied(session, "GRANT", table),
         PrivilegeScope::Database { database } => error(crate::error::catalog::ER_DBACCESS_DENIED_ERROR,
             format!("Access denied for user '{}'@'{}' to database '{database}'; GRANT OPTION is required", session.user, session.host)),
         _ => error(crate::error::catalog::ER_SPECIFIC_ACCESS_DENIED_ERROR,
@@ -10929,8 +10931,12 @@ fn execute_qualified_command(
             tables,
             partitions,
             histogram,
+            no_write_to_binlog,
         } => {
             implicit_commit_for_ddl(db, session)?;
+            let _binlog = crate::binlog::SessionSqlLogBinGuard::new(
+                session.sql_log_bin && !no_write_to_binlog,
+            );
             if let Some(targets) = partitions {
                 if tables.iter().any(|table| session.has_temp_table(table)) {
                     return Err(error(
@@ -12163,7 +12169,10 @@ fn execute_select_into_vars(
         ));
     }
     let response = execute_statement(db, session, inner.into_statement(), registry)?;
-    validate_into_column_count(&response, targets.len())?;
+    let collations = validate_into_column_count(&response, targets.len())?
+        .iter()
+        .map(|column| column.source.collation_id)
+        .collect::<smallvec::SmallVec<[Option<u16>; 4]>>();
     let Some(row) = take_single_into_row(response)? else {
         crate::engine::api::push_statement_warning(
             crate::error::ConditionLevel::Warning,
@@ -12172,8 +12181,8 @@ fn execute_select_into_vars(
         );
         return Ok(QueryResponse::Ok);
     };
-    for (name, value) in targets.iter().zip(row.into_iter()) {
-        session.set_user_variable(name, value)?;
+    for ((name, value), collation) in targets.iter().zip(row).zip(collations) {
+        session.set_user_variable_with_metadata(name, value, None, collation)?;
     }
     Ok(QueryResponse::OkAffected { affected_rows: 1 })
 }
@@ -12183,20 +12192,20 @@ fn execute_select_into_vars(
 pub(super) fn validate_into_column_count(
     response: &QueryResponse,
     targets: usize,
-) -> Result<(), QueryError> {
-    let columns = match response {
-        QueryResponse::ResultSet(result) => result.columns.len(),
-        QueryResponse::SharedResultSet(result) => result.columns.len(),
-        QueryResponse::StreamingResultSet(result) => result.columns.len(),
-        _ => return Ok(()),
+) -> Result<&[crate::types::Column], QueryError> {
+    let columns: &[crate::types::Column] = match response {
+        QueryResponse::ResultSet(result) => &result.columns,
+        QueryResponse::SharedResultSet(result) => &result.columns,
+        QueryResponse::StreamingResultSet(result) => &result.columns,
+        _ => return Ok(&[]),
     };
-    if columns != targets {
+    if columns.len() != targets {
         return Err(error(
             crate::error::catalog::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT,
             "The used SELECT statements have a different number of columns",
         ));
     }
-    Ok(())
+    Ok(columns)
 }
 
 /// SELECT INTO needs one row or a cardinality error. Do not drain a large

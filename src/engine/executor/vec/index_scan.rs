@@ -667,12 +667,34 @@ struct PendingPredicateRows {
     _memory: crate::engine::executor::mem_budget::ControlledMemoryCharge,
 }
 
+/// Execution-local feedback. Sampling can change how much work we do,
+/// never whether a row qualifies or how far a parent can read.
+struct IndexZoneProbe {
+    predicate: Expr,
+    rejected_fraction: f64,
+    pages_per_row: f64,
+    next_sample_rows: usize,
+}
+
+impl IndexZoneProbe {
+    /// Price the upcoming RID window, not the pages the B-tree already
+    /// excluded. A low pass rate is only an upper bound on page savings.
+    fn break_even_fraction(&self, candidates: usize, zones: u64) -> Option<f64> {
+        let costs = crate::engine::cbo::cbo_consts();
+        let rows = candidates as f64;
+        let heap = rows * (costs.cpu_tuple_cost() + self.pages_per_row * costs.mem_page_cost());
+        // One summary test per zone and one range lookup per candidate.
+        let probe = costs.mem_page_cost() + (zones as f64 + rows) * costs.cpu_operator_cost();
+        (heap * self.rejected_fraction > probe).then(|| probe / heap)
+    }
+}
+
 struct IndexPredicateFirst {
     columns: Vec<usize>,
     compiled: CompiledPredicate,
     decoded: Option<DecodedPredicateProgram>,
     candidate_heap_ranges: Option<crate::storage::ZoneMapRanges>,
-    deferred_zone_predicate: Option<Expr>,
+    zone_probe: Option<IndexZoneProbe>,
     /// Query-executor reservation for the retained compiled predicate and
     /// projected columns. Candidate ranges retain their own allocation lease.
     _metadata_charge: crate::engine::executor::mem_budget::ScopedCharge,
@@ -914,8 +936,7 @@ impl IndexBatchStream {
         columns: Vec<usize>,
         compiled: CompiledPredicate,
         decoded: Option<DecodedPredicateProgram>,
-        candidate_heap_ranges: Option<crate::storage::ZoneMapRanges>,
-        deferred_zone_predicate: Option<Expr>,
+        zone_predicate: Option<Expr>,
     ) -> bool {
         debug_assert!(!columns.is_empty());
         debug_assert!(!self.covering);
@@ -931,7 +952,7 @@ impl IndexBatchStream {
             .capacity()
             .saturating_mul(std::mem::size_of::<usize>())
             .saturating_add(1024)
-            .saturating_add(deferred_zone_predicate.as_ref().map_or(0, |expr| {
+            .saturating_add(zone_predicate.as_ref().map_or(0, |expr| {
                 crate::engine::expr_program::expr_ast_heap_bytes(expr)
             }));
         let mut metadata_charge = crate::engine::executor::mem_budget::ScopedCharge::new(0);
@@ -942,8 +963,17 @@ impl IndexBatchStream {
             columns,
             compiled,
             decoded,
-            candidate_heap_ranges,
-            deferred_zone_predicate,
+            candidate_heap_ranges: None,
+            zone_probe: zone_predicate.map(|predicate| {
+                let stats = &self.table.schema.stats;
+                IndexZoneProbe {
+                    predicate,
+                    rejected_fraction: 0.0,
+                    next_sample_rows: 1,
+                    pages_per_row: (stats.heap_page_count as f64 / stats.row_count.max(1) as f64)
+                        .min(1.0),
+                }
+            }),
             _metadata_charge: metadata_charge,
         });
         #[cfg(test)]
@@ -951,32 +981,43 @@ impl IndexBatchStream {
         true
     }
 
-    fn prepare_deferred_zone_ranges(&mut self) {
-        let Some(predicate) = self
-            .predicate_first
-            .as_mut()
-            .and_then(|state| state.deferred_zone_predicate.take())
-        else {
+    fn prepare_deferred_zone_ranges(&mut self, ids: &[RowId]) {
+        let Some(state) = self.predicate_first.as_mut() else {
             return;
         };
-        let ranges = self
-            .db
-            .zone_map_candidate_ranges_for_read(self.txn, &self.table.schema, &predicate)
-            .and_then(|ranges| {
-                let covered_pages = ranges
-                    .iter()
-                    .map(|(low, high)| high.saturating_sub(*low))
-                    .sum::<u64>();
-                let heap_pages = self
-                    .db
-                    .heap_page_count_for_storage(self.table.schema.id)
-                    .ok()?;
-                (covered_pages < heap_pages).then_some(ranges)
-            });
-        self.predicate_first
-            .as_mut()
-            .expect("predicate-first state")
-            .candidate_heap_ranges = ranges;
+        let Some(probe) = state.zone_probe.as_mut() else {
+            return;
+        };
+        if ids.len() < probe.next_sample_rows || probe.rejected_fraction <= 0.0 {
+            return;
+        }
+        let table = &self.table.schema;
+        let pages = if table.stats.heap_page_count == 0 {
+            let Ok(pages) = self.db.heap_page_count_for_storage(table.id) else {
+                return;
+            };
+            pages
+        } else {
+            table.stats.heap_page_count
+        };
+        let zones = pages.div_ceil(u64::from(table.zone_pages()));
+        let Some(min_rejection) = probe.break_even_fraction(ids.len(), zones) else {
+            return;
+        };
+        // A small window can lie entirely within a single matching zone
+        // before a long run of misses. Retry an unproductive sample only
+        // on geometric growth. A successful build lasts for this cursor.
+        state.candidate_heap_ranges = self.db.zone_map_candidate_ranges_for_read(
+            self.txn,
+            table,
+            &probe.predicate,
+            ids,
+            min_rejection,
+        );
+        probe.next_sample_rows = ids.len().saturating_mul(2);
+        if state.candidate_heap_ranges.is_some() || probe.next_sample_rows > DEFAULT_BATCH_ROWS {
+            state.zone_probe = None;
+        }
     }
 
     /// Use the planner's residual selectivity to size the first candidate
@@ -986,6 +1027,17 @@ impl IndexBatchStream {
         let Some(goal) = self.row_goal else {
             return;
         };
+        // The estimate is only a prior for the first window. Replace it
+        // with observations even when a window returned some rows.
+        if let Some(probe) = self
+            .predicate_first
+            .as_mut()
+            .and_then(|p| p.zone_probe.as_mut())
+        {
+            if rows.is_finite() && access_rows.is_finite() && rows >= 0.0 && access_rows > rows {
+                probe.rejected_fraction = 1.0 - rows / access_rows;
+            }
+        }
         // Tiny pages keep their precise initial probe. Estimates cannot
         // justify extra heap reads when the first candidate may satisfy LIMIT.
         if goal < DIRECT_HEAP_BATCH_MIN_ROWS
@@ -3360,18 +3412,33 @@ impl BatchOperator for IndexBatchStream {
             } else {
                 0
             };
+            self.prepare_deferred_zone_ranges(&row_ids);
             if let Some(ranges) = self
                 .predicate_first
                 .as_ref()
                 .and_then(|predicate| predicate.candidate_heap_ranges.as_deref())
             {
-                row_ids.retain(|row_id| {
-                    let page = u64::from(row_id.page_id);
-                    let position = ranges.partition_point(|(_, high)| *high <= page);
-                    ranges
-                        .get(position)
-                        .is_some_and(|(low, high)| *low <= page && page < *high)
-                });
+                match ranges {
+                    // Only a full, trusted probe can produce an empty range
+                    // set. No subsequent cursor window can reach a match.
+                    [] => {
+                        self.record_range_scan_work(entries_examined, 0, 0);
+                        self.state = ScanState::Done;
+                        return Ok(None);
+                    }
+                    // Clustered residuals often leave one contiguous run.
+                    // Preserve index order even for scattered secondary RIDs.
+                    &[(low, high)] => {
+                        row_ids.retain(|id| (low..high).contains(&u64::from(id.page_id)));
+                    }
+                    _ => row_ids.retain(|row_id| {
+                        let page = u64::from(row_id.page_id);
+                        let position = ranges.partition_point(|(_, high)| *high <= page);
+                        ranges
+                            .get(position)
+                            .is_some_and(|(low, high)| *low <= page && page < *high)
+                    }),
+                }
                 if row_ids.is_empty() {
                     self.record_range_scan_work(entries_examined, 0, 0);
                     let _ = self.grow_row_goal_window();
@@ -3518,6 +3585,14 @@ impl BatchOperator for IndexBatchStream {
                     row_ids.len() as u64,
                     heap_page_probes,
                 );
+                if let Some(probe) = self
+                    .predicate_first
+                    .as_mut()
+                    .and_then(|p| p.zone_probe.as_mut())
+                {
+                    probe.rejected_fraction = 1.0 - fetched.len() as f64 / row_ids.len() as f64;
+                    probe.pages_per_row = heap_page_probes as f64 / row_ids.len() as f64;
+                }
                 if let Some(memory) = pending_charge {
                     let mut survivors =
                         hashbrown::HashSet::<RowId, ahash::RandomState>::with_capacity_and_hasher(
@@ -3536,7 +3611,6 @@ impl BatchOperator for IndexBatchStream {
                             return Ok(Some(batch));
                         }
                     }
-                    self.prepare_deferred_zone_ranges();
                     let _ = self.grow_row_goal_window();
                     continue;
                 }
@@ -3564,7 +3638,6 @@ impl BatchOperator for IndexBatchStream {
                 if let Some(batch) = batch {
                     return Ok(Some(batch));
                 }
-                self.prepare_deferred_zone_ranges();
                 // Predicate-first owns the residual, so there is no outer
                 // FilterBatchStream to provide empty-batch feedback. Grow the
                 // same bounded row-goal window here to avoid one-RID probes
@@ -3718,7 +3791,6 @@ mod tests {
                         &predicate_schema
                     )
                     .unwrap()),
-                    None,
                     Some(predicate.clone()),
                 ));
                 let first = source.next_batch().unwrap().unwrap();

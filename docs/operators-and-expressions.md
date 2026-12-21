@@ -360,7 +360,9 @@ value.
 | `a OR b` | logical OR | returns `0`, `1`, or `NULL` |
 | `a \|\| b` | logical OR by default | produces warning 1287 by default; becomes string concatenation under `PIPES_AS_CONCAT` |
 
-Non-boolean values entering a logical context convert by numeric truth: zero is false and
+ENUM columns use their declaration index and SET columns use their member bitmask
+in predicates and logical expressions. An empty SET is false, and a SQL NULL remains
+unknown. Non-boolean values entering a logical context convert by numeric truth: zero is false and
 non-zero is true; strings use the numeric prefix, so `'0'`, `'0.0'`, and `'abc'` are false
 while `'1abc'` and `'-3'` are true. SQL `NULL` is unknown.
 

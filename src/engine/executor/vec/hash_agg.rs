@@ -7550,15 +7550,39 @@ impl HashAggregateCore {
         } else {
             self.native_rows_consumed = self.native_rows_consumed.saturating_add(visible_rows);
         }
-        // Single-implicit-group fast path: skip key encoding + bucket
-        // lookup entirely and fold whole columns through the SIMD lanes
-        // in `sum_decimal_column_with_nulls`. The selection-free guard
-        // is so we don't have to project the lane slice through a row
-        // index list — that takes a separate, less-hot path.
-        if self.group_columns.is_empty() && batch.selection().is_none() {
+        // An ungrouped filter already has the selection needed by the
+        // typed aggregate lanes. Preserve order and duplicates for explicit
+        // indices. Only full masks/ranges can be read as contiguous lanes.
+        use super::batch::Selection;
+        let selected_lane = || {
+            !scalar_mode
+                && self.aggs.iter().all(|spec| {
+                    matches!(
+                        spec.func,
+                        AggregateKind::Count
+                            | AggregateKind::CountStar
+                            | AggregateKind::Sum
+                            | AggregateKind::Avg
+                    )
+                })
+        };
+        if self.group_columns.is_empty()
+            && match batch.selection() {
+                None => true,
+                Some(Selection::Indices(_)) => selected_lane(),
+                Some(Selection::Range { start: 0, .. } | Selection::Mask(_)) => {
+                    visible_rows as usize == batch.num_rows() && selected_lane()
+                }
+                _ => false,
+            }
+        {
+            let selection = match batch.selection() {
+                Some(Selection::Indices(rows)) => Some(rows.as_slice()),
+                _ => None,
+            };
             ensure_implicit_single_bucket(&mut self.partitions[0], self.aggs.len());
             let bucket = &mut self.partitions[0].buckets[0];
-            let n_rows = batch.num_rows();
+            let n_rows = visible_rows as usize;
             if scalar_mode {
                 // Scalar is a kernel choice inside the same batch pipeline.
                 // Drive the canonical per-value transition while retaining
@@ -7593,13 +7617,18 @@ impl HashAggregateCore {
                         &self.aggs,
                         &input_group.slots,
                         col,
-                        None,
+                        selection,
                     )
                 {
                     continue;
                 }
                 for &slot in &input_group.slots {
-                    update_state_from_lane(&mut bucket.aggs[slot], &self.aggs[slot], col, None)?;
+                    update_state_from_lane(
+                        &mut bucket.aggs[slot],
+                        &self.aggs[slot],
+                        col,
+                        selection,
+                    )?;
                 }
             }
             self.partitions[0].reconcile_bucket(0);
@@ -16970,6 +16999,41 @@ mod tests {
         seen_keys.sort();
         seen_keys.dedup();
         assert_eq!(seen_keys.len(), rows);
+    }
+
+    #[test]
+    fn global_aggregate_preserves_filtered_indices_and_duplicates() {
+        use super::super::batch::Selection;
+        let schema = schema_kv();
+        let mut agg = HashAggregateCore::new(
+            Vec::new(),
+            [
+                AggregateKind::CountStar,
+                AggregateKind::Sum,
+                AggregateKind::Count,
+            ]
+            .into_iter()
+            .map(|func| AggregateSpec {
+                func,
+                input_column: 1,
+                comparison_collation: None,
+            })
+            .collect(),
+        );
+        for selection in [
+            Selection::Indices(vec![2, 2, 0]),
+            Selection::Indices(vec![]),
+            Selection::Range { start: 1, len: 1 },
+            Selection::Range { start: 0, len: 3 },
+        ] {
+            let batch = make_batch(&schema, &[(1, 3), (2, 5), (3, 11)]).with_selection(selection);
+            agg.consume_batch(&batch).unwrap();
+        }
+        let rows = agg.finalize().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Value::Int(7));
+        assert_eq!(rows[0][1].to_display_string(), "49");
+        assert_eq!(rows[0][2], Value::Int(7));
     }
 
     #[test]

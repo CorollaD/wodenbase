@@ -196,20 +196,32 @@ impl Catalog {
 /// Rebuild every table's foreign-key runtime caches from the persisted
 /// `foreign_keys` of all tables: resolves each FK's `child_col_idx`, and
 /// denormalizes the reverse index (`fk_referenced_by`) onto each parent
-/// (referenced) table. Idempotent; called after catalog load
-/// (`migrate_catalog`) and after every FK-related DDL, before the
-/// catalog is published. Foreign keys whose parent table or columns no
-/// longer resolve are skipped for the reverse index but kept in the
-/// child's `foreign_keys` (a dangling FK can only arise from corruption;
+/// (referenced) table. Called after FK-related DDL, before the catalog is
+/// published. Changed bindings invalidate dependent plans; loading persisted
+/// definitions uses `rebuild_fk_runtime_after_load` instead. Foreign keys whose
+/// parent table or columns no longer resolve are skipped for the reverse index
+/// but kept in the child's `foreign_keys` (a dangling FK can only arise from corruption;
 /// enforcement simply finds no parent index and the child-side check
 /// short-circuits on unresolved indices).
 pub fn build_fk_runtime(catalog: &mut Catalog) {
+    rebuild_fk_runtime(catalog, true);
+}
+
+/// Reconstruct derived FK relationships without publishing a schema change.
+/// Cold descriptors do not persist reverse edges or resolved column positions;
+/// rebuilding them must retain the committed version and historical boundary.
+/// DDL must use `build_fk_runtime` so dependent plans are still invalidated.
+pub(crate) fn rebuild_fk_runtime_after_load(catalog: &mut Catalog) {
+    rebuild_fk_runtime(catalog, false);
+}
+
+fn rebuild_fk_runtime(catalog: &mut Catalog, invalidate_changed_definitions: bool) {
     // Resolve child bindings before publishing reverse edges. Rebuilding only
     // the edges would copy the retired index identity back onto every parent.
     for table in catalog.tables.values_mut() {
         if !table.foreign_keys.is_empty() {
             let table = Arc::make_mut(table);
-            if table.rebind_foreign_key_indexes() {
+            if table.rebind_foreign_key_indexes() && invalidate_changed_definitions {
                 table.bump_schema_version();
             }
         }
@@ -290,9 +302,11 @@ pub fn build_fk_runtime(catalog: &mut Catalog) {
         }
         let referenced_by = inbound.remove(key).unwrap_or_default();
         if t.fk_referenced_by != referenced_by {
-            // Prepared DML embeds this runtime schema, including referential
-            // actions and the child incarnation. Invalidate it on FK changes.
-            t.bump_schema_version();
+            // Prepared DML embeds these edges. Real FK changes invalidate it;
+            // reconstructing the same committed definition after load does not.
+            if invalidate_changed_definitions {
+                t.bump_schema_version();
+            }
             t.fk_referenced_by = referenced_by;
         }
     }
@@ -995,8 +1009,8 @@ pub struct TableSchema {
     /// reads one already-held `Arc<TableSchema>` field instead of
     /// consulting a separate, separately-locked catalog map. Rebuilt
     /// from the persisted `foreign_keys` of every table by
-    /// [`crate::storage::naming::build_fk_runtime`] on catalog load and
-    /// after every FK-related DDL; never serialized.
+    /// `rebuild_fk_runtime_after_load` on catalog load and
+    /// [`build_fk_runtime`] after FK-related DDL; never serialized.
     #[serde(skip)]
     pub fk_referenced_by: Vec<InboundFk>,
 }

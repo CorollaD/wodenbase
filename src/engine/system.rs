@@ -557,6 +557,14 @@ pub(crate) fn show_status_result(
     Ok(QueryResponse::ResultSet(ResultSet::new(columns, rows)))
 }
 
+fn compression_status(session: &SessionContext) -> &'static str {
+    if session.protocol_compressed {
+        "ON"
+    } else {
+        "OFF"
+    }
+}
+
 fn quick_status_value(
     session: &SessionContext,
     registry: Option<&crate::engine::session_registry::SessionRegistry>,
@@ -570,6 +578,9 @@ fn quick_status_value(
         return Some(session.ssl_version.as_deref().unwrap_or("").to_string());
     }
     if matches!(scope, ShowScope::Session) {
+        if name == "Compression" {
+            return Some(compression_status(session).to_string());
+        }
         let snapshot = session.status.as_ref().map(|status| status.snapshot());
         if let Some(value) = snapshot
             .as_ref()
@@ -655,6 +666,10 @@ pub(crate) fn status_pairs(
         pairs.extend(overrides);
         return pairs;
     }
+    overrides.insert(
+        "Compression".to_string(),
+        compression_status(session).to_string(),
+    );
     if let Some(status) = &session.status {
         let snapshot = status.snapshot();
         for (name, value) in snapshot.session_pfs_counters() {

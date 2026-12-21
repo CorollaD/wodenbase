@@ -626,6 +626,7 @@ const COM_COUNT: usize = COM_NAMES.len();
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusScope {
     Global,
+    Session,
     Both,
 }
 
@@ -805,6 +806,14 @@ pub(crate) fn status_var_defs() -> &'static [StatusVarDef] {
             StatusReset::FlushSession,
             StatusSourceGroup::Session,
             false,
+            false,
+        );
+        add(
+            &["Compression"],
+            StatusScope::Session,
+            StatusReset::Never,
+            StatusSourceGroup::Session,
+            true,
             false,
         );
         add(

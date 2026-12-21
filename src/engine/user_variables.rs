@@ -8,6 +8,7 @@ use crate::types::{QueryError, Value};
 #[derive(Debug)]
 struct Entry {
     value: Value,
+    collation_id: Option<u16>,
     _charge: ControlledMemoryCharge,
 }
 
@@ -25,7 +26,16 @@ impl UserVariables {
         self.values.iter().map(|(name, entry)| (name, &entry.value))
     }
 
-    pub(crate) fn insert(&mut self, name: String, value: Value) -> Result<(), QueryError> {
+    pub(crate) fn collation_id(&self, name: &str) -> Option<u16> {
+        self.values.get(name)?.collation_id
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        name: String,
+        value: Value,
+        collation_id: Option<u16>,
+    ) -> Result<(), QueryError> {
         // Cover the owned payload, key, map slot and the small shared-entry
         // headers. Snapshots retain this lease for exactly the payload lifetime.
         let bytes = mem_budget::estimate_value_bytes(&value)
@@ -43,6 +53,7 @@ impl UserVariables {
             name,
             Arc::new(Entry {
                 value,
+                collation_id,
                 _charge: charge,
             }),
         );
@@ -58,13 +69,17 @@ mod tests {
     fn audit1106_user_variable_snapshots_share_and_release_payloads() {
         let before = mem_budget::controlled_memory_snapshot().0;
         let mut vars = UserVariables::default();
-        vars.insert("large".into(), Value::String("x".repeat(1024 * 1024)))
-            .unwrap();
+        vars.insert(
+            "large".into(),
+            Value::String("x".repeat(1024 * 1024)),
+            Some(255),
+        )
+        .unwrap();
         let charged = mem_budget::controlled_memory_snapshot().0;
         assert!(charged >= before + 1024 * 1024);
         let snapshot = vars.clone();
         assert_eq!(mem_budget::controlled_memory_snapshot().0, charged);
-        vars.insert("large".into(), Value::Int(3)).unwrap();
+        vars.insert("large".into(), Value::Int(3), None).unwrap();
         assert!(matches!(snapshot.get("large"), Some(Value::String(s)) if s.len() == 1024 * 1024));
         assert_eq!(vars.get("large"), Some(&Value::Int(3)));
         drop(snapshot);

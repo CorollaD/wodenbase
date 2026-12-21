@@ -130,6 +130,11 @@ results or affected-row counts with MySQL:
 - **Authentication transport security**: `caching_sha2_password` and `sha256_password` full authentication require RSA-encrypted passwords on non-TLS connections; plaintext full authentication is accepted only over TLS.
 - Account matching follows the MySQL 8.0.46 Host-first order for literal IP/hostname, CIDR, netmask, wildcard, and anonymous accounts; `CURRENT_USER()` returns the authorization ID actually matched. As a TCP-only server, wodenbase matches `localhost` accounts against numeric loopback peers (IPv4 and IPv6). This includes anonymous accounts: a more specific anonymous `''@'localhost'` takes precedence over a named `'user'@'%'`. Use explicit named loopback/localhost accounts when that anonymous-account precedence is unwanted.
 - **Prepared statements**: strict single-statement PREPARE, full parameter typing, the global `max_prepared_stmt_count`, long data, server-side read-only cursors (process-level registry, throttled by `WB_CURSOR_*`), and prepared CALL with multiple result sets/OUT parameters. Opened cursor workers are isolated from later commands and expired EXECUTE deadlines while retaining connection cancellation. Each cursor FETCH refreshes cancellation state and applies the session execution deadline; idle expiry releases registry capacity and the streaming snapshot even if its connection sends no command. Input that cannot be prepared or contains multiple statements fails explicitly at the PREPARE stage and is never executed via text substitution.
+- **Transport closure**: reset/error notifications cancel running SQL through
+  the normal cooperative cancellation path. A graceful TCP write half-close
+  preserves already submitted commands and their responses; it cannot be
+  distinguished from a client process exit that also sends FIN. Such commands
+  can retain transaction locks until completion or KILL.
 - **`CLIENT_OPTIONAL_RESULTSET_METADATA`**: a real session-only `resultset_metadata={FULL|NONE}`; both PREPARE_OK and text/binary result sets carry `metadata_follows`.
 - **Capability negotiation**: client flags are intersected with the server's advertisement. FOUND_ROWS, INTERACTIVE, MULTI_RESULTS, PS_MULTI_RESULTS, QUERY_ATTRIBUTES, and SESSION_TRACK are supported. Authentication uses a single factor, so the MFA bit is not advertised.
 - **Protocol compression**: zlib and feature-gated zstd are supported; `zstd-compression` is enabled by default, so both are available in the default build. The master switch is `WB_COMPRESS_PROTOCOL` and the per-algorithm switches are `WB_COMPRESS_ZLIB` / `WB_COMPRESS_ZSTD`; when disabled, the corresponding capability is not advertised, and when both algorithms are negotiated, zstd is preferred.
@@ -395,7 +400,8 @@ UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
 - Derived output names may repeat. Positional results and unambiguous
   projections remain usable; referencing an ambiguous derived column returns
   error 1052 instead of rejecting the whole derived table with 1060.
-- Quoted literals preserve raw client-charset octets for binary destinations;
+- Quoted literals preserve raw client-charset octets in INSERT, UPDATE and
+  comparisons against binary columns;
   invalid text units produce warning 1300, and strict text-column assignment
   rejects invalid data. Invalid identifiers and explicit invalid hexadecimal
   charset introducers remain errors. Inert comments do not require valid
@@ -960,6 +966,16 @@ sibling NESTED PATH union; indexes support composite keys with one MVI part.
 Row-based binlog uses `MYSQL_TYPE_JSON` binary JSON, and the replica receiver
 supports `PARTIAL_JSON` JSON_DIFF.
 See [JSON Functions](function/json/README.md) for supported arguments and limitations.
+
+JSON_TYPE returns utf8mb4_bin text. A SQL string compared to a JSON column
+is a JSON string scalar, including when the comparison supplies a join key.
+JSON temporal scalars convert to zero with warning 3156 in DOUBLE arithmetic.
+Strict writes reject that conversion. Unary minus uses the same conversion.
+
+JSON numeric strings use their numeric prefix for CAST to DOUBLE/DECIMAL and
+arithmetic; a discarded suffix reports 3156 and is rejected in strict DML.
+DECIMAL casts preserve the prefix's exact digits. JSON_VALUE RETURNING remains
+a strict conversion boundary and follows its ON ERROR clause for dirty strings.
 
 JSON compatibility differences (deliberately retained): user variables keep the
 JSON type instead of implicitly degrading to strings.
@@ -1696,6 +1712,15 @@ The following expression differences are retained:
 - `ANY`/`ALL` subqueries may contain `ORDER BY` and `LIMIT`; these clauses are evaluated inside the subquery before the quantified comparison.
 - `ENUM`/`SET` `MIN`/`MAX` use string ordering consistently across indexed and unindexed execution. They do not reproduce MySQL's plan-dependent ordinal shortcut. SET/string equality also keeps string comparison semantics across access paths; it does not reorder a comparison string such as `b,a` into the stored canonical `a,b`.
 - Wide exact decimal multiplication retains intermediate digits before rounding the result to at most 30 fractional digits. Some large products therefore differ from MySQL's less precise intermediate arithmetic.
+- String user variables retain their assignment collation across subsequent
+  SET NAMES changes. STRCMP uses the resolved argument collation, including
+  the connection collation for ordinary string literals.
+- For DATE and DATETIME comparisons, a non-calendar string such as `'apple'`
+  in a multi-item IN list produces a conversion warning and cannot match.
+  In BETWEEN it sorts below valid dates. SQL NULL still propagates according
+  to three-valued logic. Single literal equality and single-item IN retain
+  error 1525. These rules avoid losing matches when a list includes a bad
+  parameter. MySQL 8.0.46 can return NULL on the prepared path.
 - Prepared statements use each execution's bound value types instead of retaining MySQL's type-freezing behavior across mixed-type executions. Temporal comparison parameters retain their declared comparison conversion; internal parameters used for correlated columns do not change column semantics.
 - SQL and binary `PREPARE` reject missing ordinary tables and invalid SELECT/UPDATE/DELETE column references during preparation. Some grouping and execution-dependent validation remains deferred until `EXECUTE`, where invalid statements return explicit errors. Numeric-string LIMIT/OFFSET parameters are applied; negative limits return 1690 and floating-point bindings return 1210.
 - `PAD_CHAR_TO_FULL_LENGTH` is unsupported and returns 1235 when assigned through `sql_mode`.

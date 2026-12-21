@@ -1889,8 +1889,8 @@ fn capped_limits(capacity: usize, configured: Option<usize>) -> (usize, usize) {
 }
 
 #[inline]
-pub(crate) fn admission_limits(capacity: usize) -> (usize, usize) {
-    capped_limits(capacity, configured_memory_limit_bytes())
+pub(crate) fn physical_admission_limits(capacity: usize) -> (usize, usize) {
+    capped_limits(capacity, None)
 }
 
 // Buffer sizing and startup validation must not depend on transient pressure.
@@ -1951,7 +1951,7 @@ fn memory_limit_rounding_preserves_both_hard_limits() {
 fn memory_limit_caps_ordinary_and_preserves_proportional_compensation() {
     const G: usize = 1 << 30;
     // A live configured cap must never override a zero pressure limit.
-    assert_eq!(admission_limits(0), (0, 0));
+    assert_eq!(physical_admission_limits(0), (0, 0));
     assert_eq!(
         capped_limits(32 * G, Some(12 * G)),
         (12 * G, 13 * G + G / 2)

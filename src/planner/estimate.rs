@@ -2507,36 +2507,14 @@ pub(super) fn estimate_index_nlj_operator_cost(
     let table_pages = table_heap_pages_for_cost(&right_table.schema);
     let height = index_cost_height(&right_table.schema, right_index, right_total_rows);
     let unique_exact = right_index.unique && eq_prefix_len >= right_index.columns.len();
-    let per_match = estimate_index_lookup_rows(
-        &right_table.schema,
-        right_index,
-        eq_prefix_len,
-        unique_exact,
-        right_total_rows,
-    );
-    // Same outer-NDV clamp as `estimate_index_nlj_rows`: matched-rows
-    // here must agree with the operator's output-row estimate, or the
-    // cost and cardinality drift apart on sampled-NDV bias.
-    let per_match = clamp_index_lookup_rows_with_outer_ndv(
-        per_match,
+    let per_match = index_nlj_matches_per_probe(
         left,
         right_table,
         right_index,
+        eq_prefix_len,
         condition,
-        right_total_rows,
-    );
-    let per_match =
-        dense_filtered_domain_rows_for_inlj(left, right_table, right_index, condition, left_rows)
-            .map(|rows| (rows / left_rows.max(1.0)).max(per_match))
-            .unwrap_or(per_match);
-    let per_match = (per_match
-        * index_nlj_dependent_range_fraction(
-            left,
-            right_table,
-            right_index,
-            eq_prefix_len,
-            condition,
-        ))
+        left_rows,
+    )
     .max(1.0);
     let probe_keys = estimate_index_nlj_probe_keys(
         left,
@@ -3248,6 +3226,114 @@ pub(crate) fn estimate_join_existence_match_rate(
     }
 }
 
+/// Preserve key domains for costing without collecting distinct sets or
+/// representing a materialized input as an indexable base table. Even a
+/// nullable unique tuple is useful for ordinary equality: NULLs do not match.
+/// These are estimates only, never proof for eliminating joins or duplicates.
+pub(crate) fn derived_join_keys(db: &Database, query: &Select, width: usize) -> Vec<Vec<usize>> {
+    let [source] = query.from.as_slice() else {
+        return vec![];
+    };
+    if query.derived.is_some()
+        || !query.joins.is_empty()
+        || query.group_by_modifier != crate::parser::GroupByModifier::None
+        || !query.grouping_sets.is_empty()
+        || source.has_table_function()
+        || query.json_table.is_some()
+        || query.values.is_some()
+        || crate::engine::executor::cte::lookup_cte(&source.name).is_some()
+    {
+        return vec![];
+    }
+    let Ok(table) = db.table(&source.name) else {
+        return vec![];
+    };
+    let column = |expr: &Expr| {
+        let expr = match expr {
+            Expr::GroupKeyRef { expr, .. } => expr.as_ref(),
+            _ => expr,
+        };
+        let name = expr_column_name(expr)?;
+        table.column_index(name).ok()
+    };
+    // Slots survive both SELECT aliases and a derived column alias list.
+    let mut output = Vec::with_capacity(width);
+    for item in &query.projection {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                output.extend(table.iter_select_columns().map(|(i, _)| Some(i)))
+            }
+            SelectItem::Expr { expr, .. } => output.push(column(expr)),
+        }
+    }
+    if output.len() != width {
+        return vec![];
+    }
+    let projected = |index: usize| output.iter().position(|c| *c == Some(index));
+    if !query.group_by.is_empty() {
+        let key: Option<Vec<_>> = query
+            .group_by
+            .iter()
+            .map(|expr| projected(column(expr)?))
+            .collect();
+        return key.into_iter().collect();
+    }
+    let mut keys = Vec::new();
+    let mut add = |columns: &[String]| {
+        if columns.is_empty() || columns.len() > width {
+            return;
+        }
+        if let Some(key) = columns
+            .iter()
+            .map(|name| projected(table.column_index(name).ok()?))
+            .collect::<Option<Vec<_>>>()
+        {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    };
+    add(&table.primary_key);
+    for index in table.iter_queryable_indexes() {
+        if index.unique
+            && index.predicate.is_none()
+            && !index.has_prefix_columns()
+            && !index.has_expression_parts()
+            && !index.has_multi_valued_parts()
+        {
+            add(&index.columns);
+        }
+    }
+    keys
+}
+
+fn derived_join_covers_key(plan: &PhysicalPlan, keys: &[Expr]) -> bool {
+    let PhysicalPlan::CteScan {
+        name,
+        alias,
+        columns,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    let Some(source) = crate::engine::executor::cte::lookup_cte(name) else {
+        return false;
+    };
+    source.join_keys.iter().any(|key| {
+        key.iter().all(|slot| {
+            keys.iter().any(|expr| {
+                if let Expr::CompoundIdentifier(parts) = expr {
+                    if parts.len() != 2 || !matches_table(&parts[0], name, alias.as_deref()) {
+                        return false;
+                    }
+                }
+                cte_col_index(expr, columns) == Some(*slot)
+            })
+        })
+    })
+}
+
 pub(crate) fn estimate_equijoin_rows(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
@@ -3391,13 +3477,21 @@ pub(crate) fn estimate_equijoin_rows(
             .max(dense_domain_rows.unwrap_or(0.0))
             .clamp(0.0, left_rows * right_rows);
     }
-    // No stats anywhere — use the documented and tunable fallback.
-    dense_domain_rows
+    // A materialized key is more informative than a fixed fraction of
+    // the Cartesian product. Do not infer a key from a partial match.
+    let mut fallback = dense_domain_rows
         .unwrap_or_else(|| {
             left_rows * right_rows * crate::engine::cbo::cbo_consts().default_join_selectivity()
         })
         .max(keyset_floor)
-        .clamp(0.0, left_rows * right_rows)
+        .clamp(0.0, left_rows * right_rows);
+    if fallback > left_rows && derived_join_covers_key(right, right_keys) {
+        fallback = left_rows;
+    }
+    if fallback > right_rows && derived_join_covers_key(left, left_keys) {
+        fallback = right_rows;
+    }
+    fallback
 }
 
 pub(super) fn estimate_dense_filtered_domain_join_rows(
@@ -3465,7 +3559,49 @@ pub(super) fn estimate_index_nlj_rows(
         };
         return (left_rows * kept_rate).max(1.0);
     }
+    let rows_per_lookup = index_nlj_matches_per_probe(
+        left,
+        right_table,
+        right_index,
+        eq_prefix_len,
+        condition,
+        left_rows,
+    );
+    let matched = (left_rows * rows_per_lookup).max(1.0);
+    // A LEFT join emits every outer (preserved) row at least once, even
+    // when the inner index lookup is selective enough that
+    // `rows_per_lookup < 1`. Floor the estimate at `left_rows` so the
+    // outer-join output never collapses below its preserved side — mirrors
+    // the hash-join path. Inner joins keep the raw matched estimate.
+    if matches!(join_type, JoinType::Left) {
+        matched.max(left_rows)
+    } else {
+        matched
+    }
+}
+
+/// Keep probe cost and output cardinality on the same fanout estimate.
+fn index_nlj_matches_per_probe(
+    left: &PhysicalPlan,
+    right_table: &PlanTable,
+    right_index: &IndexSchema,
+    eq_prefix_len: usize,
+    condition: Option<&Expr>,
+    left_rows: f64,
+) -> f64 {
     let right_total_rows = right_table.schema.stats.row_count.max(1) as f64;
+    // A leading range has no equality prefix. Its population is the whole
+    // index, not the fallback estimate for a key with unknown cardinality.
+    let fraction = index_nlj_dependent_range_fraction(
+        left,
+        right_table,
+        right_index,
+        eq_prefix_len,
+        condition,
+    );
+    if eq_prefix_len == 0 {
+        return right_total_rows * fraction;
+    }
     let rows_per_lookup = estimate_index_lookup_rows(
         &right_table.schema,
         right_index,
@@ -3485,25 +3621,7 @@ pub(super) fn estimate_index_nlj_rows(
         dense_filtered_domain_rows_for_inlj(left, right_table, right_index, condition, left_rows)
             .map(|rows| (rows / left_rows.max(1.0)).max(rows_per_lookup))
             .unwrap_or(rows_per_lookup);
-    let rows_per_lookup = rows_per_lookup
-        * index_nlj_dependent_range_fraction(
-            left,
-            right_table,
-            right_index,
-            eq_prefix_len,
-            condition,
-        );
-    let matched = (left_rows * rows_per_lookup).max(1.0);
-    // A LEFT join emits every outer (preserved) row at least once, even
-    // when the inner index lookup is selective enough that
-    // `rows_per_lookup < 1`. Floor the estimate at `left_rows` so the
-    // outer-join output never collapses below its preserved side — mirrors
-    // the hash-join path. Inner joins keep the raw matched estimate.
-    if matches!(join_type, JoinType::Left) {
-        matched.max(left_rows)
-    } else {
-        matched
-    }
+    rows_per_lookup * fraction
 }
 
 /// PG-style semi/anti selectivity for the INLJ shape. Estimates the

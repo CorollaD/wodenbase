@@ -1028,6 +1028,36 @@ fn fixed_target_restore_resumes_only_verified_base_blocks_after_recovery_interru
     )
     .is_err());
     assert!(!target.exists());
+    assert_eq!(
+        DirectoryOperation::inspect(&target, "restore-work").unwrap()["workspace"],
+        "INTERRUPTED_PRIVATE"
+    );
+    // Opening either an absent or an empty destination must not bootstrap an
+    // empty database and make the retained restore impossible to resume.
+    for empty_directory in [false, true] {
+        if empty_directory {
+            fs::create_dir(&target).unwrap();
+        }
+        match super::lock_data_directory(&target) {
+            Err(error) => assert!(error.message().contains("restore"), "{error:?}"),
+            Ok(_) => panic!("server startup admitted an interrupted restore"),
+        }
+        match StorageQueryEngine::open(&target) {
+            Err(error) => assert!(error.message().contains("restore"), "{error:?}"),
+            Ok(engine) => {
+                engine.shutdown().unwrap();
+                panic!("interrupted restore target was opened as an empty database");
+            }
+        }
+        assert_eq!(target.exists(), empty_directory);
+        if empty_directory {
+            assert!(fs::read_dir(&target).unwrap().next().is_none());
+        }
+        assert_eq!(
+            DirectoryOperation::inspect(&target, "restore-work").unwrap()["workspace"],
+            "INTERRUPTED_PRIVATE"
+        );
+    }
     let report = super::restore::restore_with_resume(
         &f.repository,
         Some(&f.base),
@@ -2486,4 +2516,102 @@ fn audit_reports_gc_removes_orphaned_cold_catalog_branch() {
     let current = repo.position().unwrap();
     repo.visit_since(&current, &old, |_| Ok(())).unwrap();
     assert_eq!(repo.gc_history().unwrap(), 0);
+}
+
+#[test]
+fn restore_startup_rejects_active_operation_before_creating_database_files() {
+    let f = Fixture::new();
+    let target = fs::canonicalize(f.root.path())
+        .unwrap()
+        .join("active-restore");
+    let checked = target.clone();
+    super::faults::install("restore_base_cached", &target, move || {
+        assert_eq!(
+            DirectoryOperation::inspect(&checked, "restore-work")?["workspace"],
+            "ACTIVE"
+        );
+        assert!(super::lock_data_directory(&checked).is_err());
+        assert!(StorageQueryEngine::open(&checked).is_err());
+        assert!(!checked.exists());
+        Ok(())
+    });
+    super::restore::restore_with_resume(
+        &f.repository,
+        Some(&f.base),
+        None,
+        super::restore::Target::Base,
+        &target,
+        None,
+        false,
+        true,
+    )
+    .unwrap();
+    let reader = StorageQueryEngine::open(&target).unwrap();
+    assert!(reader.execute("SELECT v FROM t WHERE id=1").is_ok());
+    reader.shutdown().unwrap();
+}
+
+#[test]
+fn restore_startup_admits_complete_publication_with_retained_private_payload() {
+    for writable in [false, true] {
+        let f = Fixture::new();
+        let target = fs::canonicalize(f.root.path())
+            .unwrap()
+            .join("installed-restore");
+        super::faults::fail("restore_installed", &target);
+        assert!(super::restore::restore_with_resume(
+            &f.repository,
+            Some(&f.base),
+            None,
+            super::restore::Target::Base,
+            &target,
+            None,
+            writable,
+            true,
+        )
+        .is_err());
+        assert_eq!(
+            DirectoryOperation::inspect(&target, "restore-work").unwrap()["workspace"],
+            "INTERRUPTED_PRIVATE"
+        );
+        let reader = StorageQueryEngine::open(&target).unwrap();
+        let QueryResponse::ResultSet(rows) = reader.execute("SELECT v FROM t WHERE id=1").unwrap()
+        else {
+            panic!("expected restored rows")
+        };
+        assert_eq!(rows.rows, vec![vec![Value::Int(10)]]);
+        reader.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn restore_startup_rejects_corrupt_ownership_but_allows_cleaned_registration() {
+    let root = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let parent = fs::canonicalize(root.path()).unwrap();
+    let target = parent.join("registered");
+    let operation = DirectoryOperation::new(&target, "restore-work").unwrap();
+    drop(operation);
+    let journal = fs::read_dir(&parent)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "lock"))
+        .unwrap();
+    let original = fs::read(&journal).unwrap();
+    fs::write(&journal, b"unsupported ownership journal").unwrap();
+    assert!(super::lock_data_directory(&target).is_err());
+    assert!(StorageQueryEngine::open(&target).is_err());
+    assert!(!target.exists());
+    fs::write(&journal, original).unwrap();
+    let original_permissions = fs::metadata(&journal).unwrap().permissions();
+    let mut permissions = original_permissions.clone();
+    permissions.set_readonly(true);
+    fs::set_permissions(&journal, permissions).unwrap();
+    assert_eq!(
+        DirectoryOperation::inspect(&target, "restore-work").unwrap()["workspace"],
+        "NO_PRIVATE_PAYLOAD"
+    );
+    let engine = StorageQueryEngine::open(&target).unwrap();
+    engine.execute("CREATE TABLE fresh(id INT)").unwrap();
+    engine.shutdown().unwrap();
+    fs::set_permissions(&journal, original_permissions).unwrap();
 }

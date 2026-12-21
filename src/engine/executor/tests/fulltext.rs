@@ -1866,8 +1866,8 @@ fn fulltext_weighted_groups_and_proximity_obey_membership() {
         ("\"alpha beta\"@2", vec!["1", "3"]),
         ("\"alpha beta\" @3", vec!["1", "2", "3"]),
         ("\"alpha alpha\"@2", vec!["3"]),
-        ("alpha ~alpha", vec![]),
-        ("~gamma", vec!["1", "4"]),
+        ("alpha ~alpha", vec!["1", "2", "3", "5"]),
+        ("~gamma", vec![]),
     ] {
         let expr = format!("MATCH(a,b) AGAINST('{query}' IN BOOLEAN MODE)");
         for filter in [expr.clone(), format!("{expr}<>0")] {
@@ -1895,7 +1895,7 @@ fn fulltext_weighted_groups_and_proximity_obey_membership() {
     assert!(v[0] > 0.0);
     assert!((v[1] - v[0] * 1.5).abs() < 1e-12);
     assert!((v[2] - v[0] * 0.5).abs() < 1e-12);
-    assert!((v[3] + v[0]).abs() < 1e-12);
+    assert_eq!(v[3], 0.0);
 }
 
 /// P1-B: prefix `word*` hits must participate in BM25. Previously

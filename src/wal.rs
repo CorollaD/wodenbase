@@ -9463,6 +9463,99 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_ambiguous_zero_filled_frontier_and_complete_history() {
+        for written in [WAL_FRAME_HEADER_LEN, 512, 4096] {
+            let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+            let mut log = LogManager::open(dir.path()).unwrap();
+            log.append(1, WalPayload::BeginTxn { start_scn: 1 })
+                .unwrap();
+            log.append(
+                1,
+                WalPayload::CommitTxn {
+                    commit_scn: 2,
+                    commit_unix_us: 0,
+                    binlog: None,
+                },
+            )
+            .unwrap();
+            log.flush().unwrap();
+            let path = log.path().to_owned();
+            let prefix = log.active_info.size_bytes;
+            drop(log);
+            let frame = encode_record(&WalRecord {
+                source_time_us: 17,
+                lsn: 3,
+                prev_txn_lsn: 0,
+                txn_id: 2,
+                payload: WalPayload::FullPageImage {
+                    path: "objects/tables/1/1.heap".into(),
+                    page_id: 1,
+                    after: vec![0xa5; 8192],
+                },
+            })
+            .unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.truncate(prefix as usize);
+            bytes.extend_from_slice(&frame[..written]);
+            bytes.resize(prefix as usize + frame.len() + 8192, 0);
+            fs::write(&path, &bytes).unwrap();
+            // Inspection, sealed history and replication must not repair data.
+            assert!(scan_segment_with_id(&path, 1, false).is_err());
+            for mode in [WalReadMode::Strict, WalReadMode::ReadOnly] {
+                assert!(scan_segment_inner_with_mode(&path, 1, true, mode).is_err());
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            // Invalid semantics cannot be reclassified as a torn append.
+            for field in [8usize, 16, 32, 34] {
+                let mut invalid = bytes.clone();
+                let at = prefix as usize + field;
+                if field == 8 {
+                    invalid[at..at + 8].fill(0);
+                } else {
+                    invalid[at..at + 2].fill(255);
+                }
+                fs::write(&path, &invalid).unwrap();
+                assert!(scan_segment_with_id(&path, 1, true).is_err());
+                assert_eq!(fs::read(&path).unwrap(), invalid);
+            }
+            // Scan inside the claimed payload too: a corrupted length may
+            // extend over a complete later transaction decision.
+            let later = encode_record(&WalRecord {
+                source_time_us: 18,
+                lsn: 4,
+                prev_txn_lsn: 3,
+                txn_id: 2,
+                payload: WalPayload::CommitTxn {
+                    commit_scn: 3,
+                    commit_unix_us: 0,
+                    binlog: None,
+                },
+            })
+            .unwrap();
+            let mut middle = bytes.clone();
+            let at = prefix as usize + written + 64;
+            middle[at..at + later.len()].copy_from_slice(&later);
+            fs::write(&path, &middle).unwrap();
+            assert!(scan_segment_with_id(&path, 1, true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), middle);
+            let mut nonzero_suffix = bytes.clone();
+            *nonzero_suffix.last_mut().unwrap() = 1;
+            fs::write(&path, &nonzero_suffix).unwrap();
+            assert!(scan_segment_with_id(&path, 1, true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), nonzero_suffix);
+            fs::write(&path, &bytes).unwrap();
+            assert!(scan_segment_with_id(&path, 1, true).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            // Repeated recovery attempts must preserve the evidence rather
+            // than silently discard a frame that might have been acknowledged.
+            for _ in 0..2 {
+                assert!(LogManager::open(dir.path()).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
     fn wal_scan_rejects_checksum_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
@@ -9483,6 +9576,9 @@ mod tests {
             file.sync_data().unwrap();
         }
 
+        // A checksum failure in a complete small frame is ambiguous, even
+        // when it is last: retain fail-closed recovery as well as inspection.
+        assert!(scan_segment(&path, true).is_err());
         let err = scan_segment(&path, false).unwrap_err();
         assert_eq!(err.code(), 1030);
         assert!(err.message().contains("frame checksum mismatch"));

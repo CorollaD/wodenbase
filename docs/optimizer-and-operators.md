@@ -22,6 +22,12 @@ rows scanned or probed. A scan can read a million rows and return only one
 hundred. Join fanout, skew, stale statistics, and missing correlation information
 can make estimates differ from observations.
 
+When statistics are missing for a materialized derived table, the optimizer
+can use a projected primary key, unique key, or complete grouping key to
+estimate equality join fanout. Matching just part of a composite key does
+not establish uniqueness. These estimates affect plan costs only. The
+executor still checks each match and preserves duplicates.
+
 Costs rank alternative plans; they are not elapsed milliseconds. JSON EXPLAIN
 exposes cost, memory, and spill estimates for diagnosis. Inspect cost settings
 with `SHOW VARIABLES LIKE 'cbo_%'`; global changes can invalidate cached plans
@@ -81,6 +87,12 @@ cost is higher.
 | `VectorIndexScan` | HNSW/IVF vector KNN | After candidates are generated, re-ranks using MVCC-visible heap vectors; the approximate index affects recall but never relaxes visibility |
 | `VectorBruteScan` | Exact brute-force KNN | Scans all visible vectors with a bounded Top-K; materializes only the winners |
 
+On selective scans with wide output, the executor can evaluate leading
+simple conditions in an AND expression before decoding the remaining
+columns. Only a definite false result rejects a row at this stage. The
+full filter still runs for surviving rows, including those with an unknown
+result, so later expressions retain their SQL warning and NULL behavior.
+
 Covering access still respects heap MVCC visibility. A partition's local
 index order is not automatically a global order; cross-partition results can
 require a Sort.
@@ -124,6 +136,20 @@ See [automatic Zone Maps](zone-maps.md) for pruning and transaction visibility.
 The optimizer compares legal join orders and algorithms using cardinality,
 available indexes, ordering, memory, and hints. Outer joins, SEMI/ANTI joins,
 and correlated Apply operators constrain reordering to preserve SQL semantics.
+
+For a left join followed by an independent inner join, the optimizer can
+compare the written order with a plan that filters the preserved input
+first. For `*` and `alias.*`, the optimizer considers this alternative
+when predicates are safe to reorder and the inner join is expected to
+eliminate most rows from a large input. Wildcard columns follow the original
+SQL scope and column order, including when the physical join order changes.
+
+A correlated `EXISTS` or `NOT EXISTS` can become a semi or anti join even
+when an inner table reuses an outer alias. For eligible equality predicates
+the optimizer resolves references in their original scopes and assigns
+private aliases to conflicting inputs. The optimizer keeps the subquery boundary when it
+cannot prove the binding or when moving the predicate could change
+warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
 
 ### Join Algorithm Selection
 
@@ -189,6 +215,14 @@ the general path.
 DISTINCT uses `StreamingDistinct` when the input is already sorted by the
 projection keys; otherwise `Projection { distinct: true }` uses spillable
 hash-deduplication semantics.
+
+For a simple derived table, `SELECT COUNT(x) FROM (SELECT DISTINCT v AS x
+FROM t) d` can use `COUNT(DISTINCT v)` directly. Both forms ignore NULL.
+The rewrite requires a single projected column and preserves the inner
+filter. Computed keys, multiple keys, grouping, and inner pagination keep
+their query boundary. A scalar `COUNT(*)` can consume distinct rows directly,
+including the NULL representative, without restoring their original order
+after a spill. Consumers that depend on order retain the stable path.
 
 ### Sorting and LIMIT
 

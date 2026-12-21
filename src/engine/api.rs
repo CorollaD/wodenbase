@@ -637,6 +637,10 @@ pub(crate) fn clear_statement_now_freeze() {
 /// Nested operators and unwinding restore the worker's preceding context.
 pub(crate) struct StatementNowScope(Option<i64>);
 impl StatementNowScope {
+    pub(crate) fn fresh() -> Self {
+        Self(STMT_NOW_MICROS.with(|slot| slot.replace(None)))
+    }
+
     pub(crate) fn enter(micros: i64) -> Self {
         Self(STMT_NOW_MICROS.with(|slot| slot.replace(Some(micros))))
     }
@@ -2899,6 +2903,8 @@ pub struct SessionContext {
     /// governed shared object before the handshake; embedded callers leave it
     /// unset because they are not registered server connections.
     pub(crate) status: Option<Arc<crate::engine::status_counters::SessionStatus>>,
+    /// Negotiated transport state survives session and account resets.
+    pub(crate) protocol_compressed: bool,
     pub ssl_cipher: Option<String>,
     pub ssl_version: Option<String>,
     pub x509_subject: Option<String>,
@@ -3759,6 +3765,9 @@ pub struct CteResult {
     /// Defaults to 1 (no sharing) for results built outside the
     /// materialisation path (EXPLAIN stubs, recursive bodies).
     pub consumer_count: usize,
+    /// Output slot sets for join cardinality estimation only. Not an
+    /// execution constraint (nullable keys, coercions and collation changes).
+    pub(crate) join_keys: Vec<Vec<usize>>,
 }
 
 impl CteResult {
@@ -3779,6 +3788,7 @@ impl CteResult {
             stats: None,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         })
     }
 
@@ -3799,6 +3809,7 @@ impl CteResult {
             estimated_rows,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3820,6 +3831,7 @@ impl CteResult {
             estimated_rows,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3844,6 +3856,7 @@ impl CteResult {
             estimated_rows,
             spill: Some(spill),
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3860,6 +3873,7 @@ impl CteResult {
             estimated_rows,
             spill: None,
             consumer_count: 1,
+            join_keys: Vec::new(),
         }
     }
 
@@ -3940,6 +3954,7 @@ impl SessionContext {
             connection_quota_released: false,
             connection_id: 1,
             status: None,
+            protocol_compressed: false,
             ssl_cipher: None,
             ssl_version: None,
             x509_subject: None,
@@ -4060,6 +4075,7 @@ impl SessionContext {
         fresh.connection_id = self.connection_id;
         fresh.client_found_rows = self.client_found_rows;
         fresh.status = self.status.clone();
+        fresh.protocol_compressed = self.protocol_compressed;
         fresh.ssl_cipher = self.ssl_cipher.clone();
         fresh.ssl_version = self.ssl_version.clone();
         fresh.x509_subject = self.x509_subject.clone();
@@ -4281,14 +4297,15 @@ impl SessionContext {
     }
 
     pub fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), QueryError> {
-        self.set_user_variable_with_precision(name, value, None)
+        self.set_user_variable_with_metadata(name, value, None, None)
     }
 
-    pub(crate) fn set_user_variable_with_precision(
+    pub(crate) fn set_user_variable_with_metadata(
         &mut self,
         name: &str,
         value: Value,
         fsp: Option<u8>,
+        collation: Option<u16>,
     ) -> Result<(), QueryError> {
         let mut buffer = [0u8; 32];
         // MySQL stores DATE/TIME/DATETIME/TIMESTAMP assignments as text.
@@ -4322,8 +4339,19 @@ impl SessionContext {
             }
             other => other,
         };
+        // Store derivation together with the value so snapshots and subsequent
+        // SET NAMES changes cannot re-interpret an existing variable.
+        let collation = match &value {
+            Value::String(_) | Value::SmallString(_) => collation.or_else(|| {
+                crate::charset::resolve_collation(&self.collation_connection)
+                    .ok()
+                    .map(|c| c.id)
+            }),
+            Value::Bytes(_) => Some(crate::charset::BINARY_COLLATION_ID),
+            _ => None,
+        };
         self.user_variables
-            .insert(normalize_user_variable_name(name), value)?;
+            .insert(normalize_user_variable_name(name), value, collation)?;
         self.mark_pfs_variables_dirty();
         Ok(())
     }
@@ -4376,6 +4404,12 @@ impl SessionContext {
 
     pub fn set_warnings(&mut self, warnings: impl Into<SqlWarnings>) {
         self.warnings = warnings.into();
+        // Suppressed notes must neither consume max_error_count slots nor
+        // contribute to the protocol warning count.
+        if !self.sysvars.sql_notes {
+            self.warnings
+                .retain(|condition| condition.level() != crate::error::ConditionLevel::Note);
+        }
         // Internal diagnostics remain available to strict conversion and
         // stored-program handlers until execution finishes. Only the client
         // condition area is truncated; counts include discarded conditions.

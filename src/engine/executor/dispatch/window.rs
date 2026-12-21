@@ -633,8 +633,8 @@ fn prepare_window_execution(
     }
     // Bind ordinary aliases before the inner projection gets private names.
     // Window aliases have already been rejected above.
+    crate::planner::resolve_group_by_refs(db, &mut stmt);
     if stmt.having.is_some() {
-        crate::planner::resolve_group_by_refs(db, &mut stmt);
         crate::planner::resolve_having_aliases(&mut stmt);
     }
     struct WindowAliases<'a>(&'a std::collections::HashMap<String, Expr>);
@@ -657,7 +657,7 @@ fn prepare_window_execution(
     }
     // Input columns take precedence over SELECT aliases in window keys.
     let input_names: std::collections::HashSet<String> =
-        if aliases.iter().any(|(_, e)| !expr_has_window(e)) {
+        if stmt.group_by.is_empty() && aliases.iter().any(|(_, e)| !expr_has_window(e)) {
             let mut source_select = stmt.clone();
             source_select.projection = vec![SelectItem::Wildcard];
             source_select.order_by.clear();
@@ -672,7 +672,11 @@ fn prepare_window_execution(
         };
     let window_aliases = aliases
         .iter()
-        .filter(|(a, e)| !expr_has_window(e) && !input_names.contains(&a.to_ascii_lowercase()))
+        .filter(|(a, e)| {
+            stmt.group_by.is_empty()
+                && !expr_has_window(e)
+                && !input_names.contains(&a.to_ascii_lowercase())
+        })
         .map(|(a, e)| (a.to_ascii_lowercase(), e.clone()))
         .collect();
     for item in &mut stmt.projection {
@@ -904,9 +908,11 @@ fn prepare_window_execution(
             }
         }
     }
+    crate::planner::bind_window_group_keys(db, &inner_stmt, &mut window_specs)?;
     // Materialize each dependency with a unique identity; never collapse a.x
     // and b.x to their common display name at the window boundary.
     struct WindowDeps<'a> {
+        groups: &'a [Expr],
         projection: &'a mut Vec<SelectItem>,
         bindings: Vec<(Expr, String)>,
         window_outputs: Vec<String>,
@@ -926,7 +932,12 @@ fn prepare_window_execution(
                         ..
                     }
             );
-            if !subquery && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            // Project grouped expressions as a whole. Lifting just the
+            // identifiers inside a group key would require ungrouped columns.
+            if !subquery
+                && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !self.groups.contains(expr)
+            {
                 return;
             }
             if let Some((_, alias)) = self.bindings.iter().find(|(key, _)| key == expr) {
@@ -955,6 +966,7 @@ fn prepare_window_execution(
         }
     }
     let mut deps = WindowDeps {
+        groups: &inner_stmt.group_by,
         // Direct projections already materialize these exact input columns.
         // Reuse their unique output identities for window dependencies rather
         // than retaining a second copy of every partition/order/argument lane.
@@ -963,9 +975,13 @@ fn prepare_window_execution(
             .iter()
             .filter_map(|item| match item {
                 SelectItem::Expr {
-                    expr: expr @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+                    expr,
                     alias: Some(alias),
-                } => Some((expr.clone(), alias.clone())),
+                } if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    || inner_stmt.group_by.contains(expr) =>
+                {
+                    Some((expr.clone(), alias.clone()))
+                }
                 _ => None,
             })
             .collect(),

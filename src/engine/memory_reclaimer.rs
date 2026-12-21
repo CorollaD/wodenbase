@@ -1168,18 +1168,12 @@ struct PressureSample {
     cache: Option<(u64, u64)>,
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn pressure_limits(detected: usize, runtime: u64) -> (u64, u64) {
     use crate::engine::executor::mem_budget;
+    let (ordinary, compensation) = mem_budget::physical_admission_limits(detected);
     (
-        pressure_limit_after_runtime_reservation(
-            mem_budget::operational_limit_for_target(detected) as u64,
-            runtime,
-        ),
-        pressure_limit_after_runtime_reservation(
-            mem_budget::managed_limit_for_target(detected) as u64,
-            runtime,
-        ),
+        pressure_limit_after_runtime_reservation(ordinary as u64, runtime),
+        pressure_limit_after_runtime_reservation(compensation as u64, runtime),
     )
 }
 
@@ -1229,15 +1223,11 @@ fn sample_pressure(
         );
     }
     PENDING_GROWTH.store(pending, Ordering::Release);
-    let (normal, rollback) = mem_budget::admission_limits(capacity);
-    let limits = (
-        if host.critical {
-            0
-        } else {
-            (normal as u64).saturating_sub(reserved)
-        },
-        (rollback as u64).saturating_sub(reserved),
-    );
+    // WB_MEMORY_LIMIT caps governed ownership, not allocator/runtime RSS.
+    // The logical gate has already enforced that cap. Physical admission
+    // independently protects host/cgroup headroom, including untracked bytes.
+    let (normal, rollback) = pressure_limits(capacity, reserved);
+    let limits = (if host.critical { 0 } else { normal }, rollback);
     // A shared cgroup includes other processes. Apply its own limits at
     // each level, never charge siblings against this instance's user cap.
     #[cfg(target_os = "linux")]

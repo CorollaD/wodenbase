@@ -24,6 +24,11 @@ LIKE matches Tables_in_<db>. Plain SHOW TABLES returns only the first column. Th
 
 See [ordered columns and wire types](result-columns.md#show-full-tables). Reading this metadata does not itself commit user DML.
 
+After restart or descriptor cache eviction, loading foreign-key metadata preserves
+the committed definition version. A cold `SHOW FULL TABLES` does not require a
+retry merely to rebuild runtime metadata. A concurrent definition change can
+still return error 1412; retry the metadata query in that case.
+
 ## Examples
 
 ```sql

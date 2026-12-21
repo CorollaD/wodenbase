@@ -35,6 +35,9 @@ Result: 2026
 
 - See [interval units](README.md#interval-units) for supported units, compound values, and operator restrictions.
 
+A complete date string such as `'2024-05-06'` has a midnight time component.
+`EXTRACT(HOUR_SECOND FROM '2024-05-06')` therefore returns 0.
+
 ## Related Functions
 
 [`DATE`](date.md), [`TIME`](time.md), [`TIMESTAMP`](timestamp.md).

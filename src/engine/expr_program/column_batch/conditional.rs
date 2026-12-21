@@ -266,6 +266,42 @@ impl<'a> Conditional<'a> {
         }) {
             return None;
         }
+        // A single searched condition over dense signed lanes needs no
+        // per-row domain dispatch or search through the branch list. Binding
+        // already proved that both alternatives can be evaluated eagerly.
+        if self.family == Family::Signed && base.is_none() && cases.len() == 1 {
+            if let (
+                ColumnVector::I64 {
+                    data: mask,
+                    nulls: cond_valid,
+                },
+                ColumnVector::I64 {
+                    data: yes,
+                    nulls: yes_valid,
+                },
+                Some(ColumnVector::I64 {
+                    data: no,
+                    nulls: no_valid,
+                }),
+            ) = (cases[0].as_ref(), results[0].as_ref(), otherwise.as_deref())
+            {
+                let n = batch.num_rows();
+                if [cond_valid, yes_valid, no_valid]
+                    .iter()
+                    .all(|bits| bits.as_ref().is_none_or(|b| b.count_ones() == n))
+                {
+                    let mut data = Vec::with_capacity(n);
+                    for start in (0..n).step_by(64) {
+                        crate::engine::cancel::check_cancelled().ok()?;
+                        let end = start.saturating_add(64).min(n);
+                        data.extend(
+                            (start..end).map(|i| if mask[i] != 0 { yes[i] } else { no[i] }),
+                        );
+                    }
+                    return Some(ColumnVector::I64 { data, nulls: None });
+                }
+            }
+        }
         // Simple CASE compares integer bit patterns, including mixed signs.
         let numeric = |column: &ColumnVector, row| -> Option<u64> {
             if column.is_null(row) {

@@ -533,8 +533,9 @@ pub(crate) fn coerce_f64(jsonb: &[u8]) -> f64 {
         Ok(r) => {
             if let Some(f) = r.as_f64() {
                 f
-            } else if let Some(s) = r.as_str() {
-                s.trim().parse().unwrap_or(0.0)
+            } else if r.json_type() == JsonType::String {
+                // Temporal scalars also have a text payload, but no numeric prefix.
+                crate::util::decimal::parse_lenient_f64(r.as_str().unwrap_or_default()).value
             } else if let Some(b) = r.as_bool() {
                 if b {
                     1.0

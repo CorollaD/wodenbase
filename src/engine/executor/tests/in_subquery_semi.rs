@@ -1011,3 +1011,191 @@ fn grouped_count_witness_matches_full_aggregation_and_observable_counts() {
         assert_eq!(HITS.load(Relaxed) > before, eligible, "{sql}");
     }
 }
+
+#[test]
+fn alias_shadowing_anti_join_over_grouped_input() {
+    let setup = [
+        "CREATE TABLE orders (customer INT, revision INT)",
+        "CREATE TABLE notes (cid INT, label INT)",
+        "CREATE TABLE blocked (cid INT, enabled INT)",
+        "INSERT INTO orders VALUES (1,1),(1,2),(2,3),(3,4),(NULL,5)",
+        "INSERT INTO notes VALUES (1,10),(2,20),(2,21)",
+        "INSERT INTO blocked VALUES (1,1),(1,1),(2,0),(NULL,1)",
+    ];
+    let sql = "SELECT q.*, x.label FROM
+        (SELECT customer, MAX(revision) AS rev FROM orders GROUP BY customer) q
+        LEFT JOIN notes x ON x.cid=q.customer
+        WHERE NOT EXISTS (SELECT 1 FROM blocked X WHERE X.cid=q.customer AND enabled=1)
+        ORDER BY q.rev, x.label";
+    let expected = vec![
+        vec![Value::Int(2), Value::Int(3), Value::Int(20)],
+        vec![Value::Int(2), Value::Int(3), Value::Int(21)],
+        vec![Value::Int(3), Value::Int(4), Value::Null],
+        vec![Value::Null, Value::Int(5), Value::Null],
+    ];
+    assert_eq!(run(&setup, sql), expected);
+    let plan = explain_tree(&setup, sql).to_ascii_lowercase();
+    assert!(
+        plan.contains("anti join") && !plan.contains("apply"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn alias_shadowing_keeps_inner_columns_and_repeated_outer_bindings_separate() {
+    let setup = [
+        "CREATE TABLE parent (id INT, k INT)",
+        "CREATE TABLE detail (id INT, k INT, active INT)",
+        "CREATE TABLE marker (mid INT)",
+        "INSERT INTO parent VALUES (1,10),(2,20),(3,30),(4,NULL)",
+        "INSERT INTO detail VALUES (1,30,1),(2,20,0),(3,10,1),(3,10,1),(4,NULL,1)",
+        "INSERT INTO marker VALUES (1),(2),(3),(4)",
+    ];
+    // The outer name deliberately occupies the first internal alias candidate.
+    // k and active in each inner block bind locally, including the bare k.
+    let sql = "SELECT p.id, x.mid FROM parent p JOIN marker x ON p.id=x.mid
+               JOIN marker __SJ_SRC_0 ON __SJ_SRC_0.mid=p.id
+               WHERE EXISTS (SELECT 1 FROM detail x WHERE p.k=k AND x.active=1)
+                 AND NOT EXISTS (SELECT 1 FROM detail x WHERE x.id=p.id AND active=0)
+               ORDER BY p.id";
+    assert_eq!(
+        run(&setup, sql),
+        vec![
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(3), Value::Int(3)]
+        ]
+    );
+    let plan = explain_tree(&setup, sql).to_ascii_lowercase();
+    assert!(
+        plan.contains("semi join") && plan.contains("anti join") && !plan.contains("apply"),
+        "{plan}"
+    );
+
+    // A table without an explicit alias is visible by its bare name.
+    let sql = "SELECT p.id FROM parent p JOIN marker detail ON p.id=detail.mid
+        WHERE EXISTS (SELECT 1 FROM detail WHERE detail.k=p.k AND detail.active=1)
+        ORDER BY p.id";
+    assert_eq!(
+        run(&setup, sql),
+        vec![vec![Value::Int(1)], vec![Value::Int(3)]]
+    );
+    assert!(explain_tree(&setup, sql)
+        .to_ascii_lowercase()
+        .contains("semi join"));
+}
+
+#[test]
+fn alias_shadowing_rebinds_inner_join_keys_without_capturing_outer_keys() {
+    let setup = [
+        "CREATE TABLE clients (id INT, k INT)",
+        "CREATE TABLE entries (id INT, k INT, tag INT)",
+        "CREATE TABLE tags (id INT, flag INT)",
+        "INSERT INTO clients VALUES (1,10),(2,20),(3,NULL)",
+        "INSERT INTO entries VALUES (1,10,9),(2,10,9),(3,20,8),(4,NULL,9)",
+        "INSERT INTO tags VALUES (8,0),(9,1)",
+    ];
+    let sql = "SELECT c.id FROM clients c LEFT JOIN tags x ON c.id=x.id
+               LEFT JOIN tags y ON c.id=y.id
+               WHERE NOT EXISTS (SELECT 1 FROM entries x JOIN tags y ON x.tag=y.id
+                   WHERE x.k=c.k AND y.flag=1) ORDER BY c.id";
+    assert_eq!(
+        run(&setup, sql),
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+    let plan = explain_tree(&setup, sql).to_ascii_lowercase();
+    // SIP may synthesize an independent IN filter inside the key set.
+    // Compare against disjoint aliases and isolate the lift without SIP.
+    let disjoint = sql
+        .replace(
+            "entries x JOIN tags y ON x.tag=y.id",
+            "entries i JOIN tags t ON i.tag=t.id",
+        )
+        .replace("x.k=c.k AND y.flag=1", "i.k=c.k AND t.flag=1");
+    let reference = explain_tree(&setup, &disjoint).to_ascii_lowercase();
+    assert!(
+        plan.contains("anti join") && plan.contains("distinct"),
+        "{plan}"
+    );
+    assert_eq!(
+        plan.matches("-> apply").count(),
+        reference.matches("-> apply").count(),
+        "{plan}"
+    );
+    with_test_env(&[("WB_SIP_DISABLE", Some("1"))], || {
+        let plan = explain_tree(&setup, sql).to_ascii_lowercase();
+        assert!(
+            plan.contains("anti join") && !plan.contains("apply"),
+            "{plan}"
+        );
+    });
+}
+
+#[test]
+fn alias_shadowing_preserves_conversion_warnings() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE accounts(id INT PRIMARY KEY, key_id INT)",
+        "CREATE TABLE labels(id INT PRIMARY KEY)",
+        "CREATE TABLE checks(key_id INT, text_value VARCHAR(20))",
+        "INSERT INTO accounts VALUES(1,10),(2,20),(3,30)",
+        "INSERT INTO labels VALUES(1),(2)",
+        "INSERT INTO checks VALUES(10,'bad'),(20,'other'),(99,'not matched')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let sql = "SELECT a.id FROM accounts a LEFT JOIN labels x ON a.id=x.id
+        WHERE EXISTS (SELECT 1 FROM checks x WHERE x.key_id=a.key_id AND x.text_value=0)
+        ORDER BY a.id";
+    let evaluate = |mode, sql: &str| {
+        with_test_env(&[("WB_DECORRELATE", Some(mode))], || {
+            let mut session = SessionContext::default();
+            // Merge the streaming worker's deferred warnings into the session.
+            let mut read = |q: &str| {
+                support::result_rows(engine.execute_with_session(&mut session, q).unwrap())
+            };
+            (read(sql), read("SHOW WARNINGS"))
+        })
+    };
+    let projection = "SELECT a.id FROM accounts a LEFT JOIN labels x ON a.id=x.id
+        WHERE NOT EXISTS (SELECT CAST(x.text_value AS SIGNED) FROM checks x WHERE x.key_id=a.key_id)
+        ORDER BY a.id";
+    for query in [sql, projection] {
+        let baseline = evaluate("off", query);
+        assert_eq!(baseline.1.len(), 2, "{query}");
+        for warning in &baseline.1 {
+            assert_eq!(warning[1].to_display_string(), "1292", "{query}");
+        }
+        assert_eq!(evaluate("on", query), baseline, "{query}");
+    }
+}
+
+#[test]
+fn alias_shadowing_preserves_where_zero_date_semantics() {
+    let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "SET sql_mode=''",
+        "CREATE TABLE parents(id INT PRIMARY KEY)",
+        "CREATE TABLE markers(id INT PRIMARY KEY)",
+        "CREATE TABLE events(pid INT, dt DATE NOT NULL, ts DATETIME NOT NULL)",
+        "INSERT INTO parents VALUES(1),(2)",
+        "INSERT INTO markers VALUES(1),(2)",
+        "INSERT INTO events VALUES(1,'0000-00-00','0000-00-00 00:00:00'),(2,'2026-01-01','2026-01-01 00:00:00')",
+    ] {
+        engine.execute_with_session(&mut session,sql).unwrap();
+    }
+    for column in ["dt", "ts"] {
+        for (mode, expected) in [("EXISTS", 1), ("NOT EXISTS", 2)] {
+            let sql = format!(
+                "SELECT p.id FROM parents p JOIN markers x ON p.id=x.id
+                WHERE {mode} (SELECT 1 FROM events x WHERE x.pid=p.id AND x.{column} IS NULL)"
+            );
+            let rows = support::result_rows(
+                support::execute_materialized(&engine, &mut session, &sql).unwrap(),
+            );
+            assert_eq!(rows, vec![vec![Value::Int(expected)]], "{sql}");
+        }
+    }
+}
