@@ -12789,8 +12789,9 @@ fn try_knn_vector_scan(
                 index.vector_meta().default_ef_search.map(u64::from),
                 k,
             ) as f64;
-            let fanout = index.vector_meta().m as f64 + total_rows.max(2.0).ln();
-            ef * fanout * lane_cost
+            let population = filtered_vector::vector_index_population(table, index, total_rows);
+            let fanout = index.vector_meta().m as f64 + population.max(2.0).ln();
+            (ef * fanout).min(population) * lane_cost
         }
         crate::storage::schema::VectorAlgo::Ivf => {
             let nlist = estimate_ivf_lists(db, table, index, total_rows);

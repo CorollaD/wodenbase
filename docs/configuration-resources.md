@@ -1507,6 +1507,14 @@ and persistent forwarding table. After transaction and log initialization, only
 the Zone Map incremental directory is retained, freeing space for index
 validation/rebuild.
 
+REDO bounds its worker count by both file partitions and remaining controlled
+memory headroom, recomputing the limit between heap and index phases. Each
+worker's page-cache, decode and stack envelope leaves progress capacity for the
+coordinator and active records. A small budget can select serial replay even
+when parallel recovery is enabled. Admission still checks current logical and
+physical limits; this policy does not override macOS pressure or guarantee that
+an arbitrarily small quota can recover every workload.
+
 Decoding scratch, the record directory, and navigation state are included in
 controlled memory accounting; an explicit error is returned when the budget is
 insufficient. The page LSN cache is enabled only during recovery and invalidated

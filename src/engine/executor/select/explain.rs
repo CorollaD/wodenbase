@@ -4743,6 +4743,15 @@ fn format_plan_tree_nodes(
             } else if let Some(index) = index {
                 let (algo, effort_key) = vector_access_labels(index);
                 details.push(("vector index", index.name.clone()));
+                if let Some(access) = IndexAccess::from_plan(scalar_access) {
+                    details.push(("scalar index", access.index.name.clone()));
+                } else {
+                    details.push(("scalar access", "scan".to_owned()));
+                }
+                details.push((
+                    "scalar rows",
+                    planner::estimated_rows(scalar_access).to_string(),
+                ));
                 details.push(("algorithm", algo.to_owned()));
                 details.push((effort_key, ef_search.to_string()));
                 details.push(("max_scan_tuples", vector_row_budget(index).to_string()));
