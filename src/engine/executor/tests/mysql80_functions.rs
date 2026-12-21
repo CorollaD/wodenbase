@@ -857,3 +857,155 @@ fn json_member_of_matches_mysql_array_membership_semantics() {
     assert_eq!(err.code(), 3141);
     assert_eq!(err.sql_state(), "22032");
 }
+
+#[test]
+fn json_table_column_charset_and_collation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let row = one_row(
+        &engine,
+        r#"SELECT j.v, COLLATION(j.v), j.v = 'a',
+        COLLATION(j.w), j.w = 'a', j.ord, j.missing, COERCIBILITY(j.v)
+        FROM JSON_TABLE('[{"v":"A","items":["A"]}]', '$[*]' COLUMNS (
+            ord FOR ORDINALITY,
+            v VARCHAR(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH '$.v',
+            NESTED PATH '$.items[*]' COLUMNS (
+                w CHAR(2) COLLATE utf8mb4_general_ci PATH '$',
+                missing VARCHAR(2) CHARACTER SET utf8mb4 PATH '$.x'
+            )
+        )) j"#,
+    );
+    assert_eq!(
+        row,
+        vec![
+            Value::String("A".into()),
+            Value::String("utf8mb4_bin".into()),
+            Value::Int(0),
+            Value::String("utf8mb4_general_ci".into()),
+            Value::Int(1),
+            Value::UInt(1),
+            Value::Null,
+            Value::Int(2),
+        ]
+    );
+    let latin = one_row(
+        &engine,
+        r#"SELECT j.v, CHARSET(j.v), COLLATION(j.v), LENGTH(j.v)
+        FROM JSON_TABLE('{"v":"é"}', '$' COLUMNS(
+            v VARCHAR(3) CHARACTER SET latin1 PATH '$.v'
+        )) j"#,
+    );
+    assert_eq!(
+        latin,
+        vec![
+            Value::String("é".into()),
+            Value::String("latin1".into()),
+            Value::String("latin1_swedish_ci".into()),
+            Value::Int(1)
+        ]
+    );
+    for (decl, code) in [
+        ("VARCHAR(3) CHARACTER SET nonexistent", 1115),
+        ("VARCHAR(3) COLLATE nonexistent", 1273),
+        (
+            "VARCHAR(3) CHARACTER SET utf8mb4 COLLATE latin1_swedish_ci",
+            1253,
+        ),
+        ("INT CHARACTER SET utf8mb4", 1064),
+        ("VARCHAR(3) COLLATE utf8mb4_bin COLLATE utf8mb4_bin", 1064),
+    ] {
+        let sql = format!("SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS(v {decl} PATH '$')) j");
+        assert_eq!(engine.execute(&sql).unwrap_err().code(), code, "{sql}");
+    }
+}
+
+#[test]
+fn json_table_lateral_set_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs (id INT PRIMARY KEY, doc JSON)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO docs VALUES (1,'[1,2]'),(2,'[3]'),(3,'[]')")
+        .unwrap();
+    let branch =
+        "SELECT d.id, j.q FROM docs d JOIN JSON_TABLE(d.doc, '$[*]' COLUMNS(q INT PATH '$')) j";
+    let rows =
+        super::support::query_sorted_rows(&engine, &format!("{branch} UNION ALL SELECT 0,0"));
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(0), Value::Int(0)],
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(2)],
+            vec![Value::Int(2), Value::Int(3)]
+        ]
+    );
+    let rows = super::support::query_rows(
+        &engine,
+        &format!("SELECT * FROM ({branch} UNION {branch}) u ORDER BY id, q"),
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(2)],
+            vec![Value::Int(2), Value::Int(3)]
+        ]
+    );
+}
+
+#[test]
+fn json_table_collated_view_and_derived_union() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_strict_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE docs (id INT PRIMARY KEY, code VARCHAR(8), payload JSON)")
+        .unwrap();
+    engine
+        .execute(
+            r#"INSERT INTO docs VALUES (1,'outer','[{"code":"Ab","price":2}]'),(2,'other','[]')"#,
+        )
+        .unwrap();
+    engine
+        .execute("CREATE TABLE suppliers (id VARCHAR(8) PRIMARY KEY)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO suppliers VALUES ('ab')")
+        .unwrap();
+    engine
+        .execute(
+            r#"CREATE OR REPLACE ALGORITHM = UNDEFINED SQL SECURITY INVOKER VIEW price_view AS
+        SELECT d.id, j.code, j.price
+        FROM docs d JOIN JSON_TABLE(d.payload, '$[*]' COLUMNS(
+            code VARCHAR(8) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci PATH '$.code',
+            price INT PATH '$.price'
+        )) j JOIN suppliers s ON (j.code COLLATE utf8mb4_general_ci) = s.id"#,
+        )
+        .unwrap();
+    let query = "SELECT id, code, price, COLLATION(code) FROM price_view";
+    let expected = vec![
+        Value::Int(1),
+        Value::String("Ab".into()),
+        Value::Int(2),
+        Value::String("utf8mb4_general_ci".into()),
+    ];
+    assert_eq!(one_row(&engine, query), expected);
+    let rows = super::support::query_rows(
+        &engine,
+        r#"SELECT a.id, a.code COLLATE utf8mb4_general_ci AS code
+        FROM (suppliers s JOIN (SELECT d.id, j.code FROM (docs d JOIN JSON_TABLE(d.payload,
+            '$[*]' COLUMNS(code VARCHAR(8) CHARACTER SET utf8mb4 PATH '$.code')) j)) a ON s.id=a.code)
+        UNION ALL SELECT d.id, j.code COLLATE utf8mb4_general_ci AS code
+        FROM (docs d JOIN JSON_TABLE(JSON_EXTRACT(d.payload,'$[*]'),
+            '$[*]' COLUMNS(code VARCHAR(8) CHARACTER SET utf8mb4 PATH '$.code')) j)"#,
+    );
+    assert_eq!(
+        rows,
+        vec![vec![Value::Int(1), Value::String("Ab".into())]; 2]
+    );
+    drop(engine);
+    let engine = open_strict_test_engine(dir.path());
+    assert_eq!(one_row(&engine, query), expected);
+}

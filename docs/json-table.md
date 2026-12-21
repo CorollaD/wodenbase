@@ -24,6 +24,20 @@ Both default to NULL. Defaults are JSON literals inside SQL strings, for example
 ON ERROR is not a catch-all for malformed SQL or paths. Value conversion follows
 the declared SQL type and SQL mode; conversion diagnostics can still be emitted.
 
+Character columns can specify `CHARACTER SET` and `COLLATE` before
+`PATH` or `EXISTS PATH`, including inside `NESTED` clauses. A character
+set without a collation uses its default collation. An incompatible pair
+raises an error. The declared collation is visible through derived tables
+and views.
+
+```sql
+SELECT j.code, COLLATION(j.code), j.code = 'a'
+FROM JSON_TABLE('[{"code":"A"}]', '$[*]' COLUMNS (
+  code VARCHAR(8) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin PATH '$.code'
+)) AS j;
+-- A, utf8mb4_bin, 0
+```
+
 ## Complete example
 
 ```sql
@@ -76,7 +90,10 @@ LATERAL join shapes or recursive references from this capability. Duplicate colu
 names, invalid paths/types and unsupported column options fail explicitly. JSON
 paths and scalar conversion follow the [JSON reference](function/json/README.md).
 JSON_TABLE rows participate in ordinary joins, filtering, aggregation and memory
-admission; it is not a persistent table and cannot be a DML target.
+admission. A set-operation branch can join a preceding table to
+`JSON_TABLE`. The document is evaluated in the scope of each input row
+before combining the branch results. JSON_TABLE is not a persistent table
+and cannot be a DML target.
 
 ## Validation and conversions
 
