@@ -28,7 +28,9 @@ It combines **MySQL syntax and protocol compatibility** with advanced
 PostgreSQL-style features such as sequences, `RETURNING`, and partial indexes,
 aiming to be **the best replacement and upgrade for MySQL databases**.
 
-wodenbase **1.1.2** was released on December 17, 2026. See the
+The current source version is **1.1.3**; see the
+[unreleased 1.1.3 notes](docs/release-notes-1.1.3.md). The latest published release,
+wodenbase **1.1.2**, was released on December 17, 2026. See the
 [1.1.2 release notes](docs/release-notes-1.1.2.md) for features and upgrade steps.
 
 | Core advantage | What it gives you |

@@ -2,7 +2,9 @@
 
 Public product, SQL, deployment, and operations documentation. Start with the
 [project README](../README.md) for downloads and a first query.
-The current release is [wodenbase 1.1.2](release-notes-1.1.2.md), published
+The current source version is **1.1.3**; see the
+[unreleased 1.1.3 notes](release-notes-1.1.3.md). The latest published release is
+[wodenbase 1.1.2](release-notes-1.1.2.md), published
 on December 17, 2026, with PGO packages for macOS Apple Silicon, Linux x86_64,
 Linux ARM64 and Windows x64.
 
@@ -15,6 +17,7 @@ the matching Git tag's documentation. For upgrades, follow
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
+| [wodenbase 1.1.3 Release Notes (Draft)](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [wodenbase 1.1.2 Release Notes](release-notes-1.1.2.md) | Analytical SQL, MyISAM imports, SQL memory limits, online COPY, Windows services and upgrade checks |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
@@ -115,7 +118,7 @@ redirects to the November 24 report; it does not establish a separate measuremen
 
 These notes record the capabilities, interfaces and migration requirements
 of each earlier version.
-For the current version, start with the [1.1.2 release notes](release-notes-1.1.2.md).
+For the latest published release, start with the [1.1.2 release notes](release-notes-1.1.2.md).
 
 | Release | Highlights |
 | --- | --- |

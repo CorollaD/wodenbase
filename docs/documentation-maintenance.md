@@ -5,8 +5,11 @@ documentation from the matching Git tag when operating a downloaded release.
 [Release notes](README.md#getting-started-and-deployment) and dated benchmark
 reports keep their identified versions, settings and evaluation boundaries.
 
-The current package version is `1.1.2`, officially released on December 17,
-2026. The [published release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2)
+The current package version is `1.1.3`; see the
+[draft 1.1.3 notes](release-notes-1.1.3.md) for the planned mainline scope and
+pending integration. The latest published release is
+`1.1.2`, officially released on December 17, 2026.
+The [published release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.2)
 provides PGO packages, build information and SHA-256 checksums. See the
 [1.1.2 release notes](release-notes-1.1.2.md) for changes and upgrade steps. Read
 [current source changes](current-source.md) and

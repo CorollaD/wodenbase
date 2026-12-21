@@ -1,6 +1,10 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.1.2**. See the
+This checkout builds wodenbase **1.1.3**, with matching server and CLI package
+versions. The [draft 1.1.3 notes](release-notes-1.1.3.md) describe the planned
+integration of GitHub main through `45377630`; that runtime snapshot is not
+yet merged into this preparation branch. Persistent format versions are
+unchanged from 1.1.2. See the
 [1.1.2 release notes](release-notes-1.1.2.md) for changes since `v1.1.1`,
 including analytical SQL, JSON writes, resource limits and online COPY.
 
