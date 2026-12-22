@@ -677,6 +677,9 @@ fn execute_explain_inner(
         ));
     };
     prepare_select_for_planning(db, &mut select)?;
+    if session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select);
+    }
     if analyze
         && select.joins.iter().any(|j| j.lateral)
         && select.joins.iter().filter(|j| j.lateral).all(|j| {

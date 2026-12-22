@@ -514,3 +514,151 @@ fn wide_scan_mixed_predicate_skips_false_prefix_before_scalar_evaluation() {
         assert_eq!(warnings[0][1].to_display_string(), "1365");
     }
 }
+
+const PAGE: &str = "SELECT page.label, d.title FROM
+    (SELECT x.* FROM (SELECT * FROM measurements) x,
+      (SELECT k, MAX(rev) AS latest FROM measurements GROUP BY k) g
+      WHERE x.k=g.k AND x.rev=g.latest) page
+    LEFT JOIN (SELECT k, MAX(rev) AS high FROM measurements GROUP BY k) unused ON page.k=unused.k
+    LEFT JOIN lookup_u u ON u.k=page.k AND page.rev=u.rev
+    LEFT JOIN labels d ON page.k=d.k
+    WHERE page.flag IS NULL AND page.k >= 1 LIMIT 0, 2";
+
+#[test]
+fn limited_left_join_prunes_only_proven_keys_and_bounds_derived_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE measurements(k INT,rev INT,label VARCHAR(16),flag INT, payload TEXT, UNIQUE(k,rev))",
+        "INSERT INTO measurements VALUES (1,1,'old',NULL,'x'),(1,2,'excluded',1,'x'),(2,1,'a',NULL,'x'),(3,1,'b',NULL,'x'),(4,1,'c',NULL,'x'),(NULL,1,'nullkey',NULL,'x'),(5,NULL,'nullrev',NULL,'x')",
+        "CREATE TABLE lookup_u(k INT,rev INT,UNIQUE(k,rev))",
+        "INSERT INTO lookup_u VALUES (2,1),(2,2),(NULL,1),(NULL,1)",
+        "CREATE TABLE labels(k INT,title VARCHAR(12))",
+        "INSERT INTO labels VALUES (2,'A'),(2,'B'),(3,'C')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let run = |q: &str| rows_of(engine.execute(q).unwrap().materialize().unwrap());
+    let plan = |q: &str| run(&format!("EXPLAIN ANALYZE {q}"))[0][0].to_display_string();
+    let rows = run(PAGE);
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| matches!(r[0].to_display_string().as_str(), "a" | "b" | "c")));
+    let p = plan(PAGE);
+    assert!(p.matches("Limit 2").count() >= 2, "{p}");
+    assert!(!p.contains("<unused>") && !p.contains("on u "), "{p}");
+    let partial = PAGE.replace(" AND page.rev=u.rev", "");
+    assert!(plan(&partial).contains("on u "), "partial unique key");
+    let referenced = PAGE.replace("d.title", "unused.high, u.rev, d.title");
+    assert!(plan(&referenced).contains("<unused>"));
+    let filtered = PAGE.replace("page.k >= 1", "d.title='C'");
+    assert_eq!(run(&filtered).len(), 1);
+    assert_eq!(run(&filtered)[0][0].to_display_string(), "b");
+    assert_eq!(plan(&filtered).matches("Limit 2").count(), 1);
+    let ordered = PAGE.replace("LIMIT 0, 2", "ORDER BY page.k DESC LIMIT 0, 2");
+    let rows = run(&ordered);
+    assert_eq!(rows[0][0].to_display_string(), "c");
+    assert!(matches!(rows[0][1], Value::Null));
+
+    // Cover the whole result so neither scan order nor hash build side matters.
+    // The excluded latest revision must never resurrect the older row.
+    let full = PAGE.replace("LIMIT 0, 2", "LIMIT 10");
+    let mut actual = run(&full);
+    actual.sort_by_key(|r| (r[0].to_display_string(), r[1].to_display_string()));
+    assert_eq!(
+        actual,
+        vec![
+            vec![Value::String("a".into()), Value::String("A".into())],
+            vec![Value::String("a".into()), Value::String("B".into())],
+            vec![Value::String("b".into()), Value::String("C".into())],
+            vec![Value::String("c".into()), Value::Null],
+        ]
+    );
+    assert_eq!(run(&partial.replace("LIMIT 0, 2", "LIMIT 10")).len(), 6);
+    let dependent = full.replace("ON page.k=d.k", "ON u.k=d.k");
+    assert!(plan(&dependent).contains("on u "));
+    assert_eq!(
+        run(&dependent)
+            .iter()
+            .filter(|r| r[1] == Value::Null)
+            .count(),
+        2
+    );
+    let partial_group = full.replace(
+        "measurements GROUP BY k) unused",
+        "measurements GROUP BY k,rev) unused",
+    );
+    assert!(plan(&partial_group).contains("<unused>"));
+    // The label column can go away, but its non-unique join must still
+    // contribute two copies of 'a'.
+    assert_eq!(run(&full.replace(", d.title", "")).len(), 4);
+    let skip = PAGE.replace("LIMIT 0, 2", "LIMIT 2, 2");
+    assert_eq!(run(&skip).len(), 2);
+    assert!(plan(&skip).contains("Limit 4"));
+    for q in [
+        PAGE.replace("SELECT page.label", "SELECT DISTINCT page.label"),
+        PAGE.replace("SELECT page.label", "SELECT SQL_CALC_FOUND_ROWS page.label"),
+        PAGE.replace("page.label, d.title", "ROW_NUMBER() OVER (ORDER BY page.k)"),
+        PAGE.replace("page.label, d.title", "COUNT(*)"),
+        PAGE.replace("page.label, d.title", "*"),
+        PAGE.replace("page.label", "RAND()"),
+        PAGE.replace("page.k >= 1", "1 / page.k > 0"),
+        PAGE.replace("x.rev=g.latest)", "x.rev=g.latest LIMIT 5)"),
+    ] {
+        let plan = plan(&q);
+        assert!(plan.contains("<unused>"), "{q} {plan}");
+    }
+
+    let mut session = SessionContext::default();
+    let parameterized = PAGE.replace("LIMIT 0, 2", "LIMIT ?, ?");
+    engine
+        .execute_with_session(
+            &mut session,
+            &format!("PREPARE page_stmt FROM '{parameterized}'"),
+        )
+        .unwrap();
+    for (offset, count, expected) in [(0, 1, 1), (1, 3, 3), (2, 3, 2), (4, 2, 0), (0, 4, 4)] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @o={offset}, @n={count}"))
+            .unwrap();
+        let response = engine
+            .execute_with_session(&mut session, "EXECUTE page_stmt USING @o,@n")
+            .unwrap();
+        assert_eq!(rows_of(response.materialize().unwrap()).len(), expected);
+    }
+}
+
+#[test]
+fn limited_left_join_respects_null_safe_equality_and_typed_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(k VARCHAR(8), rev INT, flag CHAR(1), ts DATETIME)",
+        "INSERT INTO events VALUES ('x',1,NULL,'2024-03-01'), ('X',2,NULL,'2024-02-01'), ('y',1,NULL,'2024-04-01'), ('z',2,'1','2024-04-02')",
+        "CREATE TABLE tags(k CHAR(1) UNIQUE, title VARCHAR(10))",
+        "INSERT INTO tags VALUES (NULL,'first'),(NULL,'second')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let run = |q: &str| rows_of(engine.execute(q).unwrap().materialize().unwrap());
+    let plan = |q: &str| run(&format!("EXPLAIN ANALYZE {q}"))[0][0].to_display_string();
+    let q = "SELECT e.k, DATE_FORMAT(e.ts,'%Y'), CONCAT_WS(' ',e.k,e.flag)
+        FROM (SELECT a.* FROM (SELECT * FROM events WHERE 1=1) a,
+                (SELECT MAX(b.rev) AS rev,b.k FROM events b GROUP BY b.k) g
+              WHERE a.k=g.k AND a.rev=g.rev) e
+        LEFT JOIN (SELECT k,MIN(rev) AS low FROM events GROUP BY k) redundant ON e.k=redundant.k
+        LEFT JOIN tags t ON t.k <=> e.flag
+        WHERE 1=1 AND ISNULL(e.flag) AND e.ts >= STR_TO_DATE('2024-03-01 00:00:00','%Y-%m-%d %H:%i:%s') LIMIT 0,8";
+    let p = plan(q);
+    assert!(
+        p.matches("Limit 8").count() >= 2 && !p.contains("<redundant>"),
+        "{p}"
+    );
+    let rows = run(q);
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r[0].to_display_string() == "y" && r[1].to_display_string() == "2024"));
+    assert_eq!(run(&q.replace("<=>", "=")).len(), 1);
+}
