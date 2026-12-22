@@ -34,6 +34,12 @@ engine initialization, and binary log initialization diagnostics. The default is
 The `engine_init` timing covers database initialization and is distinct from
 the total server startup time. This option does not control runtime query logs.
 
+On Windows, when a MySQL or HTTPS listener uses TLS, a worker initializes
+the TLS provider's secure random source before the server reports readiness.
+This one-time work can overlap storage recovery and replication startup. A failure
+stops startup. Debug logging reports the worker time as `tls_random_init`.
+Each connection still performs its own negotiated handshake.
+
 On Unix, the single-use binlog recovery handoff checks file contents with
 streaming SHA-256 fingerprints as well as file metadata. Same-size writes
 within one filesystem timestamp tick cannot reuse stale validation. These
@@ -124,7 +130,8 @@ DrvFS `metadata`, and troubleshooting.
 `tokio_workers` (`WB_TOKIO_WORKERS`) sets the number of connection reactors
 at startup, in the range 1..1024. It is a config/environment option, not a CLI
 flag. By default, the reactor count is four times the available CPU parallelism,
-with a minimum of 16.
+with a minimum of 16 and a maximum of 64. For example, a 48-CPU server uses
+64 reactors by default. Explicit settings above 64 remain valid through 1024.
 On Linux, `tokio_affinity=auto` (`WB_TOKIO_AFFINITY`, the default) assigns
 one allowed CPU to each reactor when the reactor count fits the calling
 thread's effective CPU affinity mask and CPU quota. Sparse CPU masks and cgroup restrictions

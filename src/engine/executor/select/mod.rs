@@ -4104,6 +4104,11 @@ fn execute_select_inner(
     // Normalize WHERE / HAVING / JOIN-ON before planning and execution so
     // every physical executor observes the same rewritten predicate tree.
     prepare_select_for_planning(db, &mut stmt)?;
+    // Derive the row bound from this execution's bindings and read schema.
+    // A template must never retain the first execution's offset or keys.
+    if !txn.dirty_read {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt);
+    }
     if crate::engine::expr::session_join_size_limit().is_some() {
         let planned = planner::plan_select(db, &stmt)?;
         plan::validate_join_size(&planned.physical)?;
@@ -8744,7 +8749,7 @@ pub(crate) fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
     bytes
 }
 
-fn diagnostic_scan_request(
+pub(super) fn diagnostic_scan_request(
     filter: Option<&Expr>,
 ) -> crate::engine::information_schema::SystemScanRequest {
     let filter = filter
@@ -8756,6 +8761,7 @@ fn diagnostic_scan_request(
         table_schema: filter.table_schema,
         table_name: filter.table_name,
         column_name: filter.column_name,
+        column_candidates: filter.column_candidates,
         storage_id: filter.storage_id,
         equalities: filter.equalities,
     }
@@ -8767,6 +8773,7 @@ struct ZoneMapDiagnosticFilter {
     table_name: Option<String>,
     storage_id: Option<u64>,
     column_name: Option<String>,
+    column_candidates: Vec<String>,
     equalities: Vec<(String, Value)>,
 }
 
@@ -8831,6 +8838,33 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                         }
                     }
                     _ => {}
+                }
+                true
+            }
+            // Only push a positive, bounded list of plain text constants.
+            // A numeric member can coerce every column name to a number.
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } if identifier(expr).is_some_and(|n| n.eq_ignore_ascii_case("column_name"))
+                && (1..=16).contains(&list.len()) =>
+            {
+                let names: Option<Vec<_>> = list
+                    .iter()
+                    .map(|e| {
+                        let value = literal(e)?;
+                        if !matches!(value, Value::String(_) | Value::SmallString(_)) {
+                            return None;
+                        }
+                        let name = crate::types::value_str(&value)?;
+                        (name.len() <= 64
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .then(|| name.to_owned())
+                    })
+                    .collect();
+                if let Some(names) = names {
+                    filter.column_candidates = names;
                 }
                 true
             }

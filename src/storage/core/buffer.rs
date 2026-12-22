@@ -7456,6 +7456,9 @@ impl BufferPool {
     /// for non-scan frames keeps the working set protected while
     /// letting prefetch run wide for the bulk scan.
     fn scan_origin_pressure(&self) -> bool {
+        if crate::engine::memory_reclaimer::pressure_backoff() {
+            return true;
+        }
         // The maintained cold queue makes scan admissions self-recycling:
         // newly prefetched pages replace older cold pages in O(1) without
         // displacing promoted working-set frames. The legacy 75% throttle

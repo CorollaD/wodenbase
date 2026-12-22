@@ -4,6 +4,8 @@ use super::*;
 use crate::parser::visit;
 use crate::planner;
 
+pub(super) mod page;
+
 /// Bare references are retained on every candidate (including references
 /// that might be output aliases). Qualified references belong to one input.
 #[derive(Default)]

@@ -7636,30 +7636,47 @@ fn convert_table_factor(
                     "Every table function must have an alias",
                 )
             })?;
+            let mut collations = std::collections::HashMap::new();
             let source = JsonTableSource {
                 expr: convert_expr(json_expr)?,
                 path: json_table_path_value(json_path)?,
-                columns: convert_json_table_columns(columns)?,
+                columns: convert_json_table_columns(columns, &mut collations)?,
             };
-            let select = Select {
-                rls_security_context: None,
-                rls_expression_settings: None,
+            let table = TableRef {
+                name: alias_name.clone(),
+                alias: Some(alias_name),
+                system_time: None,
+                sample: None,
+                index_hints: vec![],
+                partitions: vec![],
+                column_aliases: Vec::new(),
+                generate_series: None,
+                graph_table: None,
+            };
+            let projection = (!collations.is_empty())
+                .then(|| json_table_projection(&source.columns, &collations));
+            let scan = Select {
                 projection: vec![SelectItem::Wildcard],
                 json_table: Some(source),
                 ..Select::default()
             };
-            Ok((
-                TableRef {
-                    name: alias_name.clone(),
-                    alias: Some(alias_name),
-                    system_time: None,
-                    sample: None,
-                    index_hints: vec![],
-                    partitions: vec![],
-                    column_aliases: Vec::new(),
-                    generate_series: None,
-                    graph_table: None,
+            // Older readers bind JSON_TABLE as a wildcard-only scan. Keep
+            // that shape in semantic views and use an ordinary derived
+            // projection for character domains. Inlining it into consumers
+            // would turn implicit column coercibility into explicit COLLATE.
+            let select = match projection {
+                None => scan,
+                Some(projection) => Select {
+                    table: Some(table.name.clone()),
+                    from: vec![table.clone()],
+                    derived: Some(SubQuery::Select(Box::new(scan))),
+                    projection,
+                    no_merge: true,
+                    ..Select::default()
                 },
+            };
+            Ok((
+                table,
                 Some(SubQuery::Select(Box::new(select))),
                 // JSON_TABLE is implicitly lateral in MySQL 8.0: a table to
                 // its left may be referenced without spelling LATERAL.
@@ -7725,8 +7742,65 @@ fn convert_table_factor(
     }
 }
 
+// Flatten NESTED outputs in the same order as the JSON_TABLE scan.
+fn json_table_projection(
+    columns: &[JsonTableColumnDef],
+    collations: &std::collections::HashMap<String, &'static crate::charset::CollationInfo>,
+) -> Vec<SelectItem> {
+    let mut projection = Vec::new();
+    for column in columns {
+        let name = match column {
+            JsonTableColumnDef::Named { name, .. } | JsonTableColumnDef::Ordinality { name } => {
+                name
+            }
+            JsonTableColumnDef::Nested { columns, .. } => {
+                projection.extend(json_table_projection(columns, collations));
+                continue;
+            }
+        };
+        let mut expr = Expr::Identifier(name.clone());
+        if let Some(info) = collations.get(name) {
+            let apply = |name: &str, expr, param: &str| Expr::Function {
+                name: name.into(),
+                args: vec![expr, Expr::Literal(Literal::String(param.into()))],
+                distinct: false,
+            };
+            if info.charset != "utf8mb4" {
+                expr = apply("CONVERT_USING", expr, info.charset);
+            }
+            expr = apply("COLLATE", expr, info.name);
+        }
+        projection.push(SelectItem::Expr {
+            expr,
+            alias: Some(name.clone()),
+        });
+    }
+    projection
+}
+
+fn json_table_collation(
+    attr: &adapter::json_table::CharacterColumn,
+) -> Result<&'static crate::charset::CollationInfo, ParseError> {
+    use crate::charset::{resolve_charset, resolve_collation, validate_charset_collation_pair};
+    let result = match (&attr.charset, &attr.collation) {
+        (Some(cs), Some(co)) => validate_charset_collation_pair(cs, co).map(|(_, co)| co),
+        (Some(cs), None) => {
+            resolve_charset(cs).and_then(|cs| resolve_collation(cs.default_collation))
+        }
+        (None, Some(co)) => resolve_collation(co),
+        (None, None) => unreachable!("character attribute required"),
+    };
+    result.map_err(|err| {
+        parse_error_with_spec_at_zero(
+            err.spec().unwrap_or(crate::error::catalog::ER_PARSE_ERROR),
+            err.message(),
+        )
+    })
+}
+
 fn convert_json_table_columns(
     columns: &[sqlparser::ast::JsonTableColumn],
+    collations: &mut std::collections::HashMap<String, &'static crate::charset::CollationInfo>,
 ) -> Result<Vec<JsonTableColumnDef>, ParseError> {
     columns
         .iter()
@@ -7739,11 +7813,33 @@ fn convert_json_table_columns(
             sqlparser::ast::JsonTableColumn::Named(named) => {
                 let (mut data_type, unsigned) =
                     convert_data_type_with_unsigned("", named.r#type.clone())?;
+                let (name, charset) = if let Some(extensions::Extension::JsonTableColumn(attr)) =
+                    extensions::get(&named.name.value)
+                {
+                    if !matches!(
+                        data_type,
+                        DataType::Char(_)
+                            | DataType::VarChar(_)
+                            | DataType::Text(_)
+                            | DataType::Enum(_)
+                            | DataType::Set(_)
+                            | DataType::EnumSetLiterals { .. }
+                    ) {
+                        return Err(parse_error_at_zero(
+                            "JSON_TABLE character attributes require a character column",
+                        ));
+                    }
+                    let info = json_table_collation(&attr)?;
+                    collations.insert(attr.name.clone(), info);
+                    (attr.name, info.charset)
+                } else {
+                    (named.name.value.clone(), "utf8mb4")
+                };
                 data_type
-                    .resolve_enum_set_literals("utf8mb4")
+                    .resolve_enum_set_literals(charset)
                     .map_err(|_| parse_error_at_zero("Invalid JSON_TABLE ENUM or SET"))?;
                 Ok(JsonTableColumnDef::Named {
-                    name: named.name.value.clone(),
+                    name,
                     data_type,
                     unsigned,
                     path: json_table_path_value(&named.path)?,
@@ -7754,7 +7850,7 @@ fn convert_json_table_columns(
             }
             sqlparser::ast::JsonTableColumn::Nested(nested) => Ok(JsonTableColumnDef::Nested {
                 path: json_table_path_value(&nested.path)?,
-                columns: convert_json_table_columns(&nested.columns)?,
+                columns: convert_json_table_columns(&nested.columns, collations)?,
             }),
         })
         .collect()

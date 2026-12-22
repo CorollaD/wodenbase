@@ -1345,6 +1345,129 @@ impl ExecutionGuard {
     }
 }
 
+/// Bound simple COLUMNS identity probes without treating arbitrary
+/// information_schema queries as cheap. The source still checks visibility
+/// and the SQL engine rechecks every predicate.
+fn columns_probe_cost(db: &Database, select: &Select) -> Option<f64> {
+    let [source] = select.from.as_slice() else {
+        return None;
+    };
+    if !source
+        .name
+        .eq_ignore_ascii_case("information_schema.columns")
+        || source.generate_series.is_some()
+        || source.graph_table.is_some()
+        || source.system_time.is_some()
+        || source.sample.is_some()
+        || select.derived.is_some()
+        || !select.joins.is_empty()
+        || select.distinct
+        || select.lock_clause.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.sql_calc_found_rows
+        || !select.named_windows.is_empty()
+        || !(1..=5).contains(&select.projection.len())
+    {
+        return None;
+    }
+    fn identity(expr: &Expr) -> bool {
+        let Expr::Identifier(name) = expr else {
+            return false;
+        };
+        [
+            "table_schema",
+            "table_name",
+            "column_name",
+            "ordinal_position",
+        ]
+        .iter()
+        .any(|k| name.eq_ignore_ascii_case(k))
+    }
+    if !select
+        .projection
+        .iter()
+        .all(|item| matches!(item, SelectItem::Expr { expr, .. } if identity(expr)))
+    {
+        return None;
+    }
+    fn text(e: &Expr) -> bool {
+        match e {
+            Expr::Literal(Literal::String(s)) => s.len() <= 64,
+            Expr::BoundValue(v) => crate::types::value_str(v).is_some_and(|s| s.len() <= 64),
+            Expr::Placeholder(i) => crate::engine::params::current_param(*i)
+                .as_ref()
+                .and_then(crate::types::value_str)
+                .is_some_and(|s| s.len() <= 64),
+            _ => false,
+        }
+    }
+    fn narrow(e: &Expr, depth: usize) -> bool {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } if depth < 2 => narrow(left, depth + 1) && narrow(right, depth + 1),
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => identity(left) && text(right),
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } => {
+                matches!(&**expr, Expr::Identifier(name) if name.eq_ignore_ascii_case("column_name"))
+                    && (1..=16).contains(&list.len())
+                    && list.iter().all(text)
+            }
+            _ => false,
+        }
+    }
+    let filter = select.selection.as_ref()?;
+    if !narrow(filter, 0) {
+        return None;
+    }
+    let request = select::diagnostic_scan_request(Some(filter));
+    let schema = request.table_schema.as_deref()?;
+    if let Some(name) = request.table_name.as_deref() {
+        // Only immutable system definitions have a known width at admission.
+        let def = crate::engine::information_schema::find_system_table(schema, name)?;
+        return Some(def.columns.len() as f64 + 1.0);
+    }
+    if !schema.eq_ignore_ascii_case("mysql")
+        || (request.column_name.is_none() && request.column_candidates.is_empty())
+    {
+        return None;
+    }
+    // The mysql schema may also contain user-defined tables and views.
+    // Only price the static inventory when that really bounds the work.
+    // Account for scanning the header snapshot, without loading descriptors.
+    let catalog = db.catalog_read().ok()?;
+    let headers = catalog.tables.len().saturating_add(catalog.views.len());
+    if headers > 4096
+        || catalog
+            .tables
+            .values()
+            .any(|t| t.database.eq_ignore_ascii_case(schema))
+        || catalog
+            .views
+            .values()
+            .any(|v| v.database.eq_ignore_ascii_case(schema))
+    {
+        return None;
+    }
+    drop(catalog);
+    let width: usize = crate::engine::mysql_schema::MYSQL_DEFS
+        .iter()
+        .map(|t| t.columns.len())
+        .sum();
+    Some((headers + width * request.column_candidates.len().max(1)) as f64)
+}
+
 /// Cost direct-storage statements that do not use a SELECT PhysicalPlan.
 pub(super) fn estimate_statement_cost(
     db: &Arc<Database>,
@@ -1429,8 +1552,10 @@ pub(super) fn estimate_statement_cost(
             crate::parser::visit::visit_statement(&mut cost, statement);
             (cost.selects <= 1).then_some(1.0 + cost.calls)
         }
+        Statement::Select(select) => columns_probe_cost(db, select),
         Statement::ShowStatus { .. }
         | Statement::ShowEngineWbStatus
+        | Statement::ShowWbMemory
         | Statement::ShowEngines
         | Statement::ShowVariables { .. }
         | Statement::Describe { .. }
@@ -1551,6 +1676,30 @@ struct ScheduledCursor {
     cursor: Box<dyn crate::engine::api::ResultCursor>,
     ticket: Arc<Ticket>,
     _execution: Option<Arc<PreparedExecution>>,
+    remaining: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ended: bool,
+}
+
+impl ScheduledCursor {
+    fn end(&mut self, cancelled: bool) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        let last = self
+            .remaining
+            .as_ref()
+            .is_none_or(|n| n.fetch_sub(1, AtomicOrdering::AcqRel) == 1);
+        if cancelled || last {
+            self.ticket.finish(cancelled);
+        }
+    }
+}
+
+impl Drop for ScheduledCursor {
+    fn drop(&mut self) {
+        // The session may retain the ticket for reuse after the cursor dies.
+        self.end(true);
+    }
 }
 
 impl crate::engine::api::ResultCursor for ScheduledCursor {
@@ -1574,7 +1723,7 @@ impl crate::engine::api::ResultCursor for ScheduledCursor {
         let _scope = workload::enter(Some(Arc::clone(&self.ticket)));
         let result = self.cursor.next_row();
         if !matches!(result, Ok(Some(_))) {
-            self.ticket.finish(result.is_err());
+            self.end(result.is_err());
         }
         result
     }
@@ -1585,7 +1734,7 @@ impl crate::engine::api::ResultCursor for ScheduledCursor {
         let _scope = workload::enter(Some(Arc::clone(&self.ticket)));
         let result = self.cursor.next_chunk();
         if !matches!(result, Ok(Some(_))) {
-            self.ticket.finish(result.is_err());
+            self.end(result.is_err());
         }
         result
     }
@@ -1594,24 +1743,113 @@ impl crate::engine::api::ResultCursor for ScheduledCursor {
     }
 }
 
+/// Parsed COM_QUERY and prepared fallback routes can return a cursor without
+/// passing through ExecutionGuard::finish. Attach its owner without retaining the
+/// execution permit. An already scheduled result must not be wrapped twice.
 pub(crate) fn wrap_response(response: &mut QueryResponse, ticket: &Arc<Ticket>) {
-    match response {
-        QueryResponse::StreamingResultSet(result) => {
-            let cursor = std::mem::replace(
-                &mut result.cursor,
-                Box::new(crate::engine::api::VecResultCursor::new(Vec::new())),
-            );
-            result.cursor = Box::new(ScheduledCursor {
-                cursor,
-                ticket: Arc::clone(ticket),
-                _execution: PREPARED.with(|slot| slot.borrow().clone()),
-            });
+    fn count(response: &QueryResponse) -> usize {
+        match response {
+            QueryResponse::StreamingResultSet(_) => 1,
+            QueryResponse::MultiResult(parts) => parts.iter().map(count).sum(),
+            _ => 0,
         }
-        QueryResponse::MultiResult(results) => {
-            for result in results {
-                wrap_response(result, ticket);
+    }
+    fn attach(
+        response: &mut QueryResponse,
+        ticket: &Arc<Ticket>,
+        remaining: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) {
+        match response {
+            QueryResponse::StreamingResultSet(result) => {
+                if result
+                    .cursor
+                    .workload_ticket()
+                    .is_some_and(|owner| Arc::ptr_eq(&owner, ticket))
+                {
+                    return;
+                }
+                let cursor = std::mem::replace(
+                    &mut result.cursor,
+                    Box::new(crate::engine::api::VecResultCursor::new(Vec::new())),
+                );
+                result.cursor = Box::new(ScheduledCursor {
+                    cursor,
+                    ticket: Arc::clone(ticket),
+                    _execution: PREPARED.with(|slot| slot.borrow().clone()),
+                    remaining: remaining.cloned(),
+                    ended: false,
+                });
             }
+            QueryResponse::MultiResult(results) => {
+                for result in results {
+                    attach(result, ticket, remaining);
+                }
+            }
+            _ => {}
         }
-        _ => ticket.finish(false),
+    }
+    match count(response) {
+        0 => ticket.finish(false),
+        1 => attach(response, ticket, None),
+        n => attach(
+            response,
+            ticket,
+            Some(&Arc::new(std::sync::atomic::AtomicUsize::new(n))),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use crate::engine::api::{StreamingResultSet, VecResultCursor};
+
+    fn stream() -> QueryResponse {
+        QueryResponse::StreamingResultSet(StreamingResultSet {
+            columns: vec![],
+            found_rows: None,
+            cursor: Box::new(VecResultCursor::new(vec![vec![Value::Int(1)]])),
+        })
+    }
+
+    #[test]
+    fn multi_result_waits_for_every_stream_even_after_materialized_parts() {
+        let before = workload::global().status(Priority::Low);
+        let ticket = Ticket::new(Priority::Low, false);
+        let mut response = QueryResponse::MultiResult(vec![QueryResponse::Ok, stream(), stream()]);
+        wrap_response(&mut response, &ticket);
+        wrap_response(&mut response, &ticket);
+        let QueryResponse::MultiResult(mut results) = response else {
+            unreachable!()
+        };
+        results.pop().unwrap().materialize().unwrap();
+        assert_eq!(
+            workload::global().status(Priority::Low).completed,
+            before.completed
+        );
+        results.pop().unwrap().materialize().unwrap();
+        drop(ticket);
+        let after = workload::global().status(Priority::Low);
+        assert_eq!(after.completed, before.completed + 1);
+        assert_eq!(after.cancelled, before.cancelled);
+        assert_eq!(after.active, before.active);
+    }
+
+    #[test]
+    fn unfinished_stream_cancels_once_while_ticket_is_still_retained() {
+        let before = workload::global().status(Priority::Low);
+        let ticket = Ticket::new(Priority::Low, false);
+        let mut response = stream();
+        wrap_response(&mut response, &ticket);
+        drop(response);
+        assert_eq!(
+            workload::global().status(Priority::Low).cancelled,
+            before.cancelled + 1
+        );
+        drop(ticket);
+        assert_eq!(
+            workload::global().status(Priority::Low).cancelled,
+            before.cancelled + 1
+        );
     }
 }
