@@ -3757,6 +3757,7 @@ enum IntegerKernel {
 
 #[derive(Debug, Clone, Default)]
 struct BinarySemantics {
+    string_operands: [bool; 2],
     temporal_fsp: [u8; 2],
     left_boolean: bool,
     right_boolean: bool,
@@ -5368,7 +5369,19 @@ fn compile_string_node(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Co
     if matches!(&node, ExprNode::Column(index) if schema.stored_decimal_columns.contains(index)) {
         return Ok(node);
     }
-    match input_expr_type(expr, schema).kind {
+    let descriptor = input_expr_type(expr, schema);
+    match descriptor.kind {
+        crate::engine::expr_type::ExprTypeKind::String { .. }
+            if descriptor.temporal_string_fsp.is_some() =>
+        {
+            Ok(ExprNode::Function {
+                kernel: FunctionKernel::TemporalString(descriptor.temporal_string_fsp.unwrap()),
+                args: vec![node],
+                collation_id: None,
+                suppress_string_truncation: false,
+                result_coercion: None,
+            })
+        }
         crate::engine::expr_type::ExprTypeKind::Decimal { scale, .. } => Ok(ExprNode::Function {
             kernel: FunctionKernel::DecimalString(scale),
             args: vec![node],
@@ -6607,6 +6620,12 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 op: *op,
                 right: Box::new(rnode),
                 semantics: BinarySemantics {
+                    string_operands: [left.as_ref(), right.as_ref()].map(|operand| {
+                        matches!(
+                            input_expr_type(operand, schema).kind,
+                            crate::engine::expr_type::ExprTypeKind::String { .. }
+                        )
+                    }),
                     temporal_fsp: [left.as_ref(), right.as_ref()].map(|operand| {
                         match input_expr_type(operand, schema).kind {
                             crate::engine::expr_type::ExprTypeKind::Temporal { fsp, .. } => fsp,
@@ -8580,14 +8599,18 @@ fn eval_binary_node(
             match op {
                 BinaryOp::Xor => crate::engine::expr::eval_logical_xor(l.as_value(), r.as_value()),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    let left_temporal = crate::engine::expr::temporal_arithmetic_operand(
-                        l.as_value(),
-                        semantics.temporal_fsp[0],
-                    );
-                    let right_temporal = crate::engine::expr::temporal_arithmetic_operand(
-                        r.as_value(),
-                        semantics.temporal_fsp[1],
-                    );
+                    let temporal = |value: &Value, index: usize| {
+                        if semantics.string_operands[index] {
+                            crate::engine::expr::temporal_string_arithmetic_operand(value)
+                        } else {
+                            crate::engine::expr::temporal_arithmetic_operand(
+                                value,
+                                semantics.temporal_fsp[index],
+                            )
+                        }
+                    };
+                    let left_temporal = temporal(l.as_value(), 0);
+                    let right_temporal = temporal(r.as_value(), 1);
                     let left_value = left_temporal.as_ref().unwrap_or(l.as_value());
                     let right_value = right_temporal.as_ref().unwrap_or(r.as_value());
                     let field_operand = |node: &ExprNode, value: &Value| {

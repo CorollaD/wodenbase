@@ -3624,7 +3624,7 @@ fn coerce_value_with_unsigned(
                 Value::SmallString(b) => unsafe { std::str::from_utf8_unchecked(&b) }.to_string(),
                 Value::Int(v) => v.to_string(),
                 Value::UInt(v) => v.to_string(),
-                Value::Float(v) => v.to_string(),
+                Value::Float(v) => f64::from(v).to_string(),
                 Value::Double(v) => v.to_string(),
                 Value::Bytes(v) => String::from_utf8_lossy(&v).to_string(),
                 Value::Json(b) => crate::engine::json::unquote_text(&b),

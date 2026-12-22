@@ -1789,6 +1789,38 @@ impl QueryResponse {
     pub fn materialize(self) -> Result<Self, QueryError> {
         let mut response = self.materialize_preserving_precision()?;
         if let QueryResponse::ResultSet(result) = &mut response {
+            // The public materialized result presents string-domain temporal
+            // functions as text. Internal consumers retain the exact payload
+            // through materialize_preserving_precision instead.
+            let text_temporals: Vec<_> = result
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| {
+                    matches!(
+                        column.column_type,
+                        crate::types::ColumnType::VarString | crate::types::ColumnType::Blob
+                    )
+                })
+                .map(|(index, column)| {
+                    (
+                        index,
+                        column.source.decimals.filter(|fsp| *fsp <= 6).unwrap_or(6),
+                    )
+                })
+                .collect();
+            for row in &mut result.rows {
+                for &(index, fsp) in &text_temporals {
+                    if let Some(value) = row.get_mut(index) {
+                        if matches!(value, Value::DateTime(us) | Value::Timestamp(us) if us.rem_euclid(1_000_000) != 0)
+                        {
+                            result.memory.grow(32)?;
+                            *value =
+                                crate::engine::expr::temporal_string_value(value.clone(), fsp)?;
+                        }
+                    }
+                }
+            }
             let decimals: Vec<_> = result
                 .columns
                 .iter()
