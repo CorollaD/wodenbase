@@ -2,11 +2,11 @@
 
 This checkout builds wodenbase **1.1.4**. See the
 [1.1.4 release notes](release-notes-1.1.4.md) for changes and upgrade checks
-since the latest published version, [1.1.3](release-notes-1.1.3.md).
+since [1.1.3](release-notes-1.1.3.md).
 
-The [official 1.1.3 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
-was published on December 21, 2026 from source commit `1ac38410`. Its
-[distribution notes](release-notes-1.1.3.md#validation-and-distribution) describe
+The [official 1.1.4 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.4)
+was published on December 22, 2026. Its
+[distribution notes](release-notes-1.1.4.md#validation-and-distribution) describe
 PGO builds, platform validation and download verification.
 Physical compatibility is determined by the format versions below. For a
 downloaded package, use the documentation at its matching Git tag.

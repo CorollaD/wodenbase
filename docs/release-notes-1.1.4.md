@@ -1,8 +1,12 @@
 # wodenbase 1.1.4
 
-**Unreleased.** These notes cover changes since [1.1.3](release-notes-1.1.3.md),
-including the merge of `main` (`d75ce0b6`) into `1.1.4` (`22bd8abd`).
-The MySQL compatibility baseline remains **8.0.46**.
+Released on December 22, 2026. See the
+[official release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.4)
+for downloads. The release tag identifies the packaged source revision.
+
+These notes cover changes since [1.1.3](release-notes-1.1.3.md), including
+the merge of `main` at `4e2c4404`. The MySQL compatibility baseline remains
+**8.0.46**. See the [source comparison](https://github.com/yzsind/wodenbase/compare/v1.1.3...v1.1.4).
 
 This update adds SQL error locations and character set support in `JSON_TABLE`.
 The optimizer can reduce work for [indexed MIN and MAX joins](#indexed-min-and-max-joins),
@@ -13,6 +17,19 @@ retained history across restarts.
 **Before upgrading**, check [persisted expressions and replication filters](#moving-from-113-to-114).
 The recorded storage formats are unchanged, but the server can refuse to open
 data that disagrees with corrected SQL expressions.
+
+## Downloads
+
+| Platform | GitHub | China download acceleration |
+| --- | --- | --- |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/SHA256SUMS) |
+
+Verify the selected archive against `SHA256SUMS` before extracting it.
 
 ## New features and diagnostics
 
@@ -231,6 +248,25 @@ clarifies existing behavior and operational risks.
   [`vector_result_format`](vector-indexes.md#displaying-vectors-in-sql-clients)
   affects new and reset sessions. Existing sessions keep their setting, and
   binary prepared results retain native vectors.
+
+## Validation and distribution
+
+All four platform packages use profile-guided optimization (PGO) for the
+server, CLI, backup launcher and their Rust dependencies. Builds use the
+pinned Rust 1.95.0 toolchain and the existing release profile, with isolated
+training on a general SQL application workload.
+
+Each archive contains one top-level directory with the server, CLI, backup
+launcher, runtime README and license materials. Linux archives include the
+systemd installer; Windows includes the native service installer. Linux
+x86_64 and ARM64 packages are built on the designated Ubuntu x86_64 test
+server for glibc 2.17 or newer. ARM64 runtime checks use user-mode emulation.
+macOS ARM64 and Windows x64 packages are built and checked on native platforms.
+
+The build information file records source identity, compiler and PGO settings,
+archive contents and package validation. GitHub and the OSS China acceleration
+links serve identical files. Existing dated performance reports retain their
+original revisions and measurement scope.
 
 ## Moving from 1.1.3 to 1.1.4
 

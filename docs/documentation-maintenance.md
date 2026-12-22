@@ -6,10 +6,10 @@ documentation from the matching Git tag when operating a downloaded release.
 reports keep their identified versions, settings and evaluation boundaries.
 
 The current source package version is `1.1.4`.
-The [1.1.3 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
-was published on December 21, 2026. It
+The [1.1.4 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.4)
+was published on December 22, 2026. It
 provides PGO packages, build information and SHA-256 checksums. See the
-[1.1.3 release notes](release-notes-1.1.3.md) for changes and upgrade steps. Read
+[1.1.4 release notes](release-notes-1.1.4.md) for changes and upgrade steps. Read
 [current source changes](current-source.md) and
 [changing versions](changing-versions.md) before reusing a data directory,
 restoring a physical backup, or connecting native replicas. A product version

@@ -28,13 +28,9 @@ It combines **MySQL syntax and protocol compatibility** with advanced
 PostgreSQL-style features such as sequences, `RETURNING`, and partial indexes,
 aiming to be **the best replacement and upgrade for MySQL databases**.
 
-This branch builds wodenbase **1.1.4**. The
-[1.1.4 release notes](docs/release-notes-1.1.4.md) cover SQL diagnostics,
-join and vector search optimizations, and upgrade checks.
-
-The latest published version, **1.1.3**, was released on December 21, 2026.
-See the [1.1.3 release notes](docs/release-notes-1.1.3.md) for query
-optimization, SQL fixes and upgrade steps.
+wodenbase **1.1.4** was released on December 22, 2026. See the
+[1.1.4 release notes](docs/release-notes-1.1.4.md) for SQL diagnostics,
+join and vector search optimizations, recovery fixes and upgrade checks.
 
 | Core advantage | What it gives you |
 | --- | --- |
@@ -134,7 +130,7 @@ for coverage boundaries, the excluded differential target, and its separate run.
 
 ## Quick Start
 
-Download [wodenbase 1.1.3](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3).
+Download [wodenbase 1.1.4](https://github.com/yzsind/wodenbase/releases/tag/v1.1.4).
 Packages include `wodenbase`, `wodenbase-cli`, `wodenbase-backup` and license
 materials. Linux packages include the systemd installer. Windows packages include
 the native service installer. Verify downloads with `SHA256SUMS`.
@@ -143,12 +139,12 @@ GitHub and the China download acceleration links provide identical files.
 
 | Platform | GitHub | China download acceleration |
 | --- | --- | --- |
-| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-macos-arm64.tar.gz) |
-| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-linux-x86_64.tar.gz) |
-| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-linux-arm64.tar.gz) |
-| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-windows-x86_64.zip) |
-| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/wodenbase-1.1.3-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/wodenbase-1.1.3-build-info.json) |
-| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.3/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.3/SHA256SUMS) |
+| macOS Apple Silicon | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-macos-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-macos-arm64.tar.gz) |
+| Linux x86_64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-linux-x86_64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-linux-x86_64.tar.gz) |
+| Linux ARM64 (glibc 2.17+) | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-linux-arm64.tar.gz) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-linux-arm64.tar.gz) |
+| Windows x64 | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-windows-x86_64.zip) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-windows-x86_64.zip) |
+| Build information | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/wodenbase-1.1.4-build-info.json) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/wodenbase-1.1.4-build-info.json) |
+| SHA-256 checksums | [Download](https://github.com/yzsind/wodenbase/releases/download/v1.1.4/SHA256SUMS) | [Download](https://yzsind-mydb.oss-cn-hangzhou.aliyuncs.com/release/v1.1.4/SHA256SUMS) |
 
 ### Run a downloaded binary
 
