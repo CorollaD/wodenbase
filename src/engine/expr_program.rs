@@ -10214,6 +10214,32 @@ fn eval_legacy_by_name(
     scratch: &mut EvalScratch,
     source_collation: Option<u16>,
 ) -> Result<Value, QueryError> {
+    // A constant or parameter and a direct text field have no argument
+    // side effects. Borrow their bytes and use the already bound collation.
+    // Binary inputs and non-text coercions retain the scalar implementation.
+    if name == "FIND_IN_SET" && source_collation.is_none() {
+        if let [needle @ (ExprNode::Const(_) | ExprNode::Placeholder(_)), list @ ExprNode::Column(_)] =
+            args
+        {
+            let needle = needle.eval_ref(row, scratch)?;
+            let list = list.eval_ref(row, scratch)?;
+            if let Some(text) = crate::types::value_str(list.as_value()) {
+                let mut buffer = itoa::Buffer::new();
+                let needle = match needle.as_value() {
+                    Value::Int(n) => Some(buffer.format(*n) as &str),
+                    Value::UInt(n) => Some(buffer.format(*n) as &str),
+                    value => crate::types::value_str(value),
+                };
+                if let Some(needle) = needle {
+                    return Ok(Value::Int(crate::engine::expr::find_in_set_text(
+                        needle,
+                        text,
+                        crate::engine::expr::current_compare_collation_id(),
+                    ) as i64));
+                }
+            }
+        }
+    }
     // These kernels consume a single value and never inspect argument syntax.
     // Keep arity errors and collation wrappers on the original path.
     if let ([arg], None) = (args, source_collation) {

@@ -5321,6 +5321,7 @@ mod zone_map_page;
 include!("core/heap.rs");
 include!("core/overflow.rs");
 include!("core/btree.rs");
+mod exact_probes;
 include!("core/root_routing.rs");
 include!("core/packed_index_leaf.rs");
 include!("core/vector_page_io.rs");

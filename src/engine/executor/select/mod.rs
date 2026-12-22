@@ -6966,14 +6966,33 @@ fn bridge_join_derived_to_ctes(
     mut stmt: Select,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    // Materializing a child must not consume the outer block's cache key.
+    // Keep the collected view dependencies when resuming the parent.
+    let parent = crate::engine::cache::take_query_hint();
     let mut additional = std::collections::HashMap::new();
-    for join in stmt.joins.iter_mut() {
+    for (ordinal, join) in stmt.joins.iter_mut().enumerate() {
         let Some(derived) = join.derived.take() else {
             continue;
         };
-        let mut inner = crate::engine::executor::dispatch::execute_subquery_response(
-            db, txn, &derived, registry,
-        )?;
+        let execute = || {
+            crate::engine::executor::dispatch::execute_subquery_response(
+                db, txn, &derived, registry,
+            )
+        };
+        let simple = derived.as_select().is_some_and(|child| {
+            child.derived.is_none()
+                && child.joins.is_empty()
+                && child.from.len() == 1
+                && !crate::engine::executor::dispatch::select_has_window_functions(child)
+        });
+        let mut inner = if let Some(parent) = parent.as_ref().filter(|_| simple) {
+            let mut hint = parent.clone();
+            hint.normalized_sql =
+                Arc::from(format!("{}:join-derived:{ordinal}", parent.normalized_sql));
+            crate::engine::cache::with_resumed_query_hint(hint, execute)?
+        } else {
+            execute()?
+        };
         rename_derived_response(&join.table, &mut inner)?;
         let alias = join
             .table
@@ -6994,7 +7013,15 @@ fn bridge_join_derived_to_ctes(
     }
     // Extend (not replace) the active registry so an enclosing `WITH` stays
     // visible to the re-dispatched body and to sibling join sources.
-    super::cte::with_cte_registry_extended(additional, || execute_select(db, txn, stmt, registry))
+    let execute = || {
+        super::cte::with_cte_registry_extended(additional, || {
+            execute_select(db, txn, stmt, registry)
+        })
+    };
+    match parent {
+        Some(hint) => crate::engine::cache::with_resumed_query_hint(hint, execute),
+        None => execute(),
+    }
 }
 
 /// Materialise independent scalar derived sources concurrently, bounded by
@@ -7352,10 +7379,10 @@ fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
         })
 }
 
-/// Reuse only transparent CTE scans and complete primary-key lookup chains.
-/// Such a graph embeds no CTE values or runtime filters. Every execution
-/// compares the complete materialized descriptors and opens the current store;
-/// ordinary catalog dependencies validate all lookup tables independently.
+/// A transparent CTE scan opens the current store on every execution. Check
+/// the complete descriptor and cardinality before reusing a lookup chain or
+/// an equijoin against a materialized dimension. The other subtree is a
+/// catalog plan with its own normal dependency and access-cost validation.
 fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
     fn column(expr: &Expr) -> bool {
         matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
@@ -7382,7 +7409,32 @@ fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
         {
             reusable_cte_lookup_pipeline(input)
         }
-        PhysicalPlan::Sort {
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type: crate::parser::JoinType::Left,
+            left_keys,
+            right_keys,
+            residual: None,
+            ..
+        } if matches!(right.as_ref(), PhysicalPlan::CteScan { .. })
+            && left_keys.iter().chain(right_keys).all(column)
+            && !plan_contains_cte_scan(left) =>
+        {
+            reusable_cte_lookup_pipeline(right)
+        }
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } if !crate::parser::visit::value_expr_contains_subquery(predicate) => {
+            reusable_cte_lookup_pipeline(input)
+        }
+        PhysicalPlan::TopK {
+            input,
+            order_by,
+            dedup_projection: None,
+            ..
+        }
+        | PhysicalPlan::Sort {
             input, order_by, ..
         } if order_by.iter().all(|order| column(&order.expr)) => {
             reusable_cte_lookup_pipeline(input)
