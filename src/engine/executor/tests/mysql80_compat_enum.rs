@@ -193,6 +193,136 @@ fn enum_accepts_zero_as_empty_string() {
 }
 
 #[test]
+fn enum_numeric_assignment_distinguishes_ordinals_from_member_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(tmp.path());
+    engine
+        .execute(
+            "CREATE TABLE t(id INT PRIMARY KEY, \
+             e ENUM('a','b','2.9','1','1.0','0.0') COLLATE utf8mb4_bin)",
+        )
+        .unwrap();
+    engine
+        .execute(
+            "INSERT INTO t VALUES (1,2.9),(2,'2.9'),(3,1e0),(4,'1'),(5,1.0),(6,'1.0'),\
+             (7,CAST(1.5 AS FLOAT)),(8,CAST(2.9 AS DOUBLE)),(9,CAST(3 AS DECIMAL(4,1))),\
+             (10,1.9999999999999999),(11,0.999999999999999999999999999999),(12,NULL)",
+        )
+        .unwrap();
+    // MySQL converts DECIMAL through DOUBLE before truncating near an integer.
+    let rows = response_rows(engine.execute("SELECT e FROM t ORDER BY id").unwrap());
+    let mut expected = ["b", "2.9", "a", "1", "a", "1.0", "a", "b", "2.9", "b", "a"]
+        .map(|s| vec![Value::String(s.into())])
+        .to_vec();
+    expected.push(vec![Value::Null]);
+    assert_eq!(rows, expected);
+    // Even an invalid numeric ordinal must never match the name '0.0'.
+    let err = engine.execute("INSERT INTO t VALUES (13,0.0)").unwrap_err();
+    assert_eq!(err.code(), 1265);
+}
+
+#[test]
+fn enum_numeric_assignment_without_column_collation() {
+    let target = crate::storage::DataTypeKind::Enum {
+        values: vec!["a".into(), "b".into(), "2.9".into()],
+    };
+    for number in [
+        Value::Decimal("2.9".into()),
+        Value::DecimalCompact(29, 1),
+        Value::Decimal128(29, 1),
+        Value::DecimalWide(Box::new(crate::types::DecimalWide {
+            magnitude: 29.into(),
+            scale: 1,
+        })),
+        Value::Float(2.9),
+        Value::Double(2.9),
+    ] {
+        assert_eq!(
+            crate::storage::coerce_routine_typed_value(number, "e", &target, false).unwrap(),
+            Value::String("b".into())
+        );
+    }
+}
+
+#[test]
+fn enum_numeric_assignment_from_columns_and_prepared_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(tmp.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE src(id INT PRIMARY KEY,d DECIMAL(4,1))",
+        "INSERT INTO src VALUES (1,1.0),(2,2.9),(3,3.0)",
+        "CREATE TABLE t(id INT PRIMARY KEY,e ENUM('a','b','c'),d DECIMAL(4,1),s SET('a','b','c'))",
+        "INSERT INTO t SELECT id,d,2.9,d FROM src ORDER BY d",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    let rows = response_rows(engine.execute("SELECT e,s FROM t ORDER BY id").unwrap());
+    assert_eq!(
+        rows,
+        [("a", "a"), ("b", "b"), ("c", "a,b")]
+            .map(|(e, s)| vec![Value::String(e.into()), Value::String(s.into())])
+    );
+    for sql in [
+        "UPDATE t SET e=d WHERE id=1",
+        "PREPARE ins FROM 'INSERT INTO t(id,e) VALUES (4,?)'",
+        "SET @n=2.9",
+        "EXECUTE ins USING @n",
+        "DEALLOCATE PREPARE ins",
+    ] {
+        engine.execute_with_session(&mut session, sql).unwrap();
+    }
+    assert_eq!(
+        ids(&engine, "SELECT id FROM t WHERE e='b' ORDER BY id"),
+        [1, 2, 4]
+    );
+}
+
+#[test]
+fn enum_numeric_assignment_preserves_invalid_ordinal_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(tmp.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE t(id INT PRIMARY KEY,e ENUM('a','b','c'))")
+        .unwrap();
+    for input in ["0.0", "-1.0", "0.9", "4.0", "1e100", "'2.9'"] {
+        let sql = format!("INSERT INTO t VALUES (1,{input})");
+        let err = engine.execute_with_session(&mut session, &sql).unwrap_err();
+        assert_eq!(err.code(), 1265, "{sql}");
+    }
+    engine
+        .execute_with_session(&mut session, "INSERT IGNORE INTO t VALUES (0,1.0)")
+        .unwrap();
+    assert!(session.warnings.is_empty());
+    engine
+        .execute_with_session(&mut session, "SET sql_mode=''")
+        .unwrap();
+    engine
+        .execute_with_session(
+            &mut session,
+            "INSERT INTO t VALUES (1,2.9),(2,CAST(1.5 AS FLOAT)),(3,3.99e0)",
+        )
+        .unwrap();
+    assert!(session.warnings.is_empty());
+    engine
+        .execute_with_session(&mut session, "INSERT INTO t VALUES (4,4.1)")
+        .unwrap();
+    assert_eq!(session.warnings.len(), 1);
+    assert_eq!(session.warnings[0].code(), 1265);
+    assert_eq!(
+        response_rows(engine.execute("SELECT e FROM t ORDER BY id").unwrap()),
+        vec![
+            vec![Value::String("a".into())],
+            vec![Value::String("b".into())],
+            vec![Value::String("a".into())],
+            vec![Value::String("c".into())],
+            vec![Value::Bytes(Vec::new())],
+        ]
+    );
+}
+
+#[test]
 fn enum_rejects_out_of_range_ordinal() {
     let tmp = tempfile::tempdir().unwrap();
     let engine = open_test_engine(tmp.path());

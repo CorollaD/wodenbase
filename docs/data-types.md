@@ -225,10 +225,14 @@ status ENUM('pending', 'paid', 'cancelled') NOT NULL
 ```
 
 `ENUM` allows at most 65,535 unique members, each at most 255 characters, and the member list
-cannot be empty. Members receive 1-based ordinals in declaration order; numeric `1..N` writes
-the corresponding member, and ordinal 0 is the special empty-string sentinel used for invalid
-input. Duplicate member detection and lookup follow the column collation, and ordinary
-trailing spaces in declared values are stripped first.
+cannot be empty. Members receive 1-based ordinals in declaration order. Numeric assignments
+select a member by ordinal. As in MySQL 8.0.46, wodenbase converts `DECIMAL` to `DOUBLE`
+first and truncates floating-point values toward zero. For example, with `ENUM('a','b','2.9')`,
+numeric `2.9` selects `'b'`, while the string `'2.9'` matches the third member by name.
+
+An ordinal outside `1..N` raises error 1265 in strict mode. In non-strict mode it stores the
+empty-string sentinel (ordinal 0) with warning 1265. Duplicate member detection and lookup
+follow the column collation, and ordinary trailing spaces in declared values are stripped first.
 
 `ENUM` fits cases where the member set is small, stable, and declaration order carries
 business meaning. For states that change frequently, require foreign-key metadata, or need

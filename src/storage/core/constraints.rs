@@ -1644,48 +1644,48 @@ fn coerce_enum_set_with_collation(
     }
     match &column.data_type {
         DataTypeKind::Enum { values } => {
-            // Row-codec identity for ENUM ordinal zero. A zero-length byte
-            // value renders as the same empty SQL text but remains distinct
-            // from a legitimately declared empty member (`SmallString("")`)
-            // in GROUP BY/DISTINCT hash keys and field-to-field copies.
-            if matches!(&value, Value::Bytes(bytes) if bytes.is_empty()) {
-                return Ok(enum_zero_value());
-            }
-            let ordinal = match &value {
-                Value::UInt(value) => Some(*value as i128),
-                Value::Int(value) => Some(*value as i128),
-                _ => None,
-            };
-            if let Some(ordinal) = ordinal {
-                if ordinal == 0 {
-                    // Numeric zero selects ENUM's internal error/empty
-                    // sentinel, but it is still an invalid member
-                    // conversion. MySQL stores the sentinel with warning
-                    // 1265 in non-strict mode and rejects it in strict mode.
-                    // A field-to-field copy of an already stored sentinel
-                    // uses Value::Bytes(empty) above and must not warn again.
-                    return enum_set_truncation(enum_zero_value(), "ENUM", &column.name);
-                }
-                if ordinal >= 1 && (ordinal as usize) <= values.len() {
-                    return Ok(enum_member_value(values[(ordinal - 1) as usize].clone()));
-                }
-                return enum_set_truncation(enum_zero_value(), "ENUM", &column.name);
-            }
-            let text = match value {
-                Value::String(value) | Value::Decimal(value) => value,
-                Value::Bytes(value) => String::from_utf8_lossy(&value).to_string(),
-                other => value_to_coercion_string(&other)?,
-            };
-            if let Some(member) = enum_assignment_member(&text, values, Some(collation)) {
-                Ok(enum_member_value(member))
-            } else {
-                enum_set_truncation(enum_zero_value(), "ENUM", &column.name)
-            }
+            coerce_enum_assignment(value, values, &column.name, Some(collation))
         }
         DataTypeKind::Set { values } => {
             coerce_set_assignment(value, values, &column.name, Some(collation))
         }
         _ => unreachable!("caller restricts this helper to ENUM/SET"),
+    }
+}
+
+fn coerce_enum_assignment(
+    value: Value,
+    members: &[String],
+    column: &str,
+    collation: Option<&str>,
+) -> Result<Value, QueryError> {
+    // A copied ordinal-zero sentinel is distinct from a declared empty member.
+    if matches!(&value, Value::Bytes(bytes) if bytes.is_empty()) {
+        return Ok(enum_zero_value());
+    }
+    let member = if crate::storage::is_numeric_value(&value) {
+        // MySQL 8.0.46 converts DECIMAL through DOUBLE before truncating
+        // (Field_str::store_decimal -> Field_enum::store). Never look up a
+        // numeric input as a member name, even when the ordinal is invalid.
+        let ordinal = match value {
+            Value::Int(n) => n as u64,
+            Value::UInt(n) => n,
+            other => to_f64(other)? as u64,
+        };
+        (1..=members.len() as u64)
+            .contains(&ordinal)
+            .then(|| members[ordinal as usize - 1].clone())
+    } else {
+        let text = match value {
+            Value::String(text) => text,
+            Value::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => value_to_coercion_string(&other)?,
+        };
+        enum_assignment_member(&text, members, collation)
+    };
+    match member {
+        Some(member) => Ok(enum_member_value(member)),
+        None => enum_set_truncation(enum_zero_value(), "ENUM", column),
     }
 }
 
@@ -4238,46 +4238,7 @@ fn coerce_value_with_unsigned(
                 out_of_range_1264(Value::Year(0), column)
             }
         }
-        DataTypeKind::Enum { values } => {
-            if matches!(&value, Value::Bytes(bytes) if bytes.is_empty()) {
-                return Ok(enum_zero_value());
-            }
-            // Numeric input path — MySQL 8.0 semantics:
-            //   * 0 → '' (the empty-index sentinel) plus 1265 truncation
-            //   * 1..=N → the N-th declared member
-            //   * anything else → 1265 truncation.
-            // Both Int and UInt must land here; the prepared-statement
-            // protocol frequently delivers unsigned parameters.
-            let numeric_ordinal: Option<i128> = match &value {
-                Value::UInt(v) => Some(*v as i128),
-                Value::Int(v) => Some(*v as i128),
-                _ => None,
-            };
-            if let Some(ord) = numeric_ordinal {
-                if ord == 0 {
-                    return enum_set_truncation(enum_zero_value(), "ENUM", column);
-                }
-                if ord >= 1 && (ord as usize) <= values.len() {
-                    return Ok(enum_member_value(values[(ord - 1) as usize].clone()));
-                }
-                return enum_set_truncation(enum_zero_value(), "ENUM", column);
-            }
-            let s = match value {
-                Value::String(v) | Value::Decimal(v) => v,
-                Value::Bytes(v) => String::from_utf8_lossy(&v).to_string(),
-                other => value_to_coercion_string(&other)?,
-            };
-            // Collation is not threaded here yet (see coerce_value_with_unsigned
-            // signature); enum_lookup_member falls back to ASCII case-insensitive
-            // matching when collation is None. The collation-aware path is
-            // exercised by the higher-level coerce_column_value_for_schema
-            // callers that carry ColumnSchema.
-            if let Some(matched) = enum_assignment_member(&s, values, None) {
-                Ok(enum_member_value(matched))
-            } else {
-                enum_set_truncation(enum_zero_value(), "ENUM", column)
-            }
-        }
+        DataTypeKind::Enum { values } => coerce_enum_assignment(value, values, column, None),
         DataTypeKind::Set { values } => coerce_set_assignment(value, values, column, None),
         DataTypeKind::Bit { len } => coerce_bit_assignment(value, len.unwrap_or(1), column),
         DataTypeKind::Text { max_len } => {
