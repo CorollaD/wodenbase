@@ -3054,10 +3054,10 @@ fn accumulate_native_cosine(
     squared: &mut f64,
     compute_norm: bool,
 ) {
-    let mut start = 0;
     #[cfg(target_arch = "aarch64")]
-    {
+    let start = {
         use std::arch::aarch64::*;
+        let mut start = 0;
         while start + 4 <= query.len() {
             // SAFETY: NEON is baseline on AArch64; both slices have four
             // readable elements and the local outputs have four f64 slots.
@@ -3085,7 +3085,10 @@ fn accumulate_native_cosine(
             }
             start += 4;
         }
-    }
+        start
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
     for (&q, &c) in query[start..].iter().zip(&candidate[start..]) {
         let (q, c) = (f64::from(q), f64::from(c));
         *sum += q * c;
