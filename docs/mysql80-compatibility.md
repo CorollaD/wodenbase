@@ -529,6 +529,7 @@ Closing the loop on MySQL 8.0 semantics:
 | JOIN (INNER / LEFT / RIGHT / CROSS / USING / NATURAL) | ✅ |
 | `FULL [OUTER] JOIN` | ➕ MySQL 8.0 lacks this syntax; NULL padding for unmatched rows on both sides is supported, combinable with Hash Join and CTEs |
 | `JOIN LATERAL (SELECT ...)` | ✅/◑; correlated derived tables, per-group TopN, and set-operation sources are supported; supported shapes have explicit restrictions |
+| Shared table aliases | A base table and a derived table can share a qualifier. References bind by column name within the visible join scope. Ambiguous references return 1052. Duplicate aliases within the same schema or between derived tables return 1066. |
 | Subqueries + decorrelation | ✅ |
 | `UNION` / `INTERSECT` / `EXCEPT` [ALL] | ✅ |
 | `MINUS` [ALL] | ➕ set-difference extension, synonymous with `EXCEPT` |

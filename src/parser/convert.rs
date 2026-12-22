@@ -2856,12 +2856,12 @@ pub(crate) fn validate_query_table_names(
     from: &[TableRef],
     derived: Option<&SubQuery>,
     joins: &[Join],
-    default_database: Option<&str>,
+    binding: Option<(&str, fn(&str) -> bool)>,
 ) -> Result<(), ParseError> {
     fn insert(
         table: &TableRef,
         derived: Option<&SubQuery>,
-        default_database: Option<&str>,
+        binding: Option<(&str, fn(&str) -> bool)>,
         names: &mut std::collections::HashSet<String>,
     ) -> Result<(), ParseError> {
         if table.name == "$nested_join_preserve" && table.alias.is_none() {
@@ -2874,27 +2874,35 @@ pub(crate) fn validate_query_table_names(
                         } else {
                             None
                         },
-                        default_database,
+                        binding,
                         names,
                     )?;
                 }
                 for join in &inner.joins {
-                    insert(&join.table, join.derived.as_ref(), default_database, names)?;
+                    insert(&join.table, join.derived.as_ref(), binding, names)?;
                 }
                 return Ok(());
             }
         }
-        let (database, object) = if derived.is_none() {
-            table
-                .name
-                .rsplit_once('.')
-                .unwrap_or((default_database.unwrap_or(""), &table.name))
-        } else {
-            (default_database.unwrap_or(""), table.name.as_str())
-        };
+        // MySQL checks derived tables and CTEs in a namespace separate
+        // from schema objects. At parse time two different bare names can
+        // still refer to a CTE and a base table. Qualification repeats the
+        // check with the active WITH scope and the actual default schema.
+        let (database, object) = table.name.rsplit_once('.').unwrap_or(("", &table.name));
         let name = table.alias.as_deref().unwrap_or(object);
-        let mut key = String::with_capacity(database.len() + name.len() + 1);
-        key.push_str(database);
+        let mut key = String::with_capacity(database.len() + name.len() + 2);
+        if derived.is_some()
+            || (database.is_empty() && binding.is_some_and(|(_, is_cte)| is_cte(object)))
+        {
+            key.push('\0');
+        } else if !database.is_empty() {
+            key.push_str(database);
+        } else if let Some((current, _)) = binding {
+            key.push_str(current);
+        } else {
+            key.push('\0');
+            key.push_str(object);
+        }
         key.push('\0');
         key.push_str(name);
         key.make_ascii_lowercase();
@@ -2914,17 +2922,12 @@ pub(crate) fn validate_query_table_names(
         insert(
             table,
             if index == 0 { derived } else { None },
-            default_database,
+            binding,
             &mut names,
         )?;
     }
     for join in joins {
-        insert(
-            &join.table,
-            join.derived.as_ref(),
-            default_database,
-            &mut names,
-        )?;
+        insert(&join.table, join.derived.as_ref(), binding, &mut names)?;
     }
     Ok(())
 }
