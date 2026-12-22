@@ -4030,6 +4030,15 @@ fn plan_temporal_arithmetic_operand(expr: &Expr, value: Value, row: &PlanRow) ->
     ) {
         return value;
     }
+    // Keep the declared string domain before replacing its exact temporal
+    // payload. Otherwise this adapter turns fractional date arithmetic into
+    // DECIMAL before the shared arithmetic kernel can apply real semantics.
+    if matches!(
+        super::plan::plan_bound_expr_type(expr, row).kind,
+        crate::engine::expr_type::ExprTypeKind::String { .. }
+    ) {
+        return crate::engine::expr::temporal_string_arithmetic_operand(&value).unwrap_or(value);
+    }
     let column = match expr {
         Expr::Identifier(name) => resolve_plan_field(row, None, name).ok(),
         Expr::CompoundIdentifier(parts) => parts.last().and_then(|name| {

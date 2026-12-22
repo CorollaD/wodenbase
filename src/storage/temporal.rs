@@ -1542,6 +1542,46 @@ fn load_history_index(path: &Path) -> Result<(HistoryIndexState, bool), QueryErr
     Ok((state, changed))
 }
 
+/// Inspect only the last complete record before recovery can write undo or
+/// truncate a tail. Concurrent appends need not be ordered by SCN, so this
+/// supplies a lower bound, never proof that the entire suffix survived.
+pub(crate) fn ledger_tail_commit_scn(data_dir: &Path) -> Result<Option<u64>, QueryError> {
+    use std::io::{Seek, SeekFrom};
+    let path = data_dir.join("system/commit-ledger.v1");
+    let mut file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ledger_io_error(&path, err)),
+    };
+    let io = |err| ledger_io_error(&path, err);
+    let mut header = [0; HEADER_LEN];
+    file.read_exact(&mut header).map_err(io)?;
+    if !temporal_header_valid(&path, &header, LEDGER_MAGIC, LEDGER_VERSION)? {
+        return Err(ledger_error(&path, "invalid header"));
+    }
+    let count = file
+        .metadata()
+        .map_err(io)?
+        .len()
+        .saturating_sub(HEADER_LEN as u64)
+        / RECORD_LEN as u64;
+    if count == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(
+        HEADER_LEN as u64 + (count - 1) * RECORD_LEN as u64,
+    ))
+    .map_err(io)?;
+    let mut record = [0; RECORD_LEN];
+    file.read_exact(&mut record).map_err(io)?;
+    if crc32fast::hash(&record[..24]) != u32::from_le_bytes(record[24..28].try_into().unwrap()) {
+        return Err(ledger_error(&path, "record checksum mismatch"));
+    }
+    let time = u64::from_le_bytes(record[16..24].try_into().unwrap());
+    Ok((time & BASELINE_TIME_MARKER == 0)
+        .then(|| u64::from_le_bytes(record[8..16].try_into().unwrap())))
+}
+
 fn load_ledger(path: &Path) -> Result<(TimelineState, bool), QueryError> {
     let mut bytes = Vec::new();
     match File::open(path) {
