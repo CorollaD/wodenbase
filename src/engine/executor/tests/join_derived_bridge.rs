@@ -1105,3 +1105,138 @@ fn statement_clock_date_filter_preserves_diagnostics_and_outer_rows() {
         assert!(!plan.contains("__WB_CALENDAR_EXCEPTION"), "{plan}");
     }
 }
+
+#[test]
+fn extremum_join_ties_nulls_and_rebinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE scores (id INT PRIMARY KEY, team VARCHAR(20), points INT, seq INT, KEY k(team,seq))").unwrap();
+    e.execute("INSERT INTO scores VALUES (1,'A',3,8),(2,'A',4,1),(3,'A',4,2),(4,'A',4,2),(5,'B',5,NULL),(6,'B',1,4),(7,'C',NULL,8)").unwrap();
+    let select = |sql: &str| {
+        let mut rows = rows_of(e.execute(sql).unwrap());
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int(i) => i,
+            _ => panic!(),
+        });
+        rows
+    };
+    let domain = " FROM scores r, (SELECT MAX(m.points) AS z FROM scores m WHERE m.team='A') d WHERE r.team='A' AND r.points=d.z";
+    let tied = format!("SELECT id{domain}");
+    let last = format!("{tied} AND r.seq=(SELECT MAX(r.seq){domain})");
+    let ids = |x: &[i64]| x.iter().map(|i| vec![Value::Int(*i)]).collect::<Vec<_>>();
+    let before = e.db_for_tests().storage_status().select_operator_compiles;
+    assert_eq!(select(&tied), ids(&[2, 3, 4]));
+    assert_eq!(select(&last), ids(&[3, 4]));
+    assert_eq!(select(&last.replace("'A'", "'B'")), ids(&[]));
+    assert_eq!(select(&tied.replace("'A'", "'C'")), ids(&[]));
+    assert_eq!(select(&last.replace("'A'", "'D'")), ids(&[]));
+    assert_eq!(select(&tied.replace("MAX", "MIN")), ids(&[1]));
+    assert_eq!(
+        before,
+        e.db_for_tests().storage_status().select_operator_compiles
+    );
+    assert!(explain_analyze_tree(&e, &last).contains("Bounded index extremum join"));
+    let explain = rows_of(e.execute(&format!("EXPLAIN {last}")).unwrap());
+    assert!(explain
+        .iter()
+        .any(|r| r[1] == Value::String("SUBQUERY".into())));
+    e.execute("UPDATE scores SET points=9 WHERE id=1").unwrap();
+    assert_eq!(select(&last), ids(&[1]));
+    // Different domains cannot share a winner, even for the same table.
+    assert_eq!(select(&tied.replacen("'A'", "'B'", 1)), ids(&[]));
+    assert_eq!(select(&format!("{tied} AND r.id=3")), ids(&[]));
+}
+
+#[test]
+fn extremum_join_grouped_with_optional_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE entries (id INT PRIMARY KEY, series INT, rev INT, category VARCHAR(10), KEY k(series,rev,category))").unwrap();
+    e.execute(
+        "CREATE TABLE notes (series INT, rev INT, note INT NOT NULL, UNIQUE KEY k(series,rev))",
+    )
+    .unwrap();
+    e.execute("INSERT INTO entries VALUES (1,7,1,'a'),(2,7,2,'a'),(3,7,3,'a'),(4,7,1,'b'),(5,7,1,NULL),(6,7,NULL,'x'),(7,8,2,'a')").unwrap();
+    e.execute("INSERT INTO notes VALUES (7,2,42)").unwrap();
+    let sql="SELECT n.note, e.* FROM entries e LEFT JOIN notes n ON e.rev=n.rev AND e.series=n.series
+      INNER JOIN (SELECT MAX(rev) AS top_rev, category, series FROM entries WHERE series=7 AND rev<=2 GROUP BY category) p
+      ON e.series=p.series AND e.rev=p.top_rev AND e.category=p.category";
+    let before = e.db_for_tests().storage_status().select_operator_compiles;
+    let mut rows = rows_of(e.execute(sql).unwrap());
+    assert_eq!(
+        before,
+        e.db_for_tests().storage_status().select_operator_compiles
+    );
+    rows.sort_by_key(|r| r[1] == Value::Int(4));
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Int(42),
+                Value::Int(2),
+                Value::Int(7),
+                Value::Int(2),
+                Value::String("a".into())
+            ],
+            vec![
+                Value::Null,
+                Value::Int(4),
+                Value::Int(7),
+                Value::Int(1),
+                Value::String("b".into())
+            ],
+        ]
+    );
+    assert!(e.execute(&sql.replace("e.*", "e.unknown_column")).is_err());
+}
+
+#[test]
+fn extremum_join_unique_endpoint_and_skew_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE events (id INT PRIMARY KEY, k INT, seq INT, UNIQUE KEY uq(k,seq))")
+        .unwrap();
+    e.execute("INSERT INTO events VALUES (1,2,NULL),(2,2,8),(3,2,-5),(4,3,100),(5,1,0)")
+        .unwrap();
+    let q="SELECT id FROM events r JOIN (SELECT MAX(seq) AS peak FROM events WHERE k=2) d ON r.seq=d.peak WHERE r.k=2";
+    assert_eq!(rows_of(e.execute(q).unwrap()), vec![vec![Value::Int(2)]]);
+    assert_eq!(
+        rows_of(e.execute(&q.replace("MAX", "MIN")).unwrap()),
+        vec![vec![Value::Int(3)]]
+    );
+    assert!(explain_analyze_tree(&e, q).contains("Bounded index extremum join"));
+    e.execute("INSERT INTO events SELECT n+10, 2, n+100 FROM generate_series(1,300) g(n)")
+        .unwrap();
+    assert_eq!(rows_of(e.execute(q).unwrap()), vec![vec![Value::Int(310)]]);
+    let skew = q.replace("MAX(seq)", "MAX(id)").replace("r.seq", "r.id");
+    assert!(!explain_analyze_tree(&e, &skew).contains("Bounded index extremum join"));
+    assert_eq!(
+        rows_of(e.execute(&skew).unwrap()),
+        vec![vec![Value::Int(310)]]
+    );
+}
+
+#[test]
+fn extremum_join_endpoint_hint_follows_snapshot_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut ctx = SessionContext::default();
+    e.execute("CREATE TABLE ranks (id INT PRIMARY KEY, k INT, rev INT, UNIQUE KEY uq(k, rev))")
+        .unwrap();
+    e.execute("INSERT INTO ranks VALUES (1,2,1),(2,2,3),(3,4,1)")
+        .unwrap();
+    let sql="SELECT r.id FROM ranks r, (SELECT MAX(rev) AS mx FROM ranks WHERE k=2) d WHERE r.k=2 AND r.rev=d.mx";
+    let mut check = |sql: &str, id| {
+        let rows = rows_of(e.execute_with_session(&mut ctx, sql).unwrap());
+        assert_eq!(rows, vec![vec![Value::Int(id)]]);
+    };
+    check(sql, 2);
+    check(sql, 2);
+    check(&sql.replace("MAX", "MIN"), 1);
+    check(&sql.replace("k=2", "k=4"), 3);
+    check(sql, 2);
+    e.execute("INSERT INTO ranks VALUES (4,2,7)").unwrap();
+    check(sql, 4);
+    e.execute("DELETE FROM ranks WHERE id=4").unwrap();
+    check(sql, 2);
+}

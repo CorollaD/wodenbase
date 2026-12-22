@@ -12675,6 +12675,18 @@ fn run_select_response(
     }
     if can_use_read_only_select(session, &stmt) {
         let (txn, _snapshot_guard) = tx::autocommit_read_only_view_with_guard(db, session);
+        if let Some(response) =
+            super::select::extremum_join::execute(db, txn, &stmt, &mut session.extremum_projection)?
+        {
+            return Ok(response);
+        }
+        if crate::storage::lock_waits_nonblocking()
+            && stmt.joins.iter().any(|j| j.derived.is_some())
+        {
+            // Never plan an unbounded derived fallback on a reactor after a
+            // catalog change, admission miss or speculative budget decline.
+            return Err(crate::storage::lock_would_block_error());
+        }
         execute_select(db, txn, stmt, registry)
     } else if can_use_lazy_read_only_transaction_select(session, &stmt) {
         // RR reuses the transaction's read view (pinned on the first

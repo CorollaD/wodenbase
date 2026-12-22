@@ -1,12 +1,14 @@
 # wodenbase 1.1.4
 
-**Unreleased.** These notes cover changes since [1.1.3](release-notes-1.1.3.md)
-through source commit `92442697`. The MySQL compatibility baseline remains
-**8.0.46**.
+**Unreleased.** These notes cover changes since [1.1.3](release-notes-1.1.3.md),
+including the merge of `main` (`d75ce0b6`) into `1.1.4` (`22bd8abd`).
+The MySQL compatibility baseline remains **8.0.46**.
 
-This update adds SQL error locations and character set support in `JSON_TABLE`,
-reduces work in selective joins and half-precision vector searches, and fixes
-loss of retained time-travel history across restarts.
+This update adds SQL error locations and character set support in `JSON_TABLE`.
+The optimizer can reduce work for [indexed MIN and MAX joins](#indexed-min-and-max-joins),
+ordered queries with small limits and filtered vector searches. `DELETE`
+rechecks rows replaced by concurrent transactions, and time travel preserves
+retained history across restarts.
 
 **Before upgrading**, check [persisted expressions and replication filters](#moving-from-113-to-114).
 The recorded storage formats are unchanged, but the server can refuse to open
@@ -68,6 +70,10 @@ data that disagrees with corrected SQL expressions.
 - Vectorized heap scans specialize signed-integer projections. Fixed-width
   sorts reserve memory in batches within the sort and query budgets, and
   streaming `DISTINCT` reuses key buffers to avoid copying each new key.
+- A prepared `DELETE` with a positive literal `LIMIT` can use a single
+  index lookup when equality on a complete unique key covers the entire
+  predicate and the statement has no `ORDER BY` or `RETURNING`. The regular
+  limit evaluator handles `LIMIT 0` and `LIMIT ?` on each execution.
 
 In a December 22, 2026 test of a three-table query with `LIMIT 8`, TopK
 pushdown reduced the number of rows entering the joins from 84,233 to 8.
@@ -79,6 +85,25 @@ default features on Ubuntu 24.04 x86-64 (Xeon Platinum 8369B, 16 vCPUs).
 
 See [sorting and LIMIT](optimizer-and-operators.md#sorting-and-limit) for
 eligibility rules. Use `ORDER BY` with a unique tie-breaker for stable pagination.
+
+### Indexed MIN and MAX joins
+
+- [PR #428](https://github.com/yzsind/wodenbase/pull/428) lets eligible
+  autocommit queries find rows tied for a minimum or maximum in one bounded
+  index scan. The table and its derived aggregate must share an
+  equality-constrained index prefix and join on all grouping keys and the
+  signed integer extremum. The operator keeps all ties, excludes NULL
+  equality keys and can use another minimum or maximum to narrow the set of
+  tied rows. An optional left join can look up a row by unique key.
+- Repeated derived joins can reuse parsed SQL and column metadata. Within one
+  snapshot, the executor can reuse the location of a unique index endpoint
+  after rechecking the visible row and key. Only proven single-row lookups
+  qualify for point-read scheduling. Protocol commands, capabilities and
+  packet layouts are unchanged.
+- Look for `Bounded index extremum join` in TREE or JSON `EXPLAIN ANALYZE`.
+  Static `EXPLAIN` shows the general plan, which also handles unsupported
+  expressions, large candidate sets and insufficient memory. See the
+  [optimizer guide](optimizer-and-operators.md#aggregation-selection).
 
 ### Vector search
 
@@ -101,6 +126,14 @@ for selective filters.
 - Nonlocking reads on worker threads can inspect lock waits even when all
   transaction permits are busy. Locking reads and reads in a `SERIALIZABLE`
   transaction still require admission. Workload limits remain in effect.
+- Streaming results release the statement execution permit before delivery.
+  Idle cursors leave capacity for other queries between fetches. Workload
+  accounting tracks all streams in a multi-result response until the last
+  one finishes, or records cancellation if a stream closes early.
+- The scheduler can estimate the cost of simple `information_schema.COLUMNS`
+  queries from a known system table's column count or a bounded column-name
+  filter on the MySQL catalog. Unbounded scans keep the conservative
+  estimate. Filters and privilege checks still apply.
 - Automatic connection worker sizing now uses four times the available CPU
   parallelism, bounded to 16–64 workers. Explicit `WB_TOKIO_WORKERS` settings
   up to 1024 remain valid. Linux builds with `fast-alloc` request that the
@@ -125,6 +158,14 @@ for selective filters.
 - [UPDATE](statement/dml/update.md) conversion diagnostics use one-based
   input positions. Ordered updates count in update order. Unordered scans
   can count examined rows rejected by a residual filter.
+- **Concurrent deletes.** If another transaction replaces a candidate row
+  under the same non-NULL unique key, a single-table `DELETE` on an
+  unpartitioned table rechecks the replacement against the full `WHERE`
+  clause. This applies to text and prepared statements, including searches
+  on a composite key prefix. `DELETE ... ORDER BY ... LIMIT` rechecks the
+  order before deleting rows. Only successful deletions count toward
+  `LIMIT` and the affected-row count. A missing key remains available for
+  insertion. See [current reads](mvcc-and-locking.md#consistent-and-current-reads).
 - Temporal [DECIMAL casts](function/conversion-charset/cast.md) preserve
   microseconds, and `FLOAT` conversion uses the stored single-precision
   value. Fractional date arithmetic retains its numeric temporal value
@@ -160,6 +201,36 @@ for selective filters.
 - **Windows TLS.** The server initializes the TLS provider's random source
   before reporting readiness. Initialization can overlap recovery, and a
   failure stops startup.
+
+### Native replication and configuration guidance
+
+The [native replication guide](native-replication.md#status-and-administration)
+clarifies existing behavior and operational risks.
+
+- **Pause or detach.** `STOP WB REPLICATION` preserves the endpoint and
+  progress. `RESET WB REPLICATION` clears both and leaves a replica read-only.
+  To keep it detached, remove the startup source before restarting.
+  With a source configured and progress missing, startup can replace local
+  data with a new base backup even when `WB_REPL_AUTO_START=OFF`.
+- **Reseed and verify replay.** `START WB REPLICATION FORCE_RESYNC` probes
+  the source before requesting a restart that disconnects clients and
+  replaces local data. After seeding, verify that `Durable_Applied_LSN`
+  reaches a later durable source position before promotion. For fresh reads,
+  wait for the target position before opening a new snapshot.
+- **[Planned switchover](native-replication.md#planned-switchover).**
+  Use strict durability on both nodes. Choose one promotion candidate
+  and verify the old primary's fence, timeline and
+  durable position before switching. Confirm the new primary before demoting
+  the old one. Forced promotion requires external isolation of the old
+  primary and can lose unreplicated writes. Semi-synchronous commits can
+  succeed with too few acknowledgments, so check the degraded and timeout
+  counters in `SHOW WB MASTER STATUS`.
+- **Configuration scope.** Set [durability](mvcc-and-locking.md#commit-visibility)
+  with `WB_DURABILITY` at startup. The read-only variable
+  `innodb_flush_log_at_trx_commit` reports the active mode. Changing global
+  [`vector_result_format`](vector-indexes.md#displaying-vectors-in-sql-clients)
+  affects new and reset sessions. Existing sessions keep their setting, and
+  binary prepared results retain native vectors.
 
 ## Moving from 1.1.3 to 1.1.4
 
