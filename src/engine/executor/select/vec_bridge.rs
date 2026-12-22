@@ -4275,8 +4275,7 @@ impl BatchOperator for StreamingDistinctBatchOperator<'_> {
                 if self.has_last_key && self.key_scratch == self.last_key {
                     continue;
                 }
-                self.last_key.clear();
-                self.last_key.extend_from_slice(&self.key_scratch);
+                std::mem::swap(&mut self.last_key, &mut self.key_scratch);
                 self.has_last_key = true;
                 kept.push(row as u32);
             }
