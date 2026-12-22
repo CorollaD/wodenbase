@@ -253,6 +253,23 @@ after a spill. Consumers that depend on order retain the stable path.
 | `ParallelSort` | Large sorts that can run in parallel | Workers sort locally; the coordinator performs a k-way merge |
 | `ParallelTopK` | Small k over parallel input | O(k) per worker; at most `degree × k` rows are merged at the end |
 
+For a bounded `ORDER BY` on columns of the preserved table, the optimizer
+can compare the ordinary join plan with a plan that places `TopK` below
+a chain of `LEFT JOIN` lookups. Each lookup must use ordinary equality in
+matching comparison domains and cover a complete unique key. The driver
+must apply all filters before ranking. A filter above the joins, ordering
+by a right-side column, or a lookup that can multiply rows prevents this
+pushdown. The inner heap retains up to `offset + limit` rows. The final
+`Limit` applies the offset once, above the joins.
+
+For a small page from a wide, nonpartitioned heap, a vectorized `TopK`
+can scan just the filter and ordering columns along with row addresses.
+It fetches the projected columns of the winning rows in order using the
+same statement snapshot. This also works without a primary key.
+`EXPLAIN ANALYZE` reports the number of rows fetched this way as
+`deferred_sort_rows` on the `TopK` node. Dirty reads, sampling, historical
+table references and runtime filters use the ordinary scan path.
+
 For a small unordered page over a materialized derived table followed by
 `LEFT JOIN`s, the optimizer can push a filter on the preserved side into
 the derived table, trim unused columns and cap its output at `offset + limit`.
@@ -278,8 +295,8 @@ batch exceeds the run limit but its keys and row positions fit, the operator
 can write it as one run before requesting the next batch. The query budget
 still covers the input. The sort run peak excludes transient producer
 buffers. Sparse selections, oversized keys, row-ordered evaluation, payload
-tie breakers and bounded heaps can use ordinary row admission. In
-`EXPLAIN ANALYZE`, `deferred_sort_rows` counts rows admitted by reference,
+tie breakers and bounded heaps can use ordinary row admission. For a full sort,
+`EXPLAIN ANALYZE` reports rows admitted by reference as `deferred_sort_rows`,
 including rows subsequently written to runs. It does not count saved bytes.
 
 The optimizer estimates resident state separately from bytes written over

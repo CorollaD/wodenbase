@@ -50,6 +50,7 @@ pub(super) use hash_join::try_vec_hash_join;
 #[cfg(test)]
 pub(crate) use hash_join::HashJoinBatchOperator;
 use hash_join::{try_build_vec_hash_join_input, try_build_vec_nested_loop_join_input};
+mod late_topk;
 mod topn;
 #[cfg(test)]
 pub(crate) use topn::EXACT_RAND_INDEX_TOP_ONE_HITS;
@@ -2935,6 +2936,15 @@ fn try_native_vec_input_stream_checked<'a>(
     plan: &'a PhysicalPlan,
     unordered_distinct: bool,
 ) -> Result<Option<VecBatchInput<'a>>, QueryError> {
+    compile_with_analysis(plan, || {
+        NativeVecCompiler::compile(db, txn, plan, unordered_distinct)
+    })
+}
+
+fn compile_with_analysis<'a>(
+    plan: &'a PhysicalPlan,
+    compile: impl FnOnce() -> Result<NativeCompileOutcome<'a>, QueryError>,
+) -> Result<Option<VecBatchInput<'a>>, QueryError> {
     let analyze_started = std::time::Instant::now();
     // Candidate generation can finish during open, including the empty case.
     let zone_io = (analyze_stats::is_recording()
@@ -2968,11 +2978,7 @@ fn try_native_vec_input_stream_checked<'a>(
         .map(|(_, counter)| std::sync::Arc::clone(counter));
     let compiled = crate::engine::executor::partition_router::with_partition_visit_collector(
         compile_collector,
-        || {
-            crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), || {
-                NativeVecCompiler::compile(db, txn, plan, unordered_distinct)
-            })
-        },
+        || crate::storage::with_shared_operator_buffer_stats_if_present(zone_io.clone(), compile),
     )?;
     match compiled {
         NativeCompileOutcome::Native(mut input) => {

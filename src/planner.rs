@@ -7437,8 +7437,8 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
 }
 
 /// Enumerate an order-preserving lookup-join alternative for a bounded
-/// result. The LIMIT remains above every join and residual: a leaf row goal
-/// affects cost/prefetch only, never truncates candidates before matches.
+/// result. Keep LIMIT above the joins. A physical TopK below them additionally
+/// requires a proof that no driver row can be removed or multiplied.
 #[allow(clippy::too_many_arguments)]
 fn try_plan_ordered_limit_join(
     db: &Database,
@@ -7523,8 +7523,58 @@ fn try_plan_ordered_limit_join(
         };
         let mut candidate =
             choose_scan_for_source(db, reference, table, predicates[driver].clone(), &hints)?;
-        if !plan_satisfies_order_by(&candidate, &select.order_by) {
-            continue;
+        let push_topk = !plan_satisfies_order_by(&candidate, &select.order_by);
+        if push_topk {
+            // Only a chain of unique LEFT lookups can preserve every driver
+            // row here. Verify the actual access paths below before accepting
+            // this candidate. Keep the ordinary plan in the cost competition.
+            let rows = estimated_rows(&candidate);
+            if all_inner
+                || goal == 0
+                || goal > topk_max_heap_from_env()
+                || rows <= goal as f64
+                || select.distinct
+                || select.sql_calc_found_rows
+                || select.for_update
+                || select.lock_clause.is_some()
+                || !residuals.is_empty()
+                || predicates.iter().skip(1).any(Option::is_some)
+                || tables
+                    .iter()
+                    .any(|t| t.sample.is_some() || t.system_time.is_some())
+                || select.joins.iter().any(|j| {
+                    j.join_type != JoinType::Left
+                        || j.lateral
+                        || j.natural
+                        || !j.using_columns.is_empty()
+                })
+                || select.order_by.iter().any(|o| !expr_is_column(&o.expr))
+                || !conditions.iter().all(|condition| {
+                    condition
+                        .as_ref()
+                        .is_some_and(|expr| topk_lookup_condition(db, sources, expr))
+                })
+            {
+                continue;
+            }
+            let cost = crate::engine::cbo::operator_cost::top_k_with_keys(
+                ctx,
+                &plan_cost(&candidate),
+                rows,
+                goal as f64,
+                plan_output_width(&candidate),
+                sort_keys_in_plan(&candidate, &select.order_by),
+            );
+            candidate = PhysicalPlan::TopK {
+                input: Box::new(candidate),
+                order_by: select.order_by.clone(),
+                dedup_projection: None,
+                k: goal,
+                offset: limit_usize(select.offset.as_ref()).unwrap_or(0),
+                binding: limit_binding_of(select),
+                estimated_rows: goal as f64,
+                cost,
+            };
         }
         let mut pending = if all_inner {
             conditions
@@ -7587,7 +7637,15 @@ fn try_plan_ordered_limit_join(
                     right_index,
                     eq_prefix_len,
                     ..
-                } => join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len),
+                } => {
+                    join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len)
+                        && (!push_topk
+                            || (*join_type == JoinType::Left
+                                && right_index.predicate.is_none()
+                                && !right_index.has_prefix_columns()
+                                && !right_index.has_expression_parts()
+                                && !right_index.has_multi_valued_parts()))
+                }
                 _ => false,
             };
             if !bounded {
@@ -7613,6 +7671,29 @@ fn try_plan_ordered_limit_join(
         }
     }
     Ok(best)
+}
+
+/// A storage key proves uniqueness for ordinary equality in its own domain.
+/// Null-safe equality can match several NULLs, and a coercion can both merge
+/// distinct keys and raise diagnostics on rows that TopK would discard.
+fn topk_lookup_condition(db: &Database, sources: &[TableRef], expr: &Expr) -> bool {
+    use crate::planner_decorrelate::column_comparison_domain;
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Binary {
+            op: BinaryOp::And, ..
+        } => Ok(true),
+        Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } if column_comparison_domain(db, sources, left)
+            .is_some_and(|domain| Some(domain) == column_comparison_domain(db, sources, right)) =>
+        {
+            Ok(false)
+        }
+        _ => Err(()),
+    })
+    .is_ok()
 }
 
 /// Moving a predicate across a join can change how often it runs. Keep
