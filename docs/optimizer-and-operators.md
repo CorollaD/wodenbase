@@ -241,6 +241,24 @@ their query boundary. A scalar `COUNT(*)` can consume distinct rows directly,
 including the NULL representative, without restoring their original order
 after a spill. Consumers that depend on order retain the stable path.
 
+An autocommit read can fuse a join to a derived `MIN` or `MAX` over
+the same table when both inputs have the same equality-constrained index
+prefix. The join must match every group key and the signed integer
+extremum. The operator keeps all ties and excludes NULL equality keys.
+It can also evaluate a second scalar extremum over the first set of ties
+and probe a unique right-hand table for an optional left join. A unique
+two-column index can supply a single visible endpoint directly.
+
+The executor checks the prefix against the current read view. Unsupported
+expressions, oversized candidate sets and insufficient working memory
+use the general derived-table plan. A session can reuse column descriptors
+across reads of the same schema and projection. Within one snapshot a
+session can also reuse the location of a unique endpoint for the same
+key and direction. The executor reads the visible row again, verifies
+the key, and repeats the index lookup if validation fails. No row
+payload is cached. Static EXPLAIN describes the general plan. TREE and JSON
+EXPLAIN ANALYZE report `Bounded index extremum join` when fusion succeeds.
+
 ### Sorting and LIMIT
 
 | Operator | Selection condition | Complexity/characteristics |

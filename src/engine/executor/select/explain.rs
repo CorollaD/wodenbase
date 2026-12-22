@@ -676,6 +676,37 @@ fn execute_explain_inner(
             "EXPLAIN currently supports SELECT, WITH, INSERT, UPDATE, DELETE",
         ));
     };
+    // The speculative operator can decline a high-fanout prefix. Only
+    // describe it as executed after it actually produced the result.
+    if analyze
+        && matches!(format, ExplainFormat::Tree | ExplainFormat::Json)
+        && select.joins.iter().any(|j| j.derived.is_some())
+        && super::super::tx::can_use_read_only_select(session, &select)
+    {
+        let (txn, _guard) = read_view_for_analyze(db, session)?;
+        let started = std::time::Instant::now();
+        if let Some(response) = extremum_join::execute(db, txn, &select, &mut None)? {
+            let rows = count_response_rows(response)?;
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let text = if format == ExplainFormat::Tree {
+                format!("-> Bounded index extremum join (actual time={ms:.3}..{ms:.3} rows={rows} loops=1)")
+            } else {
+                serde_json::json!({"query_block":{
+                    "select_id":1,"message":"Bounded index extremum join",
+                    "execution":{"rows_total":rows,"wall_time_ms":ms}
+                }})
+                .to_string()
+            };
+            return Ok(QueryResponse::ResultSet(ResultSet::new(
+                vec![Column {
+                    source: Default::default(),
+                    name: "EXPLAIN".into(),
+                    column_type: ColumnType::VarString,
+                }],
+                vec![vec![Value::String(text)]],
+            )));
+        }
+    }
     prepare_select_for_planning(db, &mut select)?;
     if session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted {
         crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select);
@@ -3348,6 +3379,16 @@ pub(super) fn append_subquery_explain_rows(
         // placeholder row instead.
         dependent = true;
         correlated_subquery_placeholder(subquery)
+    } else if super::cte::select_has_join_derived(subquery) {
+        // A scalar block can itself join a derived producer. Bind its
+        // private CTE descriptors before planning the consumer.
+        let mut nested = explain_multi_source_select(db, subquery)?;
+        for row in &mut nested {
+            if row.select_type == "PRIMARY" {
+                row.select_type = "SIMPLE".into();
+            }
+        }
+        nested
     } else {
         refresh_stale_stats_for_select(db, subquery)?;
         match planner::plan_select(db, subquery) {

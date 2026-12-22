@@ -3222,6 +3222,9 @@ pub struct SessionContext {
     pub(crate) dropped_temp_table_not_rollbackable: bool,
     pub(crate) explicit_table_locks: HashMap<String, SessionTableLock>,
     pub(crate) view_security_overrides: Vec<ViewSecurityOverride>,
+    pub(crate) derived_text: Option<Arc<crate::engine::executor::workload_execution::DerivedText>>,
+    pub(crate) extremum_projection:
+        Option<Arc<crate::engine::executor::select::extremum_join::Projection>>,
     pub(crate) cte_result_cache: std::sync::Arc<std::sync::Mutex<SessionCteResultCache>>,
     /// MySQL 8.0 CLIENT_SESSION_TRACK: pending `SESSION_TRACK_SCHEMA`
     /// entry queued by a `USE <db>` / COM_INIT_DB / `DROP DATABASE` that
@@ -4133,6 +4136,8 @@ impl SessionContext {
             dropped_temp_table_not_rollbackable: false,
             explicit_table_locks: HashMap::new(),
             view_security_overrides: Vec::new(),
+            derived_text: None,
+            extremum_projection: None,
             cte_result_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 SessionCteResultCache::default(),
             )),

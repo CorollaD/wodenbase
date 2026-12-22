@@ -4033,7 +4033,10 @@ impl QueryEngine for StorageQueryEngine {
         let Statement::Select(select) = statement else {
             return true;
         };
-        if select.derived.is_some() || !select.joins.is_empty() || select.from.len() > 1 {
+        if !select.joins.is_empty() {
+            return select::extremum_join::endpoint_table(&self.db, session, select).is_none();
+        }
+        if select.derived.is_some() || select.from.len() > 1 {
             return true;
         }
         select.from.first().is_some_and(|table| {
@@ -4998,6 +5001,22 @@ impl QueryEngine for StorageQueryEngine {
                         })
                     });
                 (result, QueryLogMetadata::default())
+            }
+            Statement::Select(select)
+                if tx::can_use_read_only_select(session, select)
+                    && select::extremum_join::candidate(select) =>
+            {
+                // Keep exact COM_QUERY literals. A contended retry can reparse
+                // the source instead of copying a wide projection twice.
+                let (result, waits) = self.execute_statement_with_lock_wait_reparse(
+                    session,
+                    (*statement).clone(),
+                    sql,
+                );
+                (
+                    result,
+                    QueryLogMetadata::default().with_lock_wait_stats(waits),
+                )
             }
             _ => self.execute_with_log_metadata_parsed(session, sql, (*statement).clone()),
         };
