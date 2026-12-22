@@ -236,6 +236,17 @@ after a spill. Consumers that depend on order retain the stable path.
 | `ParallelSort` | Large sorts that can run in parallel | Workers sort locally; the coordinator performs a k-way merge |
 | `ParallelTopK` | Small k over parallel input | O(k) per worker; at most `degree × k` rows are merged at the end |
 
+For a small unordered page over a materialized derived table followed by
+`LEFT JOIN`s, the optimizer can push a filter on the preserved side into
+the derived table, trim unused columns and cap its output at `offset + limit`.
+Each qualifying driver row produces at least one result. The final limit
+and offset stay above the joins to handle multiple matches. An unused
+right input can be removed when ordinary equality covers a complete
+unique key or a full set of grouping columns with compatible comparison
+semantics. Later join conditions count as uses. Ordering, distinct output,
+window functions, locking reads and filters on the nullable side prevent
+this rewrite. Without `ORDER BY`, the selected rows can vary across plans.
+
 If a B-tree, a KNN scan, or an existing Sort already provides the full
 required order, the planner eliminates the redundant Sort. When only a partial
 prefix is provided, IncrementalSort can be used. Sort expressions are

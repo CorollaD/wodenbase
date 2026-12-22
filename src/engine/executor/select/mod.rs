@@ -4104,6 +4104,11 @@ fn execute_select_inner(
     // Normalize WHERE / HAVING / JOIN-ON before planning and execution so
     // every physical executor observes the same rewritten predicate tree.
     prepare_select_for_planning(db, &mut stmt)?;
+    // Derive the row bound from this execution's bindings and read schema.
+    // A template must never retain the first execution's offset or keys.
+    if !txn.dirty_read {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt);
+    }
     if crate::engine::expr::session_join_size_limit().is_some() {
         let planned = planner::plan_select(db, &stmt)?;
         plan::validate_join_size(&planned.physical)?;
