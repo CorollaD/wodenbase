@@ -3388,6 +3388,7 @@ fn integer_text_producers_keep_null_skip_full_bits_unicode_and_boundaries() {
         "FIND_IN_SET('a',x)",
         "FIND_IN_SET('',x)",
         "FIND_IN_SET('É',x)",
+        "FIND_IN_SET(12,x)",
     ] {
         checked_legacy_column(
             sql,
@@ -3396,6 +3397,7 @@ fn integer_text_producers_keep_null_skip_full_bits_unicode_and_boundaries() {
                 Value::Null,
                 Value::String("".into()),
                 Value::String(",a,A,,é,É".into()),
+                Value::String("1,12,2".into()),
                 Value::String("a文🙂ÀRobert Ashcraft".into()),
             ])],
         );

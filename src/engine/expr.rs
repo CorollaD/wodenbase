@@ -6876,6 +6876,13 @@ fn eval_function_inner(
                 None => "root@localhost".to_string(),
             })))
         }
+        crate::planner::date_filter::CALENDAR_EXCEPTION => {
+            let value = eval_one(name, args, &mut eval_arg)?;
+            Ok(Value::Int(i64::from(
+                !matches!(value, Value::Null)
+                    && crate::planner::date_filter::calendar_day(&value).is_none(),
+            )))
+        }
         "__WB_RLS_GUARD" => {
             expect_arg_count(name, args, 2)?;
             let id = uint_value(&eval_arg(&args[0])?)?;

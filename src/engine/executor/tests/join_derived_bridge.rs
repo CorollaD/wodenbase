@@ -896,3 +896,105 @@ fn shared_derived_alias_right_join_star_and_nested_cte() {
     assert_eq!(rows_of(run(q)), vec![vec![Value::Int(1), Value::Int(42)]]);
     assert!(rows_of(run(&q.replace("x.v-41", "x.v-40"))).is_empty());
 }
+
+#[test]
+fn statement_clock_date_filter_limits_join_probes_and_rebinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        support::execute_materialized(&engine, &mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    for sql in [
+        "SET time_zone='+00:00'",
+        "SET timestamp=1706832000",
+        "CREATE TABLE roots (id INT PRIMARY KEY, tag INT)",
+        "CREATE TABLE visits (id INT UNIQUE, stamp DATETIME, flag INT, x INT)",
+        "CREATE TABLE descr (k INT, v INT)",
+        "INSERT INTO roots VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6)",
+        "INSERT INTO visits VALUES (1,'2024-01-31 23:59:59',NULL,1),(2,'2024-02-01 00:00:00',NULL,1),(3,'2024-02-03 00:00:00',NULL,1),(4,NULL,NULL,1),(5,'2024-02-02 08:00:00',1,1)",
+        "INSERT INTO descr VALUES(2,9),(2,8),(3,7),(4,6)",
+    ] {run(sql);}
+    let q = "SELECT a.id,d.v FROM roots a LEFT JOIN visits b ON a.id=b.id
+        LEFT JOIN (SELECT k,v FROM descr WHERE v>=7) d ON b.id=d.k
+        WHERE b.x>0 AND ISNULL(b.flag) AND DATEDIFF(NOW(),b.stamp)<=1 ORDER BY a.id,d.v LIMIT 10";
+    let pair = |a, b| vec![Value::Int(a), Value::Int(b)];
+    let initial = vec![pair(2, 8), pair(2, 9), pair(3, 7)];
+    assert_eq!(rows_of(run(q)), initial);
+    let plan = rows_of(run(&format!("EXPLAIN ANALYZE {q}")))[0][0].to_display_string();
+    // There are four eligible input rows before the date test. Only two
+    // should reach the final join, one of which matches two dimension rows.
+    let first_join = plan
+        .lines()
+        .find(|line| line.contains("-> Index nested loop join "))
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(first_join.contains(" rows=2 loops=1"), "{plan}");
+    for filter in [
+        "1>=DATEDIFF(CURRENT_TIMESTAMP(3),b.stamp)",
+        "DATEDIFF(b.stamp,CURDATE())>=-1",
+    ] {
+        assert_eq!(
+            rows_of(run(&q.replace("DATEDIFF(NOW(),b.stamp)<=1", filter))),
+            initial
+        );
+    }
+    run(&format!("PREPARE p FROM '{}'", q.replace("<=1", "<=?")));
+    run("SET @days=1");
+    assert_eq!(rows_of(run("EXECUTE p USING @days")), initial);
+    run("SET timestamp=1706918400");
+    assert_eq!(rows_of(run(q)), vec![pair(3, 7)]);
+    assert_eq!(rows_of(run("EXECUTE p USING @days")), vec![pair(3, 7)]);
+    run("SET @days=2");
+    assert_eq!(rows_of(run("EXECUTE p USING @days")), initial);
+    // Same cardinality and descriptor, different producer values.
+    run("UPDATE descr SET v=11 WHERE v=7");
+    assert_eq!(rows_of(run(q)), vec![pair(3, 11)]);
+    run("SET time_zone='-01:00'");
+    assert_eq!(rows_of(run(q)), vec![pair(2, 8), pair(2, 9), pair(3, 11)]);
+    run("INSERT INTO descr VALUES (3,12)");
+    assert_eq!(
+        rows_of(run(q)),
+        vec![pair(2, 8), pair(2, 9), pair(3, 11), pair(3, 12)]
+    );
+}
+
+#[test]
+fn statement_clock_date_filter_preserves_diagnostics_and_outer_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        engine
+            .execute_with_session(&mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    for sql in [
+        "SET time_zone='+00:00'", "SET timestamp=1706832000", "SET sql_mode='ALLOW_INVALID_DATES'",
+        "CREATE TABLE samples(id INT, d DATETIME)", "CREATE TABLE matches(id INT)",
+        "INSERT INTO samples VALUES(1,'2024-02-01'),(2,'0000-00-00'),(3,'2023-02-31'),(4,NULL),(5,'2023-00-01')",
+        "INSERT INTO matches VALUES(1),(2),(2),(3),(3),(3),(4)"
+    ] {run(sql);}
+    let q =
+        "SELECT s.id FROM samples s LEFT JOIN matches m ON s.id=m.id WHERE DATEDIFF(NOW(),s.d)<=1 ORDER BY s.id";
+    assert_eq!(rows_of(run(q)), vec![vec![Value::Int(1)]]);
+    let warnings = rows_of(run("SHOW WARNINGS"));
+    assert_eq!(warnings.len(), 6, "{warnings:?}");
+    assert!(warnings
+        .iter()
+        .all(|row| row[1].to_display_string() == "1292"));
+    let reversed="SELECT m.id FROM matches m LEFT JOIN samples s ON s.id=m.id WHERE DATEDIFF(NOW(),s.d)<=1 OR s.d IS NULL ORDER BY m.id";
+    assert_eq!(
+        rows_of(run(reversed)),
+        vec![vec![Value::Int(1)], vec![Value::Int(4)]]
+    );
+    for f in [
+        "DATEDIFF(SYSDATE(),s.d)<=1",
+        "DATEDIFF(NOW(),s.d)<=RAND()",
+        "DATEDIFF(NOW(),s.d) <=> NULL",
+    ] {
+        let query = q.replace("DATEDIFF(NOW(),s.d)<=1", f);
+        let plan = rows_of(run(&format!("EXPLAIN ANALYZE {query}")))[0][0].to_display_string();
+        assert!(!plan.contains("__WB_CALENDAR_EXCEPTION"), "{plan}");
+    }
+}

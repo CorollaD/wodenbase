@@ -151,6 +151,15 @@ private aliases to conflicting inputs. The optimizer keeps the subquery boundary
 cannot prove the binding or when moving the predicate could change
 warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
 
+An integer comparison on `DATEDIFF` between a DATE or DATETIME column
+and a statement clock such as `NOW()` or `CURDATE()` can reduce a join
+input early. The optimizer first checks which inputs can be filtered
+without changing outer join semantics. The clock is bound on execution
+and respects the session time zone. The original condition remains above
+the join. Zero and calendar-invalid dates pass the early check so that
+diagnostics are produced at the original evaluation point. Real-time
+functions such as `SYSDATE()` are ineligible.
+
 ### Join Algorithm Selection
 
 | Operator | Applicable shape | Execution characteristics |
@@ -166,6 +175,14 @@ SEMI/ANTI without a residual can use a key-only set that carries no right-side
 payload. At runtime, a Bloom filter, an exact integer set, or a key set can be
 injected into the probe scan; the parent join always remains the final
 correctness check.
+
+For repeated batches of exact unique-index probes, an index can retain
+up to four sorted runs of positive key-to-row-ID mappings within a
+256 KiB budget charged to the derived cache. Reuse requires matching
+keys and an unchanged index generation with no active writer. The
+executor still reads the visible heap version and evaluates residual
+predicates. Older snapshots, pending index repairs and transactions
+with their own changes use the ordinary visibility checks.
 
 When memory is insufficient, Hash Join uses Grace partition spill. A hot
 partition that remains too large can be recursively repartitioned, protected by
@@ -360,6 +377,11 @@ changes invalidate a cache entry or prevent a hit:
   character set/collation, and `optimizer_switch`;
 - An incompatible plan signature of prepared parameters or LIMIT magnitude
   bucket.
+
+A simple derived input on the right of a left equijoin can have a
+separate producer plan and consumer plan. Execution materializes the
+current input each time. Reuse of a consumer containing a transparent
+CTE scan requires matching column descriptors and cardinality.
 
 Parameters are still bound lazily at execution time. Parameters inside index
 keys, LIMIT/OFFSET, and vector query expressions are re-resolved in the

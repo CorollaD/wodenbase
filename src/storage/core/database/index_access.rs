@@ -2116,14 +2116,20 @@ impl Database {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        // Resolving deferred params is a positional, order-preserving map
-        // (and a no-op for the concrete keys the batched INLJ builds), so
-        // resolved key positions stay aligned with the caller's array.
-        let resolved = keys
-            .iter()
-            .cloned()
-            .map(|key| resolve_index_key(index, key).map(|(k, _)| k))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Batched joins have already formed concrete keys. Keep the
+        // caller's sorted slice and avoid cloning its string/key payloads.
+        // Deferred parts still require the normal prefix-aware resolution.
+        let bound;
+        let resolved = if keys.iter().any(IndexKey::contains_param) {
+            bound = keys
+                .iter()
+                .cloned()
+                .map(|key| resolve_index_key(index, key).map(|(k, _)| k))
+                .collect::<Result<Vec<_>, _>>()?;
+            bound.as_slice()
+        } else {
+            keys
+        };
         let exact = resolved
             .first()
             .is_some_and(|key| key.0.len() >= index.columns.len());
@@ -2135,13 +2141,13 @@ impl Database {
                 index_handle,
                 table,
                 index,
-                &resolved,
+                resolved,
                 txn,
             )?;
             let mask = self.filter_visible_index_entries_mask_exact(table, index, &entries, txn)?;
             let mut visible = mask.into_iter();
             entries.retain(|_| visible.next().unwrap_or(false));
-            Ok(map_index_entries_to_key_indices(&resolved, &entries))
+            Ok(map_index_entries_to_key_indices(resolved, &entries))
         };
         let repair_version = self.index_repair_version();
         if self.has_pending_index_repairs()
@@ -2153,8 +2159,11 @@ impl Database {
             return validate();
         }
         let index_file = index_handle.read();
-        let entries =
-            index_file.lookup_entries_many_sorted_keyed(&resolved, exact, !index.unique)?;
+        let entries = if exact && index.unique {
+            index_file.exact_batch_probes(resolved)?
+        } else {
+            index_file.lookup_entries_many_sorted_keyed(resolved, exact, !index.unique)?
+        };
         drop(index_file);
         if self.index_repair_version() != repair_version || txn.snapshot_scn < self.visible_scn() {
             return validate();

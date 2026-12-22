@@ -62,9 +62,10 @@ pub(in crate::engine::executor::select) fn prepare_index_lookup_residual(
     right: &PlanTable,
     lookup: &mut IndexLookupPlan,
 ) -> Result<(), QueryError> {
-    let Some(residual) = lookup.residual.as_ref() else {
+    let Some(residual) = lookup.residual.as_mut() else {
         return Ok(());
     };
+    crate::planner::date_filter::bind_probe_clock(residual);
     if !crate::parser::visit::value_expr_contains_subquery(residual) {
         return Ok(());
     }
@@ -2514,19 +2515,7 @@ pub(super) fn execute_batched_inlj_covering(
     // so the materialised `IndexKey` per match is still required.
     // eq prefix expressions are compiled once per batch (same as the non-covering path),
     // replacing the per-row legacy name-based resolution.
-    let compiled_eq_exprs: Option<Vec<crate::engine::executor::select::eval::CompiledPlanExpr>> =
-        left_rows.first().map(|first_row| {
-            let schema =
-                crate::engine::executor::select::eval::input_schema_for_plan_row(first_row);
-            plan.eq_exprs
-                .iter()
-                .map(|expr| {
-                    crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(
-                        expr, &schema,
-                    )
-                })
-                .collect()
-        });
+    let compiled_eq_exprs = left_rows.first().map(|row| compile_probe_keys(plan, row));
     let mut keyed_left = Vec::with_capacity(left_rows.len());
     for (idx, left_row) in left_rows.iter().enumerate() {
         let Some(key) =
@@ -4128,16 +4117,7 @@ pub(super) fn execute_fused_semi_anti_inlj(
         ));
     }
 
-    let compiled_eq_exprs: Vec<crate::engine::executor::select::eval::CompiledPlanExpr> = {
-        let schema =
-            crate::engine::executor::select::eval::input_schema_for_plan_row(&left_rows[0]);
-        plan.eq_exprs
-            .iter()
-            .map(|expr| {
-                crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(expr, &schema)
-            })
-            .collect()
-    };
+    let compiled_eq_exprs = compile_probe_keys(plan, &left_rows[0]);
 
     // Group left rows by key (same as the unfused batched path).
     let mut keyed_left = Vec::with_capacity(left_rows.len());
@@ -4558,19 +4538,7 @@ pub(super) fn execute_batched_inlj_noncovering(
     // to either an `Option<&Value>` borrow (simple field ref — the
     // common case for INLJ join keys) or a single `ExprNode::eval`
     // call.
-    let compiled_eq_exprs: Option<Vec<crate::engine::executor::select::eval::CompiledPlanExpr>> =
-        left_rows.first().map(|first_row| {
-            let schema =
-                crate::engine::executor::select::eval::input_schema_for_plan_row(first_row);
-            plan.eq_exprs
-                .iter()
-                .map(|expr| {
-                    crate::engine::executor::select::eval::CompiledPlanExpr::compile_once(
-                        expr, &schema,
-                    )
-                })
-                .collect()
-        });
+    let compiled_eq_exprs = left_rows.first().map(|row| compile_probe_keys(plan, row));
 
     let mut keyed_left = Vec::with_capacity(left_rows.len());
     for (idx, left_row) in left_rows.iter().enumerate() {
@@ -6005,6 +5973,14 @@ pub(super) fn filter_batched_right_row_ids_serial(
 
 #[derive(Clone)]
 pub(in crate::engine::executor::select) enum CompiledRowPredicate {
+    // Bound at scan open, never in a reusable physical plan.
+    DateDiffCandidate {
+        column_pos: usize,
+        clock_day: i64,
+        clock_first: bool,
+        op: BinaryOp,
+        bound: Value,
+    },
     Cmp {
         column_pos: usize,
         op: BinaryOp,
@@ -6107,6 +6083,29 @@ impl CompiledRowPredicate {
         values: &[Value],
     ) -> Result<bool, QueryError> {
         match self {
+            CompiledRowPredicate::DateDiffCandidate {
+                column_pos,
+                clock_day,
+                clock_first,
+                op,
+                bound,
+            } => {
+                let Some(value) = values.get(*column_pos) else {
+                    return Ok(true);
+                };
+                if matches!(value, Value::Null) {
+                    return Ok(false);
+                }
+                let Some(day) = crate::planner::date_filter::calendar_day(value) else {
+                    return Ok(true);
+                };
+                let difference = if *clock_first {
+                    *clock_day - day
+                } else {
+                    day - *clock_day
+                };
+                eval_compiled_cmp(Some(&Value::Int(difference)), *op, bound)
+            }
             CompiledRowPredicate::ConstantSet(predicate) => predicate.eval(values),
             CompiledRowPredicate::Cmp {
                 column_pos,
@@ -6349,12 +6348,36 @@ pub(in crate::engine::executor::select) fn compile_projected_row_predicate(
             Some(CompiledRowPredicate::And(Box::new(left), Box::new(right)))
         }
         Expr::Binary { left, op, right } if *op == BinaryOp::Or => {
+            // Compile only the planner's guarded prefilter. Ordinary
+            // DATEDIFF still owns diagnostics at its SQL evaluation site.
+            if let Some(test) = crate::planner::date_filter::guarded_comparison(left, right) {
+                let column_pos = projected_column_position(test.column, schema)?;
+                let clock = crate::engine::expr::eval_const(test.clock).ok()?;
+                let clock_day = crate::planner::date_filter::calendar_day(&clock)?;
+                return Some(CompiledRowPredicate::DateDiffCandidate {
+                    column_pos,
+                    clock_day,
+                    clock_first: test.clock_first,
+                    op: test.op,
+                    bound: crate::engine::expr::eval_const(test.bound).ok()?,
+                });
+            }
             let left = compile_projected_row_predicate(left, schema)?;
             let right = compile_projected_row_predicate(right, schema)?;
             Some(CompiledRowPredicate::Or(Box::new(left), Box::new(right)))
         }
         Expr::Binary { left, op, right } if crate::parser::boolean::is_comparison!(*op) => {
             compile_projected_cmp(left, *op, right, schema)
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("ISNULL") => {
+            let [column] = args.as_slice() else {
+                return None;
+            };
+            projected_column_position(column, schema).map(CompiledRowPredicate::IsNull)
         }
         Expr::IsNull(expr) => {
             projected_column_position(expr, schema).map(CompiledRowPredicate::IsNull)
@@ -6695,6 +6718,39 @@ pub(super) fn default_inlj_outer_parallel_degree() -> usize {
     crate::planner::default_parallel_degree() as usize
 }
 
+// Use the existing row descriptor for direct references. A chain of
+// lookups otherwise builds a complete typed InputSchema for every prefix,
+// even if each key just borrows a couple of fields from the preceding row.
+fn compile_probe_keys(
+    plan: &IndexLookupPlan,
+    row: &PlanRow,
+) -> Vec<super::super::eval::CompiledPlanExpr> {
+    use super::super::eval::{input_schema_for_plan_row, CompiledPlanExpr};
+    let mut schema = None;
+    plan.eq_exprs
+        .iter()
+        .map(|expr| {
+            let field = match expr {
+                Expr::Identifier(name) => Some((None, name.as_str())),
+                Expr::CompoundIdentifier(parts) => match parts.as_slice() {
+                    [.., table, name] => Some((Some(table.as_str()), name.as_str())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((table, name)) = field {
+                if let Ok(index) = row.schema.resolve_index(&row.fields, table, name) {
+                    return CompiledPlanExpr::SimpleField(index);
+                }
+            }
+            CompiledPlanExpr::compile_once(
+                expr,
+                schema.get_or_insert_with(|| input_schema_for_plan_row(row)),
+            )
+        })
+        .collect()
+}
+
 /// Variant of [`build_eq_prefix_from_plan`] that takes precompiled
 /// equality expressions. The compiled form sidesteps `eval_plan_expr`'s
 /// legacy interpreter, which resolves identifier references via a
@@ -6714,7 +6770,7 @@ pub(super) fn build_eq_prefix_from_plan_compiled(
     if plan.forced_empty || plan.eq_exprs.is_empty() || plan.range.is_some() {
         return Ok(None);
     }
-    let mut parts = Vec::with_capacity(plan.eq_exprs.len());
+    let mut parts = smallvec::SmallVec::<[KeyPart; 4]>::with_capacity(plan.eq_exprs.len());
     match compiled {
         Some(programs) if programs.len() == plan.eq_exprs.len() => {
             for (i, target) in plan.eq_targets.iter().enumerate() {
