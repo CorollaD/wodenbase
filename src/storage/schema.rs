@@ -5044,6 +5044,8 @@ impl TableSchema {
                 crate::error::catalog::ER_BAD_FIELD_ERROR,
                 format!("unknown column '{name}'"),
             )
+            .with_column(name)
+            .with_table(&self.database, &self.name)
         })
     }
 

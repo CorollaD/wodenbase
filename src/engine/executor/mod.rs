@@ -7408,7 +7408,12 @@ impl StorageQueryEngine {
             };
             let mut statement = match self.parse_cached_statement(session, child_sql) {
                 Ok(statement) => (*statement).clone(),
-                Err(error) => return (Err(error), metadata),
+                Err(error) => {
+                    return (
+                        Err(error.rebase_sql_position(sql, base + range.start)),
+                        metadata,
+                    )
+                }
             };
             if let Err(err) = validate_text_bind_markers(child_sql, &statement) {
                 return (Err(err), metadata);
@@ -8396,25 +8401,7 @@ fn process_state_for_sql(sql: &str) -> crate::engine::session_registry::ProcessS
 }
 
 fn parse_error_to_query_error(err: crate::parser::ParseError) -> QueryError {
-    if err.spec == crate::error::catalog::ER_WRONG_ARGUMENTS
-        || err.spec == crate::error::catalog::ER_INVALID_GROUP_FUNC_USE
-        || err.spec == crate::error::catalog::ER_PK_INDEX_CANT_BE_INVISIBLE
-        || err.spec == crate::error::catalog::ER_STACK_OVERRUN_NEED_MORE
-        || err.spec == crate::error::catalog::ER_TOO_HIGH_LEVEL_OF_NESTING_FOR_SELECT
-        || err.message.starts_with("invalid vector WITH ")
-        || err.message.starts_with("duplicate vector WITH ")
-    {
-        // This semantic validation and these resource bounds are detected
-        // while parsing, but have canonical standalone messages rather than
-        // syntax location/expectation details.
-        err.spec.error(err.message)
-    } else {
-        err.spec.error(if err.expected.is_empty() {
-            err.to_string()
-        } else {
-            format!("{}; expected {:?}", err, err.expected)
-        })
-    }
+    err.into_query_error()
 }
 
 fn is_lock_wait_pending(err: &QueryError) -> bool {

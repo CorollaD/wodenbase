@@ -820,7 +820,7 @@ impl Database {
             .any(|column| column.generated_expr.is_some());
         let mut prepared_rows = Vec::with_capacity(rows.len());
         for (row_index, mut values) in rows.into_iter().enumerate() {
-            coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+            coerce_input_row(&table, &mut values, row_index + 1)?;
             if has_generated_columns {
                 materialize_generated_columns(&table, &mut values, None)?;
             }
@@ -970,7 +970,7 @@ impl Database {
                 };
             for (row_index, values) in rows.iter_mut().enumerate() {
                 if !hints.rows_prepared {
-                    coerce_row(&table, values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                    coerce_input_row(&table, values, row_index + 1)?;
                     if has_generated_columns {
                         materialize_generated_columns(&table, values, None)?;
                     }
@@ -980,7 +980,7 @@ impl Database {
                         for key in table.constraint_keys(index, values, false)? {
                             match batch_unique_keys_vec[slot].entry(key) {
                                 hashbrown::hash_set::Entry::Occupied(entry) => {
-                                    return Err(duplicate_entry_error(&table, index, entry.get()));
+                                    return Err(duplicate_entry_error(&table, index, entry.get()).with_input_row_number(row_index + 1));
                                 }
                                 hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
                             }
@@ -1286,7 +1286,7 @@ impl Database {
             }
             let mut prepared: Vec<Prepared> = Vec::with_capacity(rows.len());
             for (orig_idx, mut values) in rows.into_iter().enumerate() {
-                coerce_row(table, &mut values).map_err(|err| err.with_input_row_number(orig_idx + 1))?;
+                coerce_input_row(table, &mut values, orig_idx + 1)?;
                 materialize_generated_columns(table, &mut values, None)?;
                 for index in table
                     .indexes
@@ -1301,7 +1301,7 @@ impl Database {
                     for key in table.constraint_keys(index, &values, false)? {
                         match seen.entry(key) {
                             hashbrown::hash_set::Entry::Occupied(entry) => {
-                                return Err(duplicate_entry_error(&table, index, entry.get()));
+                                return Err(duplicate_entry_error(&table, index, entry.get()).with_input_row_number(orig_idx + 1));
                             }
                             hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
                         }
@@ -1647,7 +1647,7 @@ impl Database {
                     .map(|index| (index.name.clone(), crate::util::fast_hash::ah_hash_set()))
                     .collect::<BTreeMap<_, crate::util::fast_hash::AhHashSet<IndexKey>>>();
                 for (row_index, mut values) in rows.into_iter().enumerate() {
-                    coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                    coerce_input_row(&table, &mut values, row_index + 1)?;
                     materialize_generated_columns(&table, &mut values, None)?;
                     for index in table
                         .indexes
@@ -1660,7 +1660,7 @@ impl Database {
                         for key in table.constraint_keys(index, &values, false)? {
                             match seen.entry(key) {
                                 hashbrown::hash_set::Entry::Occupied(entry) => {
-                                    return Err(duplicate_entry_error(&table, index, entry.get()));
+                                    return Err(duplicate_entry_error(&table, index, entry.get()).with_input_row_number(row_index + 1));
                                 }
                                 hashbrown::hash_set::Entry::Vacant(entry) => { entry.insert(); }
                             }
@@ -1694,7 +1694,7 @@ impl Database {
                 )?;
             } else {
                 for (row_index, mut values) in rows.into_iter().enumerate() {
-                    coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                    coerce_input_row(&table, &mut values, row_index + 1)?;
                     materialize_generated_columns(&table, &mut values, None)?;
                     prepared_rows.push(values);
                 }
@@ -1939,7 +1939,7 @@ impl Database {
             )?;
             let mut prepared_rows = Vec::with_capacity(rows.len());
             for (row_index, mut values) in rows.into_iter().enumerate() {
-                coerce_row(&table, &mut values).map_err(|err| err.with_input_row_number(row_index + 1))?;
+                coerce_input_row(&table, &mut values, row_index + 1)?;
                 materialize_generated_columns(&table, &mut values, None)?;
                 prepared_rows.push(values);
             }

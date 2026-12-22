@@ -5552,8 +5552,7 @@ fn validate_having_visible_columns(
         };
         if scope.column_matches(qualifier, name, true) == 0 {
             if scope.outer.is_none() {
-                return Err(crate::error::catalog::ER_BAD_FIELD_ERROR
-                    .error(format!("Unknown column '{name}' in 'having clause'")));
+                return Err(crate::error::messages::bad_field(name, "having clause"));
             }
             return Ok(false);
         }
@@ -5583,8 +5582,7 @@ fn validate_having_visible_columns(
                     .is_some_and(|selected| selected.eq_ignore_ascii_case(name)),
             });
         if !visible {
-            return Err(crate::error::catalog::ER_BAD_FIELD_ERROR
-                .error(format!("Unknown column '{name}' in 'having clause'")));
+            return Err(crate::error::messages::bad_field(name, "having clause"));
         }
         Ok(false)
     })
@@ -5601,13 +5599,13 @@ fn validate_select_in_column_scope(
             SelectItem::Wildcard => {}
             SelectItem::QualifiedWildcard(qualifier) => scope.resolve_qualifier(qualifier)?,
             SelectItem::Expr { expr, .. } => {
-                validate_expr_columns(db, expr, &scope, None, true)?;
+                validate_expr_columns(db, expr, &scope, None, true, "field list")?;
                 validate_window_output_aliases(expr, scope, &aliases)?;
             }
         }
     }
     if let Some(selection) = &select.selection {
-        validate_expr_columns(db, selection, &scope, None, false)?;
+        validate_expr_columns(db, selection, &scope, None, false, "where clause")?;
     }
     let source_width =
         |reference: &TableRef, derived: Option<&SubQuery>| -> Result<usize, QueryError> {
@@ -5636,16 +5634,14 @@ fn validate_select_in_column_scope(
             .extend_from_slice(&scope.tables[visible..end]);
         visible = end;
         if let Some(condition) = &join.condition {
-            validate_expr_columns(db, condition, &on_scope, None, false).map_err(|err| {
-                err.map_message(|message| message.replace("field list", "on clause"))
-            })?;
+            validate_expr_columns(db, condition, &on_scope, None, false, "on clause")?;
         }
     }
     for expr in &select.group_by {
         if let Expr::Identifier(name) = expr {
             if scope.column_matches(None, name, true) > 1 {
                 if let Some(target) = group_by_selected_column(&select.projection, scope, name) {
-                    validate_expr_columns(db, &target, scope, None, true)?;
+                    validate_expr_columns(db, &target, scope, None, true, "group statement")?;
                     continue;
                 }
             }
@@ -5657,11 +5653,11 @@ fn validate_select_in_column_scope(
         // at this early validation boundary; the executable/planner-owned
         // SELECT still runs `resolve_group_by_refs`, which enforces MySQL's
         // FROM-column-before-alias precedence and emits ambiguity warnings.
-        validate_expr_columns(db, expr, &scope, Some(&aliases), true)?;
+        validate_expr_columns(db, expr, &scope, Some(&aliases), true, "group statement")?;
     }
     if let Some(having) = &select.having {
         validate_having_visible_columns(select, having, &aliases, scope)?;
-        validate_expr_columns(db, having, &scope, Some(&aliases), true)?;
+        validate_expr_columns(db, having, &scope, Some(&aliases), true, "having clause")?;
     }
     // MySQL permits hidden sort keys when ONLY_FULL_GROUP_BY is disabled.
     // Name resolution remains mandatory in either mode, including nested scopes.
@@ -5708,7 +5704,14 @@ fn validate_select_in_column_scope(
         } else {
             &aliases
         };
-        validate_expr_columns(db, &order_by.expr, scope, Some(visible_aliases), true)?;
+        validate_expr_columns(
+            db,
+            &order_by.expr,
+            scope,
+            Some(visible_aliases),
+            true,
+            "order clause",
+        )?;
         if check_distinct_order && !distinct_order_is_selected(db, &order_by.expr, select, scope) {
             return Err(error(
                 crate::error::catalog::ER_FIELD_IN_ORDER_NOT_SELECT,
@@ -5721,11 +5724,11 @@ fn validate_select_in_column_scope(
     }
     for window in &select.named_windows {
         for expr in &window.partition_by {
-            validate_expr_columns(db, expr, &scope, None, true)?;
+            validate_expr_columns(db, expr, &scope, None, true, "window partition by")?;
             validate_window_operand_aliases(expr, scope, &aliases)?;
         }
         for order_by in &window.order_by {
-            validate_expr_columns(db, &order_by.expr, &scope, None, true)?;
+            validate_expr_columns(db, &order_by.expr, &scope, None, true, "window order by")?;
             validate_window_operand_aliases(&order_by.expr, scope, &aliases)?;
         }
         if let Some(frame) = &window.frame {
@@ -6046,7 +6049,7 @@ fn scope_table_for_ref(
             .into_iter()
             .chain(spec.step.iter())
         {
-            validate_expr_columns(db, expr, &argument_scope, None, false)?;
+            validate_expr_columns(db, expr, &argument_scope, None, false, "field list")?;
             if expr_has_aggregate(expr) || expr_has_window_function(expr) {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -6377,23 +6380,21 @@ impl ColumnScope<'_> {
         qualifier: Option<&str>,
         column: &str,
         output_only: bool,
+        clause: &'static str,
     ) -> Result<(), QueryError> {
         let matches = self.column_matches(qualifier, column, output_only);
         if matches == 1 {
             return Ok(());
         }
         if matches > 1 {
-            return Err(error(
-                crate::error::catalog::ER_NON_UNIQ_ERROR,
-                format!("column '{column}' is ambiguous"),
-            ));
+            return Err(crate::error::messages::ambiguous_field(column, clause));
         }
         if let Some(outer) = self.outer {
-            return outer.resolve_column(qualifier, column, output_only);
+            return outer.resolve_column(qualifier, column, output_only, clause);
         }
         Err(crate::error::messages::bad_field(
             &qualifier.map_or_else(|| column.to_string(), |q| format!("{q}.{column}")),
-            "field list",
+            clause,
         ))
     }
 
@@ -26983,7 +26984,14 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
     // Diagnose an unknown grouping key before reporting unrelated SELECT
     // columns as not functionally dependent on that nonexistent key.
     for group in &select.group_by {
-        validate_expr_columns(db, group, &outer_scope, Some(&order_having_aliases), true)?;
+        validate_expr_columns(
+            db,
+            group,
+            &outer_scope,
+            Some(&order_having_aliases),
+            true,
+            "group statement",
+        )?;
     }
     let is_grouped_expr = |expr: &Expr| {
         select.group_by.iter().any(|group| {

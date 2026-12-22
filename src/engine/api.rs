@@ -673,11 +673,18 @@ impl DiagnosticInputRow {
         Self(DIAGNOSTIC_INPUT_ROW.with(|current| current.replace(row)))
     }
 
+    /// INSERT IGNORE and LOAD may submit a logical row as a one-row batch.
+    /// Keep its outer ordinal when descending into storage.
+    pub(crate) fn enter_storage(row: usize) -> Self {
+        let outer = DIAGNOSTIC_INPUT_ROW.get();
+        Self::enter(if outer == 0 { row } else { outer })
+    }
+
     /// Column conversion errors bypass the warning collector in strict mode.
     #[cold]
     pub(crate) fn annotate_error(error: QueryError) -> QueryError {
         match DIAGNOSTIC_INPUT_ROW.with(|current| current.get()) {
-            0 | 1 => error,
+            0 => error,
             row => error.with_input_row_number(row),
         }
     }
@@ -726,6 +733,46 @@ fn capture_probe_warning() -> bool {
     false
 }
 
+// A conversion may emit multiple warnings deep in type-specific helpers.
+// Keep only those warnings local until we can attach the borrowed target.
+// The empty buffer never allocates and nested conversions restore their caller.
+type ConversionWarnings = Vec<(
+    crate::error::ConditionLevel,
+    crate::error::ErrorSpec,
+    String,
+)>;
+thread_local! {
+    static CONVERSION_WARNINGS: std::cell::Cell<Option<ConversionWarnings>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_column_diagnostics<T>(
+    schema: &str,
+    table: &str,
+    column: &str,
+    convert: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<T, QueryError> {
+    struct Restore(Option<ConversionWarnings>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONVERSION_WARNINGS.set(self.0.take());
+        }
+    }
+    let restore = Restore(CONVERSION_WARNINGS.replace(Some(Vec::new())));
+    let result = convert();
+    let warnings = CONVERSION_WARNINGS.take().unwrap_or_default();
+    drop(restore);
+    let annotate = |error: QueryError| {
+        DiagnosticInputRow::annotate_error(error.with_table(schema, table).with_column(column))
+    };
+    for (level, spec, message) in warnings {
+        push_sql_warning(SqlWarning::from_error(
+            level,
+            &annotate(spec.error(message)),
+        ));
+    }
+    result.map_err(annotate)
+}
+
 pub(crate) fn push_statement_warning(
     level: crate::error::ConditionLevel,
     spec: crate::error::ErrorSpec,
@@ -743,7 +790,12 @@ pub(crate) fn push_statement_warning(
     if !crate::engine::expr::expression_warning_should_publish(spec.code().get(), &message) {
         return;
     }
-    push_sql_warning(SqlWarning::known(level, spec, message));
+    if let Some(mut warnings) = CONVERSION_WARNINGS.take() {
+        warnings.push((level, spec, message));
+        CONVERSION_WARNINGS.set(Some(warnings));
+    } else {
+        push_sql_warning(SqlWarning::known(level, spec, message));
+    }
 }
 
 pub(crate) fn push_statement_condition(

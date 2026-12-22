@@ -3748,7 +3748,7 @@ fn exec_block_inner(
                             format!("invalid warning condition: {invalid}"),
                         ))
                     })?
-                    .with_condition_information(warning.condition_information());
+                    .with_shared_metadata(warning.shared_metadata());
                     let warning = RoutineExecError::Warning(condition_from_query_error(&err), err);
                     if find_matching_handler(frame, &handlers, &warning).is_some()
                         || find_outer_handler(frame, &warning).is_some()
@@ -4562,12 +4562,14 @@ fn exec_stmt(
                     format!("Invalid RESIGNAL condition: {invalid}"),
                 )
             })?;
-            let err = err.with_condition_information(signal_information_values(
-                session,
-                &frame.locals,
-                information,
-                active_error.condition_information(),
-            )?);
+            let err = err
+                .with_shared_metadata(active_error.shared_metadata())
+                .with_condition_information(signal_information_values(
+                    session,
+                    &frame.locals,
+                    information,
+                    active_error.condition_information(),
+                )?);
             if resolved.is_some() {
                 let original = crate::engine::api::SqlWarning::from_error(
                     crate::error::ConditionLevel::Error,

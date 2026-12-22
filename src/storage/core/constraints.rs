@@ -151,6 +151,19 @@ fn zero_date_policy(what: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
+fn coerce_target_column(
+    table: &TableSchema, value: Value, column: &ColumnSchema,
+) -> Result<Value, QueryError> {
+    crate::engine::api::with_column_diagnostics(&table.database, &table.name, &column.name, || {
+        coerce_column_value_for_schema(value, column)
+    })
+}
+
+fn coerce_input_row(table: &TableSchema, values: &mut [Value], ordinal: usize) -> Result<(), QueryError> {
+    let _row = crate::engine::api::DiagnosticInputRow::enter_storage(ordinal);
+    coerce_row(table, values).map_err(crate::engine::api::DiagnosticInputRow::annotate_error)
+}
+
 fn coerce_row(table: &TableSchema, values: &mut [Value]) -> Result<(), QueryError> {
     let _engine_policy = NonTransactionalCoercionGuard::new(&table.engine);
     if values.len() != table.columns.len() {
@@ -161,8 +174,7 @@ fn coerce_row(table: &TableSchema, values: &mut [Value]) -> Result<(), QueryErro
     }
     for (value, column) in values.iter_mut().zip(&table.columns) {
         let current = std::mem::replace(value, Value::Null);
-        *value = coerce_column_value_for_schema(current, column)
-            .map_err(crate::engine::api::DiagnosticInputRow::annotate_error)?;
+        *value = coerce_target_column(table, current, column)?;
     }
     validate_row_domain_constraints(table, values)?;
     Ok(())
@@ -210,8 +222,7 @@ pub(crate) fn coerce_updated_row(
             continue;
         };
         let current = std::mem::replace(&mut values[idx], Value::Null);
-        values[idx] = coerce_column_value_for_schema(current, column)
-            .map_err(crate::engine::api::DiagnosticInputRow::annotate_error)?;
+        values[idx] = coerce_target_column(table, current, column)?;
     }
     compact_char_columns_for_storage(table, values);
     validate_row_domain_constraints(table, values)?;
@@ -361,7 +372,7 @@ fn materialize_generated_columns(
     for (value, column) in values.iter_mut().zip(&table.columns) {
         if column.generated_expr.is_none() {
             let current = std::mem::replace(value, Value::Null);
-            *value = coerce_column_value_for_schema(current, column)?;
+            *value = coerce_target_column(table, current, column)?;
         }
     }
     // MySQL row-based replication carries every STORED generated column's
@@ -421,7 +432,7 @@ fn generated_column_value(
         DataTypeKind::Binary { .. } | DataTypeKind::VarBinary { .. } | DataTypeKind::Blob { .. } | DataTypeKind::Bit { .. }) {
         crate::engine::expr::encode_binary_assignment_value(value, program.source_charset(table))?
     } else { value };
-    coerce_column_value_for_schema(value, column)
+    coerce_target_column(table, value, column)
 }
 
 fn generated_column_references_any(
@@ -443,7 +454,7 @@ fn check_constraint_error(name: &str) -> QueryError {
     error(
         crate::error::catalog::ER_CHECK_CONSTRAINT_VIOLATED,
         format!("Check constraint '{name}' is violated."),
-    )
+    ).with_details(|details| details.constraint = Some(name.to_owned()))
 }
 
 fn build_check_constraints_for_table(
