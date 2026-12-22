@@ -107,6 +107,10 @@ pub(crate) struct PrepareMemo {
 }
 
 impl PreparedExecution {
+    pub(crate) fn costed_single_table(&self) -> bool {
+        self.cost.is_some() && self.deps.len() == 1
+    }
+
     pub(super) fn take_text_probe(&self, sql: &str) -> Option<crate::vector::VectorValue> {
         let probe = self.text_probe.as_ref()?;
         if self.sql != sql {
@@ -318,6 +322,50 @@ impl StorageQueryEngine {
         self.cached_text_statement(session, sql)
     }
 
+    // A joined derived source cannot produce a compiled SELECT memo until
+    // the producer is bound. The residual cost estimator also declines these
+    // joins. Cost a proven single endpoint as a point read. Otherwise
+    // preserve the conservative admission class and deadline without
+    // cloning, auto-parameterizing and fingerprinting the whole query twice.
+    // This ticket carries syntax only. Dispatch still has to acquire MDL,
+    // authorize and bind the live tables after admission.
+    fn derived_text_admission(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+        source: &Arc<Statement>,
+    ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let Statement::Select(select) = source.as_ref() else {
+            return Ok(None);
+        };
+        if !select.joins.iter().any(|j| j.derived.is_some())
+            || !tx::can_use_read_only_select(session, select)
+            || transaction_progress(session)
+            || crate::engine::ai::sql::statement_has_ai(source)
+            || crate::engine::http::statement_has_http(source)
+            || self.sql_may_call_http(sql)
+        {
+            return Ok(None);
+        }
+        let endpoint = select::extremum_join::endpoint_table(&self.db, session, select);
+        let cost = endpoint
+            .as_ref()
+            .map(|table| estimate_locking_point_cost(&self.db, table));
+        let mut prepared = self.workload_envelope(session, sql, cost, None, None)?;
+        let execution = Arc::get_mut(&mut prepared).unwrap();
+        if let Some(table) = endpoint {
+            let dep = table_plan_dep(&table);
+            execution._deps_charge = Some(mem_budget::ControlledMemoryCharge::try_new(
+                mem_budget::ControlledMemoryCategory::ProtocolTransient,
+                std::mem::size_of_val(&dep),
+            )?);
+            execution.deps = vec![dep];
+        }
+        execution.timeout_ms = dispatch::query_deadline_ms(source, session);
+        *execution.original_source.get_mut() = Some(Arc::clone(source));
+        Ok(Some(prepared))
+    }
+
     pub(super) fn try_prepare_workload_execution(
         &self,
         session: &mut SessionContext,
@@ -374,6 +422,25 @@ impl StorageQueryEngine {
                 Arc::get_mut(&mut prepared).unwrap().timeout_ms =
                     Some(session.sysvars.max_execution_time_ms);
                 return Ok(Some(prepared));
+            }
+        }
+        if parsed.is_none()
+            && params.is_empty()
+            && select_keyword_prefix(sql)
+            && sql.len() <= TEXT_DML_SHAPE_MAX_BYTES
+            && memchr::memchr_iter(b'(', sql.as_bytes())
+                .any(|i| select_keyword_prefix(&sql[i + 1..]))
+        {
+            let key = crate::engine::cache::ParsedStatementKey::new(sql, mode);
+            let source = self.statement_cache.get(&key).or_else(|| {
+                let rebound = session.derived_text.as_ref()?.bind(sql, mode)?;
+                Some(self.statement_cache.insert(key, Arc::new(rebound)))
+            });
+            if let Some(source) = source {
+                if let Some(execution) = self.derived_text_admission(session, sql, &source)? {
+                    self.db.record_select_parse_cache_hit();
+                    return Ok(Some(execution));
+                }
             }
         }
         if let Some((memo, probe)) = self.reusable_workload_select(session, sql, parsed, params) {
@@ -677,6 +744,13 @@ impl StorageQueryEngine {
                 }
             }
         };
+        if parsed.is_none() && params.is_empty() && owned_params.is_none() {
+            if let Some(execution) = self.derived_text_admission(session, sql, &source)? {
+                let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
+                session.derived_text = DerivedText::compile(sql, &source, bits);
+                return Ok(Some(execution));
+            }
+        }
         let mut bound = params;
         let _deadline = dispatch::query_deadline_ms(source.as_ref(), session)
             .filter(|ms| *ms > 0)
@@ -1851,5 +1925,111 @@ mod completion_tests {
             workload::global().status(Priority::Low).cancelled,
             before.cancelled + 1
         );
+    }
+}
+
+// Keep the parser's exact tree for a literal SELECT shape. Only equal-width
+// ASCII string payloads of simple equality predicates may vary. This keeps
+// source offsets, literal domains and every non-payload byte identical.
+#[derive(Debug)]
+pub(crate) struct DerivedText {
+    mode: u16,
+    sql: Arc<str>,
+    slots: Vec<std::ops::Range<usize>>,
+    template: Statement,
+    _charge: mem_budget::ControlledMemoryCharge,
+}
+
+impl DerivedText {
+    fn compile(sql: &str, source: &Statement, mode: u16) -> Option<Arc<Self>> {
+        if sql.len() > TEXT_DML_SHAPE_MAX_BYTES
+            || !sql.is_ascii()
+            || sql.contains(['?', '\\', '"', '`', '#', '/', ';'])
+            || sql.contains("--")
+            || source_syntax_warning_scan_required(sql, mode)
+            || !matches!(source,Statement::Select(s) if select::extremum_join::candidate(s))
+        {
+            return None;
+        }
+        let mut positions = sql.match_indices('\'').map(|(i, _)| i);
+        let mut text = String::new();
+        let mut slots = Vec::new();
+        let mut last = 0;
+        while let Some(start) = positions.next() {
+            let end = positions.next()?;
+            if !sql[last..start].trim_end().ends_with('=') || slots.len() >= 16 {
+                return None;
+            }
+            slots.push(start + 1..end);
+            text.push_str(&sql[last..start]);
+            text.push('?');
+            last = end + 1;
+        }
+        if slots.is_empty() {
+            return None;
+        }
+        text.push_str(&sql[last..]);
+        let template = parse_statement(&text).ok()?;
+        let bytes = std::mem::size_of::<Self>()
+            + format!("{template:?}").capacity()
+            + sql.len()
+            + slots.capacity() * std::mem::size_of::<std::ops::Range<usize>>();
+        let _charge = mem_budget::ControlledMemoryCharge::try_new_optional(
+            mem_budget::ControlledMemoryCategory::DerivedCache,
+            bytes,
+        )?;
+        let memo = Arc::new(Self {
+            mode,
+            sql: Arc::from(sql),
+            slots,
+            template,
+            _charge,
+        });
+        (memo.bind(sql, mode)? == *source).then_some(memo)
+    }
+
+    fn bind(&self, sql: &str, mode: u16) -> Option<Statement> {
+        if self.mode != mode || self.sql.len() != sql.len() || !sql.is_ascii() {
+            return None;
+        }
+        let mut last = 0;
+        for slot in &self.slots {
+            if self.sql[last..slot.start] != sql[last..slot.start]
+                || !sql[slot.clone()]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                return None;
+            }
+            last = slot.end;
+        }
+        if self.sql[last..] != sql[last..] {
+            return None;
+        }
+        struct Bind<'a> {
+            sql: &'a str,
+            slots: &'a [std::ops::Range<usize>],
+            seen: u32,
+        }
+        impl crate::parser::visit::AstVisitorMut for Bind<'_> {
+            fn enter_expr(&mut self, e: &mut Expr) {
+                if let Expr::Placeholder(i) = e {
+                    if let Some(slot) = self.slots.get(*i) {
+                        self.seen |= 1 << *i;
+                        *e = Expr::Literal(crate::parser::Literal::String(
+                            self.sql[slot.clone()].to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut bound = self.template.clone();
+        let mut bind = Bind {
+            sql,
+            slots: &self.slots,
+            seen: 0,
+        };
+        crate::parser::visit::visit_statement_mut(&mut bind, &mut bound);
+        (bind.seen == (1 << self.slots.len()) - 1).then_some(bound)
     }
 }

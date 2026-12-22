@@ -4677,6 +4677,35 @@ where
             if exact.is_some() {
                 self.engine.record_select_parse_cache_hit();
             }
+            // For a joined derived source, admission intentionally keeps
+            // the exact AST. It has no compiled placeholder template. Reuse
+            // that syntax without scanning the literals a second time.
+            let exact = exact.or_else(|| {
+                self.parsed_statement_l0
+                    .as_ref()
+                    .filter(|memo| {
+                        memo.parser_mode_bits == parser_mode_bits
+                            && memo.sql.as_ref() == sql.as_str()
+                            && matches!(memo.statement.as_ref(), Statement::Select(select)
+                            if select.joins.iter().any(|j| j.derived.is_some()))
+                    })
+                    .map(|memo| (Arc::clone(&memo.statement), memo.execution_class, None))
+            });
+            let exact = exact.or_else(|| {
+                let execution = self.context.workload.as_ref().filter(|w| w.sql == sql)?;
+                let admitted = execution.original_source.lock();
+                let source = admitted.as_ref()?;
+                let Statement::Select(select) = source.as_ref() else {
+                    return None;
+                };
+                if !select.joins.iter().any(|j| j.derived.is_some()) {
+                    return None;
+                }
+                let class = Some(crate::engine::cache::SelectExecutionClass::from_select(
+                    select,
+                ));
+                Some((Arc::clone(source), class, None))
+            });
             let shaped = exact.or_else(|| {
                 self.engine
                     .cached_text_statement(&self.context, sql.as_str())
@@ -4739,8 +4768,19 @@ where
             };
             if let Ok((parsed, execution_class, params)) = parsed_and_class {
                 let lock_safe = read_avoids_txn_admission(&self.context, parsed.as_ref());
-                if execution_class
+                // A dynamic point estimate alone is insufficient. Require
+                // both an admitted single-table dependency and the engine's
+                // current unique endpoint proof in read_requires_worker.
+                let endpoint = params.is_none()
+                    && self
+                        .context
+                        .workload
+                        .as_ref()
+                        .is_some_and(|w| w.costed_single_table())
+                    && matches!(parsed.as_ref(), Statement::Select(select) if select.joins.len()==1 && select.joins[0].derived.is_some());
+                if (execution_class
                     == Some(crate::engine::cache::SelectExecutionClass::ReadOnlyNonBlocking)
+                    || endpoint)
                     && lock_safe
                     && workload_allows_inline(&self.context)
                     && !self
