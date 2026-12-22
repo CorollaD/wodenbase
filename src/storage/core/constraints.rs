@@ -161,7 +161,8 @@ fn coerce_row(table: &TableSchema, values: &mut [Value]) -> Result<(), QueryErro
     }
     for (value, column) in values.iter_mut().zip(&table.columns) {
         let current = std::mem::replace(value, Value::Null);
-        *value = coerce_column_value_for_schema(current, column)?;
+        *value = coerce_column_value_for_schema(current, column)
+            .map_err(crate::engine::api::DiagnosticInputRow::annotate_error)?;
     }
     validate_row_domain_constraints(table, values)?;
     Ok(())
@@ -209,7 +210,8 @@ pub(crate) fn coerce_updated_row(
             continue;
         };
         let current = std::mem::replace(&mut values[idx], Value::Null);
-        values[idx] = coerce_column_value_for_schema(current, column)?;
+        values[idx] = coerce_column_value_for_schema(current, column)
+            .map_err(crate::engine::api::DiagnosticInputRow::annotate_error)?;
     }
     compact_char_columns_for_storage(table, values);
     validate_row_domain_constraints(table, values)?;
@@ -1644,43 +1646,7 @@ fn coerce_enum_set_with_collation(
     }
     match &column.data_type {
         DataTypeKind::Enum { values } => {
-            // Row-codec identity for ENUM ordinal zero. A zero-length byte
-            // value renders as the same empty SQL text but remains distinct
-            // from a legitimately declared empty member (`SmallString("")`)
-            // in GROUP BY/DISTINCT hash keys and field-to-field copies.
-            if matches!(&value, Value::Bytes(bytes) if bytes.is_empty()) {
-                return Ok(enum_zero_value());
-            }
-            let ordinal = match &value {
-                Value::UInt(value) => Some(*value as i128),
-                Value::Int(value) => Some(*value as i128),
-                _ => None,
-            };
-            if let Some(ordinal) = ordinal {
-                if ordinal == 0 {
-                    // Numeric zero selects ENUM's internal error/empty
-                    // sentinel, but it is still an invalid member
-                    // conversion. MySQL stores the sentinel with warning
-                    // 1265 in non-strict mode and rejects it in strict mode.
-                    // A field-to-field copy of an already stored sentinel
-                    // uses Value::Bytes(empty) above and must not warn again.
-                    return enum_set_truncation(enum_zero_value(), "ENUM", &column.name);
-                }
-                if ordinal >= 1 && (ordinal as usize) <= values.len() {
-                    return Ok(enum_member_value(values[(ordinal - 1) as usize].clone()));
-                }
-                return enum_set_truncation(enum_zero_value(), "ENUM", &column.name);
-            }
-            let text = match value {
-                Value::String(value) | Value::Decimal(value) => value,
-                Value::Bytes(value) => String::from_utf8_lossy(&value).to_string(),
-                other => value_to_coercion_string(&other)?,
-            };
-            if let Some(member) = enum_assignment_member(&text, values, Some(collation)) {
-                Ok(enum_member_value(member))
-            } else {
-                enum_set_truncation(enum_zero_value(), "ENUM", &column.name)
-            }
+            coerce_enum_assignment(value, values, &column.name, Some(collation))
         }
         DataTypeKind::Set { values } => {
             coerce_set_assignment(value, values, &column.name, Some(collation))
@@ -1689,64 +1655,45 @@ fn coerce_enum_set_with_collation(
     }
 }
 
-/// Numeric SET assignment truncates fractions before interpreting the integer
-/// as a bitmask. Keep the unsigned domain: casting through i64 would lose bit
-/// 63 of legal DECIMAL/DOUBLE values. The flag marks source-domain overflow.
-fn set_numeric_assignment_mask(value: &Value) -> Option<(u64, bool)> {
-    let from_integer = |number: i128| {
-        if number < i128::from(i64::MIN) {
-            (i64::MIN as u64, true)
-        } else if number > i128::from(u64::MAX) {
-            (u64::MAX, true)
-        } else {
-            (number as u64, false)
-        }
-    };
-    let from_real = |number: f64| {
-        let number = number.trunc();
-        if number.is_finite() && number >= 0.0 && number < 18446744073709551616.0 {
-            (number as u64, false)
-        } else if number.is_finite() && number >= i64::MIN as f64 && number < 0.0 {
-            (number as i64 as u64, false)
-        } else if number.is_sign_negative() {
-            (i64::MIN as u64, true)
-        } else {
-            (u64::MAX, true)
-        }
-    };
-    match value {
-        Value::UInt(number) => Some((*number, false)),
-        Value::Int(number) => Some((*number as u64, false)),
-        Value::Float(number) => Some(from_real(f64::from(*number))),
-        Value::Double(number) => Some(from_real(*number)),
-        Value::Year(year) => Some((if *year == 0 { 0 } else { u64::from(*year) + 1900 }, false)),
-        Value::Decimal(_)
-        | Value::DecimalCompact(..)
-        | Value::Decimal128(..)
-        | Value::DecimalWide(..) => {
-            use crate::util::decimal::{rescale_trunc_i128, ExactDecimal};
-            use num_traits::{Signed, ToPrimitive};
-            let integer = match value.exact_decimal()? {
-                ExactDecimal::I64(number, scale) => {
-                    return Some(from_integer(rescale_trunc_i128(i128::from(number), scale, 0)?));
-                }
-                ExactDecimal::I128(number, scale) => {
-                    return Some(from_integer(rescale_trunc_i128(number, scale, 0)?));
-                }
-                ExactDecimal::Big(number, scale) => {
-                    number / num_bigint::BigInt::from(10u8).pow(u32::from(scale))
-                }
-            };
-            Some(integer.to_i128().map(from_integer).unwrap_or_else(|| {
-                if integer.is_negative() {
-                    (i64::MIN as u64, true)
-                } else {
-                    (u64::MAX, true)
-                }
-            }))
-        }
-        _ => None,
+fn coerce_enum_assignment(
+    value: Value,
+    members: &[String],
+    column: &str,
+    collation: Option<&str>,
+) -> Result<Value, QueryError> {
+    // A copied ordinal-zero sentinel is distinct from a declared empty member.
+    if matches!(&value, Value::Bytes(bytes) if bytes.is_empty()) {
+        return Ok(enum_zero_value());
     }
+    let member = if crate::storage::is_numeric_value(&value) {
+        let ordinal = enum_set_numeric_bits(value)?;
+        (1..=members.len() as u64)
+            .contains(&ordinal)
+            .then(|| members[ordinal as usize - 1].clone())
+    } else {
+        let text = match value {
+            Value::String(text) => text,
+            Value::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => value_to_coercion_string(&other)?,
+        };
+        enum_assignment_member(&text, members, collation)
+    };
+    match member {
+        Some(member) => Ok(enum_member_value(member)),
+        None => enum_set_truncation(enum_zero_value(), "ENUM", column),
+    }
+}
+
+/// MySQL 8.0.46 preserves all integer bits. Field_str::store_decimal
+/// converts through DOUBLE, then Field_enum/Field_set::store(double) clamps
+/// to signed BIGINT and truncates toward zero before interpreting the bits.
+/// Rust's saturating float-to-integer cast implements both steps.
+fn enum_set_numeric_bits(value: Value) -> Result<u64, QueryError> {
+    Ok(match value {
+        Value::UInt(number) => number,
+        Value::Int(number) => number as u64,
+        other => to_f64(other)? as i64 as u64,
+    })
 }
 
 fn coerce_set_assignment(
@@ -1759,9 +1706,10 @@ fn coerce_set_assignment(
         return Ok(Value::Null);
     }
     let allowed_mask = u64::MAX >> (64 - members.len().min(64).max(1));
-    if let Some((mask, overflow)) = set_numeric_assignment_mask(&value) {
+    if crate::storage::is_numeric_value(&value) || matches!(value, Value::Year(_)) {
+        let mask = enum_set_numeric_bits(value)?;
         let result = Value::String(set_bitmask_to_csv(mask & allowed_mask, members));
-        return if overflow || mask & !allowed_mask != 0 {
+        return if mask & !allowed_mask != 0 {
             enum_set_truncation(result, "SET", column)
         } else {
             Ok(result)
@@ -4238,46 +4186,7 @@ fn coerce_value_with_unsigned(
                 out_of_range_1264(Value::Year(0), column)
             }
         }
-        DataTypeKind::Enum { values } => {
-            if matches!(&value, Value::Bytes(bytes) if bytes.is_empty()) {
-                return Ok(enum_zero_value());
-            }
-            // Numeric input path — MySQL 8.0 semantics:
-            //   * 0 → '' (the empty-index sentinel) plus 1265 truncation
-            //   * 1..=N → the N-th declared member
-            //   * anything else → 1265 truncation.
-            // Both Int and UInt must land here; the prepared-statement
-            // protocol frequently delivers unsigned parameters.
-            let numeric_ordinal: Option<i128> = match &value {
-                Value::UInt(v) => Some(*v as i128),
-                Value::Int(v) => Some(*v as i128),
-                _ => None,
-            };
-            if let Some(ord) = numeric_ordinal {
-                if ord == 0 {
-                    return enum_set_truncation(enum_zero_value(), "ENUM", column);
-                }
-                if ord >= 1 && (ord as usize) <= values.len() {
-                    return Ok(enum_member_value(values[(ord - 1) as usize].clone()));
-                }
-                return enum_set_truncation(enum_zero_value(), "ENUM", column);
-            }
-            let s = match value {
-                Value::String(v) | Value::Decimal(v) => v,
-                Value::Bytes(v) => String::from_utf8_lossy(&v).to_string(),
-                other => value_to_coercion_string(&other)?,
-            };
-            // Collation is not threaded here yet (see coerce_value_with_unsigned
-            // signature); enum_lookup_member falls back to ASCII case-insensitive
-            // matching when collation is None. The collation-aware path is
-            // exercised by the higher-level coerce_column_value_for_schema
-            // callers that carry ColumnSchema.
-            if let Some(matched) = enum_assignment_member(&s, values, None) {
-                Ok(enum_member_value(matched))
-            } else {
-                enum_set_truncation(enum_zero_value(), "ENUM", column)
-            }
-        }
+        DataTypeKind::Enum { values } => coerce_enum_assignment(value, values, column, None),
         DataTypeKind::Set { values } => coerce_set_assignment(value, values, column, None),
         DataTypeKind::Bit { len } => coerce_bit_assignment(value, len.unwrap_or(1), column),
         DataTypeKind::Text { max_len } => {

@@ -672,6 +672,15 @@ impl DiagnosticInputRow {
     pub(crate) fn enter(row: usize) -> Self {
         Self(DIAGNOSTIC_INPUT_ROW.with(|current| current.replace(row)))
     }
+
+    /// Column conversion errors bypass the warning collector in strict mode.
+    #[cold]
+    pub(crate) fn annotate_error(error: QueryError) -> QueryError {
+        match DIAGNOSTIC_INPUT_ROW.with(|current| current.get()) {
+            0 | 1 => error,
+            row => error.with_input_row_number(row),
+        }
+    }
 }
 
 impl Drop for DiagnosticInputRow {

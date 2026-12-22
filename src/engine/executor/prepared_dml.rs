@@ -1038,6 +1038,8 @@ pub(super) fn execute_homogeneous_point_update_batch(
             Some(&update.user_changed_columns),
             |_| Ok(true),
             |values| {
+                // Each coalesced point update is a separate SQL statement.
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(1);
                 let key = table.index_key(&point.index, values)?;
                 let Some(group) = operations.get(&key) else {
                     return Err(crate::error::catalog::ER_UNKNOWN_ERROR
