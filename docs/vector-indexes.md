@@ -85,7 +85,8 @@ mysql -h127.0.0.1 -P4837 -uroot -p \
 as `VECTOR_TO_STRING`. Values remain native vectors during SQL execution,
 storage, and distance calculations. Prepared-statement binary results, including
 cursor fetches, always retain the native VECTOR format. New or reset sessions
-inherit the global setting, initially `NATIVE`. Unsupported names are errors.
+inherit the global setting, initially `NATIVE`. Changing the global setting
+leaves existing sessions unchanged. Unsupported names are errors.
 For a single readable result without changing the session, use `VECTOR_TO_STRING`.
 
 ## Distances and queries
