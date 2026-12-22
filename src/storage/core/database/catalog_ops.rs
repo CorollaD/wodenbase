@@ -626,6 +626,14 @@ impl Database {
         (table.stats.row_count > 0).then_some(table.stats.row_count)
     }
 
+    /// Advisory only. Admission must never wait for descriptor loading or
+    /// DDL publication. The executor resolves the live table again under MDL.
+    pub(crate) fn resident_read_table(&self, key: &str) -> Option<Arc<TableSchema>> {
+        let catalog = self.catalog.live.try_read().ok()?;
+        let table = catalog.tables.get(key)?;
+        (!table.system && !table.columns.is_empty()).then(|| Arc::clone(table))
+    }
+
     /// Scheduling hint only: never load a descriptor or wait for publication
     /// on the connection reactor. Execution still performs authoritative checks.
     pub(crate) fn read_table_requires_worker(&self, key: &str) -> bool {

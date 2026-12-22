@@ -8,6 +8,7 @@ pub(crate) mod sampling;
 pub(crate) use eval::aggregate_function_result_type;
 mod explain;
 pub(super) mod external_sort;
+pub(crate) mod extremum_join;
 pub(crate) mod fulltext_context;
 pub(crate) mod fulltext_functions;
 pub(crate) mod fulltext_row;
