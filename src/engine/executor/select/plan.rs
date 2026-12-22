@@ -3042,7 +3042,9 @@ pub(super) fn execute_plan_rows_inner(
                         high.clone(),
                         *reverse,
                         filter,
+                        None,
                         projection,
+                        true,
                     )
                 })
             }
@@ -5272,7 +5274,7 @@ fn execute_plan_stream_limited(
                     )
                 })?
             } else if *covering {
-                read_plan_table_entries_chunked_limited(
+                read_plan_table_entries_chunked(
                     db,
                     txn,
                     table,
@@ -5282,11 +5284,11 @@ fn execute_plan_stream_limited(
                     *reverse,
                     filter,
                     projection,
-                    max_rows,
+                    Some(max_rows),
                 )?
             } else {
                 super::analyze_stats::with_range_scan_plan(plan, || {
-                    read_plan_table_ids_range_chunked_limited(
+                    read_plan_table_ids_range_chunked(
                         db,
                         txn,
                         table,
@@ -5295,7 +5297,7 @@ fn execute_plan_stream_limited(
                         high.clone(),
                         *reverse,
                         filter,
-                        max_rows,
+                        Some(max_rows),
                         projection,
                         true,
                     )
@@ -5324,7 +5326,7 @@ fn execute_plan_stream_limited(
         } => {
             let start = super::analyze_stats::is_recording().then(std::time::Instant::now);
             let io_start = start.map(|_| db.buffer_stats_counts());
-            let rows = read_plan_table_entries_chunked_limited(
+            let rows = read_plan_table_entries_chunked(
                 db,
                 txn,
                 table,
@@ -5334,7 +5336,7 @@ fn execute_plan_stream_limited(
                 *reverse,
                 filter,
                 projected_columns.as_deref().map(|v| v.as_slice()),
-                max_rows,
+                Some(max_rows),
             )?;
             if let Some(start) = start {
                 super::analyze_stats::record_with_io_snapshot(

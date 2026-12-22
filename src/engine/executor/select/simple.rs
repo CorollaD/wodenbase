@@ -2322,46 +2322,22 @@ pub(in crate::engine::executor) fn select_item_has_subquery(item: &SelectItem) -
 }
 
 pub(in crate::engine::executor) fn expr_has_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery(_)
-        | Expr::InSubquery { .. }
-        | Expr::QuantifiedComparison {
-            right: QuantifiedComparisonRight::Subquery(_),
-            ..
-        }
-        | Expr::Exists { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_subquery(expr)
-        }
-        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_subquery(left)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(_) => true,
-                    QuantifiedComparisonRight::List(list) => list.iter().any(expr_has_subquery),
-                }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
-        Expr::Function { args, .. } => args.iter().any(expr_has_subquery),
-        Expr::Like { expr, pattern, .. } => expr_has_subquery(expr) || expr_has_subquery(pattern),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|e| expr_has_subquery(e))
-                || conditions.iter().any(expr_has_subquery)
-                || results.iter().any(expr_has_subquery)
-                || else_result.as_ref().is_some_and(|e| expr_has_subquery(e))
-        }
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| {
+            matches!(
+                node,
+                Expr::Subquery(_)
+                    | Expr::InSubquery { .. }
+                    | Expr::Exists { .. }
+                    | Expr::QuantifiedComparison {
+                        right: QuantifiedComparisonRight::Subquery(_),
+                        ..
+                    }
+            )
+        },
+        crate::parser::visit::scalar_query_operand_children,
+    )
 }
 
 pub(super) fn simple_scan_source(

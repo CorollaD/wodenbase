@@ -11,7 +11,7 @@ use crate::engine::executor::sort::{compare_value_for_sort, SortField};
 use crate::engine::expr::{compare_values, numeric, value_to_jsonb_typed, ValueKey};
 use crate::engine::geo::types::{Geom, Geometry, WKB_LINESTRING, WKB_POINT, WKB_POLYGON};
 use crate::engine::geo::{invalid_gis_data, read_geometry, srid_mismatch, write_geometry};
-use crate::parser::{Expr, Literal, SelectItem, GROUP_CONCAT_ORDERED_FN};
+use crate::parser::{Expr, Literal, GROUP_CONCAT_ORDERED_FN};
 use crate::planner;
 use crate::storage::error;
 use crate::storage::value_to_string;
@@ -693,90 +693,33 @@ fn walk_expr_for_aggregates(
     seen: &mut hashbrown::HashMap<u64, usize, ahash::RandomState>,
     out: &mut Vec<AggregateSlot>,
 ) {
-    if let Some(slot) = AggregateSlot::from_expr(expr) {
-        if !seen.contains_key(&slot.key) {
-            seen.insert(slot.key, out.len());
-            out.push(slot);
-        }
-        // Aggregate function arguments themselves are evaluated against
-        // a single row, never recursively aggregated, so no descend.
-        return;
-    }
-    match expr {
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            walk_expr_for_aggregates(expr, seen, out)
-        }
-        Expr::Binary { left, right, .. } => {
-            walk_expr_for_aggregates(left, seen, out);
-            walk_expr_for_aggregates(right, seen, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            walk_expr_for_aggregates(expr, seen, out);
-            for item in list {
-                walk_expr_for_aggregates(item, seen, out);
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            if let Some(slot) = AggregateSlot::from_expr(expr) {
+                if !seen.contains_key(&slot.key) {
+                    seen.insert(slot.key, out.len());
+                    out.push(slot);
+                }
+                // Aggregate function arguments themselves are evaluated against
+                // a single row, never recursively aggregated, so no descend.
+                return false;
             }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            walk_expr_for_aggregates(expr, seen, out);
-            walk_expr_for_aggregates(pattern, seen, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            walk_expr_for_aggregates(expr, seen, out);
-            walk_expr_for_aggregates(low, seen, out);
-            walk_expr_for_aggregates(high, seen, out);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(operand) = operand {
-                walk_expr_for_aggregates(operand, seen, out);
-            }
-            for c in conditions {
-                walk_expr_for_aggregates(c, seen, out);
-            }
-            for r in results {
-                walk_expr_for_aggregates(r, seen, out);
-            }
-            if let Some(else_result) = else_result {
-                walk_expr_for_aggregates(else_result, seen, out);
-            }
-        }
-        Expr::Function { args, .. } => {
-            for a in args {
-                walk_expr_for_aggregates(a, seen, out);
-            }
-        }
-        Expr::Tuple(items) => {
-            for item in items {
-                walk_expr_for_aggregates(item, seen, out);
-            }
-        }
-        Expr::GroupKeyRef { expr, .. } => walk_expr_for_aggregates(expr, seen, out),
-        Expr::Grouping(_) => {}
-        Expr::Subquery(subquery)
-            if subquery.table.is_none()
-                && subquery.from.is_empty()
-                && subquery.derived.is_none()
-                && subquery.joins.is_empty()
-                && subquery.selection.is_none()
-                && subquery.group_by.is_empty()
-                && subquery.having.is_none()
-                && subquery.projection.len() == 1 =>
-        {
-            if let SelectItem::Expr { expr: inner, .. } = &subquery.projection[0] {
-                for aggregate in planner::source_free_outer_aggregates(inner) {
+
+            if let Expr::Subquery(select) = expr {
+                for aggregate in planner::outer_aggregates_in_subquery(select) {
                     walk_expr_for_aggregates(&aggregate, seen, out);
                 }
             }
-        }
-        // Other subqueries are evaluated separately; do not descend.
-        _ => {}
-    }
+            !matches!(
+                expr,
+                Expr::WindowFunction { .. }
+                    | Expr::InSubquery { .. }
+                    | Expr::QuantifiedComparison { .. }
+            )
+        },
+        |_| {},
+    );
 }
 
 /// Per-group accumulator state. Implementors hold whatever is needed

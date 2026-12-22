@@ -3256,9 +3256,10 @@ fn subquery_is_uncacheable(query: &SubQuery) -> bool {
 /// volatile functions or any user-variable reference (`@x`). Intentionally
 /// conservative — shared by execution memoization and EXPLAIN.
 fn expr_is_nondeterministic(expr: &Expr) -> bool {
-    fn walk(expr: &Expr) -> bool {
-        match expr {
-            Expr::Function { name, args, .. } => {
+    crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } => {
                 let n = name.to_ascii_uppercase();
                 let volatile = matches!(
                     n.as_str(),
@@ -3277,57 +3278,13 @@ fn expr_is_nondeterministic(expr: &Expr) -> bool {
                     || crate::engine::expr_type::builtin_spec(name).is_some_and(|spec| {
                         spec.volatility == crate::engine::expr_type::Volatility::Volatile
                     })
-                    || args.iter().any(walk)
             }
             Expr::UserVariable(_) => true,
-            Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => walk(expr),
-            Expr::Binary { left, right, .. } => walk(left) || walk(right),
-            Expr::Like { expr, pattern, .. } => walk(expr) || walk(pattern),
-            Expr::Between {
-                expr, low, high, ..
-            } => walk(expr) || walk(low) || walk(high),
-            Expr::InList { expr, list, .. } => walk(expr) || list.iter().any(walk),
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                operand.as_deref().map(walk).unwrap_or(false)
-                    || conditions.iter().any(walk)
-                    || results.iter().any(walk)
-                    || else_result.as_deref().map(walk).unwrap_or(false)
-            }
-            Expr::Subquery(s) | Expr::Exists { subquery: s, .. } => select_is_uncacheable(s),
-            Expr::InSubquery { expr, subquery, .. } => {
-                walk(expr) || select_is_uncacheable(subquery)
-            }
-            Expr::QuantifiedComparison { left, right, .. } => {
-                walk(left)
-                    || match right {
-                        crate::parser::QuantifiedComparisonRight::Subquery(s) => {
-                            select_is_uncacheable(s)
-                        }
-                        crate::parser::QuantifiedComparisonRight::List(items) => {
-                            items.iter().any(walk)
-                        }
-                    }
-            }
-            Expr::Tuple(items) => items.iter().any(walk),
-            Expr::GroupKeyRef { expr, .. } => walk(expr),
-            Expr::WindowFunction { args, spec, .. } => {
-                let crate::parser::WindowSpec {
-                    partition_by,
-                    order_by,
-                    ..
-                } = spec.as_ref();
-
-                args.iter().chain(partition_by).any(walk) || order_by.iter().any(|o| walk(&o.expr))
-            }
             _ => false,
-        }
-    }
-    walk(expr)
+        },
+        |_| true,
+        select_is_uncacheable,
+    )
 }
 
 pub(super) fn append_subquery_explain_rows(
