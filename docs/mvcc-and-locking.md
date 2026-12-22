@@ -200,6 +200,13 @@ disable undo. Active writes, prepared transactions, and consistent snapshots
 still retain the versions required for rollback and visibility. Long-running
 readers can delay cleanup and increase storage use.
 
+Time travel uses the contiguous prefix of visible commits in commit sequence
+number (SCN) order. If an earlier SCN has a later commit timestamp, later SCNs
+also remain outside the snapshot until that time. Recovery and purge preserve
+undo across this boundary. A registered historical reader pins its required
+versions even when its target ages out or an administrator disables retention.
+Releasing the reader lets a subsequent purge reclaim those versions.
+
 Purge reclaims eligible old versions and large values only after they are no
 longer needed. Segment compaction can reclaim partially used space. Eviction
 from the in-memory undo cache does not itself remove retained history from disk.

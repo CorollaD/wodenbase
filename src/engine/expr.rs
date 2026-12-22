@@ -2945,6 +2945,20 @@ pub(crate) fn eval_system_variable(
                 _ => {}
             }
         }
+        // Row and constant expression evaluators do not always receive the
+        // database explicitly. Use the owning statement instead of reading
+        // the registration defaults for storage-backed variables.
+        let active;
+        let db = match db {
+            Some(db) => Some(db),
+            None => {
+                active = session
+                    .expression_database
+                    .upgrade()
+                    .or_else(current_expression_database);
+                active.as_deref()
+            }
+        };
         crate::engine::sysvar::registry().read_sql(name, scope, Some(session), db)
     })
 }
