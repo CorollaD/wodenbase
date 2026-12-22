@@ -397,6 +397,12 @@ UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
 - ➕ The parser also accepts standalone `OFFSET`, optional derived-table aliases,
   `VALUES` rows without `ROW`, leading empty statements, and plural `EXTRACT`
   units. These forms have defined semantics and are retained as extensions.
+- A direct reference to a derived column reports the derived alias in the
+  MySQL `table` field. Mergeable projections retain the inner label spelling.
+  For materialized blocks such as `DISTINCT`, grouped queries and inner
+  `LIMIT`, the outer reference supplies the label. An explicit outer alias
+  takes precedence. The protocol reports the derived output as `org_name`
+  while catalog type inference retains the underlying column.
 - Derived output names may repeat. Positional results and unambiguous
   projections remain usable; referencing an ambiguous derived column returns
   error 1052 instead of rejecting the whole derived table with 1060.

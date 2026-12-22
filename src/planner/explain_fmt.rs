@@ -1459,7 +1459,11 @@ pub(super) fn collect_explain_rows(
                 alias.clone().unwrap_or_else(|| name.clone()),
                 *estimated_rows as usize,
                 100.0,
-                format!("CTE scan: {}", name),
+                if name.starts_with(crate::engine::executor::cte::INLINE_DERIVED_PREFIX) {
+                    format!("Derived: {}", alias.as_deref().unwrap_or("derived"))
+                } else {
+                    format!("CTE scan: {}", name)
+                },
                 Some(node_id),
             ));
         }

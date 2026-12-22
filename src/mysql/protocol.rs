@@ -1347,6 +1347,7 @@ pub(crate) fn vector_text_result_columns(
                 table: column.source.table.clone(),
                 org_table: column.source.org_table.clone(),
                 org_name: column.source.org_name.clone(),
+                derived_origin: column.source.derived_origin.clone(),
                 flags: column.source.flags & NOT_NULL_FLAG,
                 length: Some(u32::MAX),
                 ..Default::default()
@@ -3102,13 +3103,8 @@ pub fn column_definition_packet_full_into_with_fallback(
         .filter(|info| !matches!(info.charset, "utf8mb4" | "binary"))
         .and_then(|info| crate::charset::resolve_charset(info.charset).ok());
     let name = crate::charset::prefix_with_encoded_byte_limit(metadata_charset, name, 256);
-    for text in [
-        &*source.schema,
-        &*source.table,
-        &*source.org_table,
-        name,
-        &*source.org_name,
-    ] {
+    let (org_table, org_name) = source.wire_origin();
+    for text in [&*source.schema, &*source.table, org_table, name, org_name] {
         if let Some(charset) = metadata_charset {
             write_lenenc_string(
                 payload,

@@ -482,7 +482,10 @@ SELECT * FROM orders WHERE customer_id = 42;
 ```
 
 - TRADITIONAL is suited to quickly confirming access type, possible keys,
-  chosen key, rows, filtered, and Extra.
+  chosen key, rows, filtered, and Extra. For independent inline derived
+  joins, it shows the planned base-table access and lists the derived
+  producer separately. Use `EXPLAIN ANALYZE FORMAT=TREE` for actual
+  operator statistics on these joins.
 - TREE is suited to confirming operator parent-child relationships, join
   build/probe sides, and sort/aggregation/parallelism boundaries.
 - JSON is suited to inspecting structured costs, estimate sources, memory/

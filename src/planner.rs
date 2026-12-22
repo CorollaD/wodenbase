@@ -1478,6 +1478,9 @@ pub struct PlanTable {
     pub sample: Option<Box<crate::parser::TableSampleSpec>>,
     /// Statement-local permission for runtime zone pruning.
     pub zone_map_hint: Option<bool>,
+    /// Table-reference restrictions still apply when a join replaces a scan
+    /// with a dependent lookup, including after the inputs are reordered.
+    join_index_hints: Option<Arc<[IndexHint]>>,
     /// Lazily-populated shared ColMeta handle for every schema
     /// column (indexed by schema column index). Shared across `PlanTable`
     /// clones via the inner `Arc`, so the cache populates once per
@@ -1521,6 +1524,7 @@ impl PlanTable {
             system_time: None,
             sample: None,
             zone_map_hint: None,
+            join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
@@ -1587,6 +1591,7 @@ impl PlanTable {
             system_time: None,
             sample: None,
             zone_map_hint: None,
+            join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
@@ -4594,16 +4599,13 @@ impl MetadataNamePolicy {
     }
 
     fn from_columns(columns: &[crate::types::Column]) -> Self {
-        if !columns
-            .iter()
-            .any(|column| column.source.canonical_metadata_name)
-        {
+        if !columns.iter().any(|column| column.source.publishes_name()) {
             return Self::QuerySpelling;
         }
         Self::from_flags(
             columns
                 .iter()
-                .map(|column| column.source.canonical_metadata_name)
+                .map(|column| column.source.publishes_name())
                 .collect(),
         )
     }
@@ -5893,6 +5895,28 @@ fn validate_set_branch_scope(
     Ok(())
 }
 
+/// MySQL retains inner spelling for a mergeable derived block, even when
+/// our executor chooses to spool it. LIMIT, grouping and set operations
+/// instead expose a materialized field named by the outer reference.
+pub(crate) fn derived_publishes_names(query: &SubQuery) -> bool {
+    let inner = match query {
+        SubQuery::WithCte(with) => return derived_publishes_names(&with.body),
+        SubQuery::Select(inner) => inner,
+        _ => return false,
+    };
+    !inner.inlined_cte
+        && !inner.from.is_empty()
+        && !inner.distinct
+        && inner.limit.is_none()
+        && inner.offset.is_none()
+        && inner.group_by.is_empty()
+        && inner.grouping_sets.is_empty()
+        && inner.having.is_none()
+        && !has_aggregate_select_items(&inner.projection)
+        && !inner.projection.iter().any(|item| matches!(item, SelectItem::Expr {expr,..}
+            if crate::parser::visit::any_expr(expr, |node| matches!(node, Expr::WindowFunction { .. }))))
+}
+
 fn scope_table_for_ref(
     db: &Database,
     table: &TableRef,
@@ -5982,7 +6006,13 @@ fn scope_table_for_ref(
         apply_derived_column_aliases(table, columns.iter_mut())?;
         return Ok(ScopeTable {
             base_schema: None,
-            canonical_metadata_names: inner_scope.projected_metadata_names(inner),
+            canonical_metadata_names: if table.name != "$nested_join_preserve"
+                && derived_publishes_names(derived)
+            {
+                MetadataNamePolicy::PublishedSpelling
+            } else {
+                inner_scope.projected_metadata_names(inner)
+            },
             name: table.name.clone(),
             alias: table.alias.clone(),
             wildcard_columns: columns.clone(),
@@ -6875,10 +6905,21 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
     let mut tables = Vec::new();
     let mut source_refs = Vec::new();
     source_refs.push(base.clone());
-    tables.push(plan_table(db, base)?);
+    // Preserve local index constraints through join reordering. A decorrelated
+    // semi/anti input keeps its subquery hints on the original scan. They do
+    // not constrain the new lookup introduced for the correlation predicate.
+    let bind_source = |source: &TableRef, local: bool| -> Result<PlanTable, QueryError> {
+        let mut table = plan_table(db, source)?;
+        if local && !source.index_hints.is_empty() {
+            table.join_index_hints = Some(Arc::from(source.index_hints.as_slice()));
+        }
+        Ok(table)
+    };
+    tables.push(bind_source(base, !select.joins.is_empty())?);
     for join in &select.joins {
         source_refs.push(join.table.clone());
-        tables.push(plan_table(db, &join.table)?);
+        let local = !matches!(join.join_type, JoinType::Semi | JoinType::Anti);
+        tables.push(bind_source(&join.table, local)?);
     }
     if let Some(rewritten) = rewrite_unused_left_join_as_anti(select, &tables) {
         return build_physical_plan(db, &rewritten);
@@ -23379,6 +23420,9 @@ fn dependent_range_join_index(
         .filter(|index| {
             !index.has_prefix_columns()
                 && !index.has_multi_valued_parts()
+                && table.join_index_hints.as_deref().is_none_or(|hints| {
+                    index_allowed_by_hints(&index.name, hints, IndexHintScope::Join)
+                })
                 && (use_index_hints.is_empty()
                     || use_index_hints
                         .iter()

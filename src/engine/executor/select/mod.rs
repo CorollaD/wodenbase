@@ -1181,10 +1181,7 @@ fn materialize_join_source_with_derived(
         if table_ref.name == "$nested_join_preserve" {
             planner::shared_alias::restore_join_leaves(db, sub, &mut rs.columns)?;
         }
-        crate::planner::apply_derived_column_aliases(
-            table_ref,
-            rs.columns.iter_mut().map(|column| &mut column.name),
-        )?;
+        publish_derived_columns(table_ref, sub, &[], &mut rs.columns)?;
         return Ok(MaterializedSource {
             alias: alias.clone(),
             // Keep the internal nested-join marker.  `source_to_plan_rows`
@@ -1317,10 +1314,7 @@ fn materialize_lateral_join_source_for_row(
             format!("could not materialise lateral derived JOIN '{alias}'"),
         ));
     };
-    crate::planner::apply_derived_column_aliases(
-        table_ref,
-        rs.columns.iter_mut().map(|column| &mut column.name),
-    )?;
+    publish_derived_columns(table_ref, derived, &[], &mut rs.columns)?;
     Ok(MaterializedSource {
         alias: alias.clone(),
         table_name: alias,
@@ -1415,10 +1409,7 @@ fn compile_scalar_lateral_projection(
         validate_select_static_collations(bound)?;
     }
     let mut columns = describe_subquery_columns(db, &bound)?;
-    crate::planner::apply_derived_column_aliases(
-        table,
-        columns.iter_mut().map(|column| &mut column.name),
-    )?;
+    publish_derived_columns(table, derived, &[], &mut columns)?;
     Ok(Some((columns, program)))
 }
 
@@ -1463,7 +1454,7 @@ fn nested_loop_lateral_join(
         // Bind types and names only. A synthetic NULL row is not an invocation.
         let bound = eval::bind_correlated_subquery_tree(db, derived, &null_left);
         let mut columns = describe_subquery_columns(db, &bound)?;
-        planner::apply_derived_column_aliases(table_ref, columns.iter_mut().map(|c| &mut c.name))?;
+        publish_derived_columns(table_ref, derived, &[], &mut columns)?;
         return Ok((
             Vec::new(),
             MaterializedSource {
@@ -1504,10 +1495,7 @@ fn nested_loop_lateral_join(
             let QueryResponse::ResultSet(mut rs) = response else {
                 unreachable!("materialized lateral SELECT must return rows");
             };
-            crate::planner::apply_derived_column_aliases(
-                table_ref,
-                rs.columns.iter_mut().map(|column| &mut column.name),
-            )?;
+            publish_derived_columns(table_ref, derived, &[], &mut rs.columns)?;
             MaterializedSource {
                 alias: alias.clone(),
                 table_name: alias.clone(),
@@ -4316,13 +4304,25 @@ fn execute_select_inner(
         .clone()
         .or_else(|| stmt.from.first().map(|source| source.name.clone()))
     else {
-        return execute_const_select(db, txn, &stmt);
+        let response = execute_const_select(db, txn, &stmt)?;
+        return Ok(plan::apply_merged_output(&stmt, response));
     };
     if !from_is_cte && !is_system_table_query(&table_name) {
         inject_order_limit_lower_bound(db, &mut stmt, &table_name)?;
     }
+    // A producer or an uncached prepared execution may have bindings
+    // without an owner cache key. Supply domains only for plan construction.
+    let plan_uncached = || {
+        crate::engine::params::with_current_params(|values, _| {
+            let build = || planner::plan_prepared_physical_select(db, &stmt);
+            match values {
+                Some(params) if !params.is_empty() => planner::with_planning_params(params, build),
+                _ => build(),
+            }
+        })
+    };
     if from_is_cte && !cte_lookup_cache_candidate(&stmt) {
-        let physical = planner::plan_prepared_physical_select(db, &stmt)?;
+        let physical = plan_uncached()?;
         return execute_physical_select(db, txn, &stmt, &physical);
     }
     // Take the hint exactly once per SELECT, so nested subqueries don't
@@ -4347,7 +4347,7 @@ fn execute_select_inner(
         !db.read_definition_changed_since(txn) && !generate_series::needs_runtime_description(&stmt)
     });
     if from_is_cte && plan_hint.is_none() {
-        let physical = planner::plan_prepared_physical_select(db, &stmt)?;
+        let physical = plan_uncached()?;
         return execute_physical_select(db, txn, &stmt, &physical);
     }
     if let Some(hint) = plan_hint {
@@ -4441,7 +4441,7 @@ fn execute_select_inner(
 
     let compiled = crate::engine::cache::CompiledSelectPlan::new(
         Arc::new(stmt.clone()),
-        Arc::new(planner::plan_prepared_physical_select(db, &stmt)?),
+        Arc::new(plan_uncached()?),
         smallvec::SmallVec::new(),
         smallvec::SmallVec::new(),
         0,
@@ -4771,12 +4771,47 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
     let alias_map = derived_projection_alias_map(&inner.projection)?;
     let derived_ref = select.from.first()?;
     let derived_qualifier = derived_ref.alias.as_deref().unwrap_or(&derived_ref.name);
+    if !derived_ref.column_aliases.is_empty() || derived_ref.has_no_merge_hint(&select.query_hints)
+    {
+        return None;
+    }
     let mut flat = inner.clone();
+    // Flattening removes the table reference. Retain the origin of each
+    // direct output for compiled execution, including explicitly aliased slots.
+    let publish = planner::derived_publishes_names(select.derived.as_ref()?);
+    let mut slots = Vec::new();
     flat.projection = select
         .projection
         .iter()
-        .map(|item| rewrite_select_item_for_derived(item, &alias_map, derived_qualifier))
+        .enumerate()
+        .map(|(index, item)| {
+            let SelectItem::Expr { expr, alias } = item else {
+                return None;
+            };
+            let rewritten = rewrite_expr_for_derived(expr, &alias_map, derived_qualifier)?;
+            let mut label = alias.clone();
+            if let Some(reference) =
+                derived_column_reference_name(expr, &alias_map, derived_qualifier)
+            {
+                let (_, name) = alias_map.get(&reference.to_ascii_lowercase())?;
+                label.get_or_insert_with(|| if publish { name.to_string() } else { reference });
+                if !inner.inlined_cte {
+                    slots.push((index, Arc::clone(name)));
+                }
+            }
+            Some(SelectItem::Expr {
+                expr: rewritten,
+                alias: label,
+            })
+        })
         .collect::<Option<Vec<_>>>()?;
+    if !slots.is_empty() {
+        flat.merged_output = Some(Arc::new(crate::parser::MergedOutput {
+            table: derived_qualifier.to_owned(),
+            publish,
+            slots,
+        }));
+    }
     flat.selection = combine_optional_filters(
         inner.selection.clone(),
         rewrite_optional_expr_for_derived(
@@ -4814,8 +4849,10 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
     Some(flat)
 }
 
-fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<String, Expr>> {
-    let mut map = HashMap::new();
+type DerivedAliases<'a> = HashMap<String, (&'a Expr, Arc<str>)>;
+
+fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<DerivedAliases<'_>> {
+    let mut map = DerivedAliases::new();
     for item in projection {
         let SelectItem::Expr { expr, alias } = item else {
             return None;
@@ -4824,9 +4861,9 @@ fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<Str
         let key = name.to_ascii_lowercase();
         match map.entry(key) {
             Entry::Vacant(slot) => {
-                slot.insert(expr.clone());
+                slot.insert((expr, Arc::from(name)));
             }
-            Entry::Occupied(existing) if expr_semantically_eq(existing.get(), expr) => {}
+            Entry::Occupied(existing) if expr_semantically_eq(existing.get().0, expr) => {}
             Entry::Occupied(_) => return None,
         }
     }
@@ -4837,27 +4874,9 @@ fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<Str
     }
 }
 
-fn rewrite_select_item_for_derived(
-    item: &SelectItem,
-    alias_map: &HashMap<String, Expr>,
-    derived_qualifier: &str,
-) -> Option<SelectItem> {
-    let SelectItem::Expr { expr, alias } = item else {
-        return None;
-    };
-    let rewritten = rewrite_expr_for_derived(expr, alias_map, derived_qualifier)?;
-    let alias = alias
-        .clone()
-        .or_else(|| derived_column_reference_name(expr, alias_map, derived_qualifier));
-    Some(SelectItem::Expr {
-        expr: rewritten,
-        alias,
-    })
-}
-
 fn derived_column_reference_name(
     expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<String> {
     match expr {
@@ -4892,7 +4911,7 @@ fn combine_optional_filters(left: Option<Expr>, right: Option<Expr>) -> Option<E
 
 fn rewrite_optional_expr_for_derived(
     expr: Option<&Expr>,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<Option<Expr>> {
     match expr {
@@ -4907,13 +4926,13 @@ fn rewrite_optional_expr_for_derived(
 
 fn rewrite_expr_for_derived(
     expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<Expr> {
     crate::parser::visit::try_map_value_expr(expr, &mut |node| match node {
         Expr::Identifier(name) => alias_map
             .get(&name.to_ascii_lowercase())
-            .cloned()
+            .map(|(expr, _)| (*expr).clone())
             .map(Some)
             .ok_or(()),
         Expr::CompoundIdentifier(parts)
@@ -4921,7 +4940,7 @@ fn rewrite_expr_for_derived(
         {
             alias_map
                 .get(&parts[1].to_ascii_lowercase())
-                .cloned()
+                .map(|(expr, _)| (*expr).clone())
                 .map(Some)
                 .ok_or(())
         }
@@ -5820,10 +5839,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         let mut stubs = std::collections::HashMap::new();
         let mut describe_source = |table: &mut TableRef, subquery: &SubQuery| {
             let mut columns = describe_subquery_columns(db, subquery)?;
-            crate::planner::apply_derived_column_aliases(
-                table,
-                columns.iter_mut().map(|column| &mut column.name),
-            )?;
+            publish_derived_columns(table, subquery, &stmt.query_hints, &mut columns)?;
             let key = super::cte::next_inline_derived_name();
             table.alias.get_or_insert_with(|| table.name.clone());
             table.name = key.clone();
@@ -5874,10 +5890,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                     }
                 })?;
                 let mut columns = columns;
-                crate::planner::apply_derived_column_aliases(
-                    &join.table,
-                    columns.iter_mut().map(|c| &mut c.name),
-                )?;
+                publish_derived_columns(&join.table, &subquery, &stmt.query_hints, &mut columns)?;
                 let key = super::cte::next_inline_derived_name();
                 join.table
                     .alias
@@ -5911,10 +5924,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
             generate_series: None,
             graph_table: None,
         });
-        crate::planner::apply_derived_column_aliases(
-            &table_ref,
-            inner_columns.iter_mut().map(|column| &mut column.name),
-        )?;
+        publish_derived_columns(&table_ref, derived, &stmt.query_hints, &mut inner_columns)?;
         let plan = PhysicalPlan::CteScan {
             name: table_ref.name.clone(),
             alias: table_ref.alias.clone(),
@@ -6067,7 +6077,7 @@ fn describe_nested_join_columns(db: &Database, stmt: &Select) -> Result<Vec<Colu
             if table.name == "$nested_join_preserve" {
                 planner::shared_alias::restore_join_leaves(db, sub, &mut columns)?;
             }
-            planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
+            publish_derived_columns(table, sub, &[], &mut columns)?;
         }
         let bare_table = table.name.rsplit('.').next().unwrap_or(&table.name);
         let alias = table.alias.as_deref().unwrap_or(bare_table);
@@ -6971,10 +6981,16 @@ fn bridge_join_derived_to_ctes(
         let Some(derived) = join.derived.take() else {
             continue;
         };
-        let mut inner = crate::engine::executor::dispatch::execute_subquery_response(
-            db, txn, &derived, registry,
-        )?;
-        rename_derived_response(&join.table, &mut inner)?;
+        // The producer has its own plan. Consuming the owner's one-shot cache
+        // key here would also discard the parameter domains needed to prove
+        // that string index lookups preserve the outer comparison semantics.
+        let mut inner = {
+            let _owner = crate::engine::cache::suspend_query_hint();
+            crate::engine::executor::dispatch::execute_subquery_response(
+                db, txn, &derived, registry,
+            )?
+        };
+        rename_derived_response(&join.table, &derived, &stmt.query_hints, &mut inner)?;
         let alias = join
             .table
             .alias
@@ -7091,6 +7107,7 @@ fn try_bridge_scalar_derived_parallel(
     #[derive(Clone)]
     struct Job {
         index: usize,
+        table: Option<TableRef>,
         alias: String,
         derived: crate::parser::SubQuery,
     }
@@ -7108,6 +7125,7 @@ fn try_bridge_scalar_derived_parallel(
         }
         jobs.push(Job {
             index: jobs.len(),
+            table: stmt.from.first().cloned(),
             alias,
             derived,
         });
@@ -7125,6 +7143,7 @@ fn try_bridge_scalar_derived_parallel(
         join.table.alias = Some(alias.clone());
         jobs.push(Job {
             index: jobs.len(),
+            table: Some(join.table.clone()),
             alias,
             derived,
         });
@@ -7160,13 +7179,16 @@ fn try_bridge_scalar_derived_parallel(
                         return Ok(());
                     };
                     let result = context.run(&db, || {
-                        let response =
+                        let mut response =
                             crate::engine::executor::dispatch::execute_subquery_response(
                                 &db,
                                 txn,
                                 &job.derived,
                                 registry,
                             )?;
+                        if let Some(table) = &job.table {
+                            rename_derived_response(table, &job.derived, &[], &mut response)?;
+                        }
                         materialize_response_with_spill(response, db.data_dir().to_path_buf())
                     });
                     match result {
@@ -7313,8 +7335,30 @@ pub(super) fn extract_window_topk_filter(filter: &Expr) -> Option<(String, usize
     }
 }
 
-fn rename_derived_response(
+pub(in crate::engine::executor) fn publish_derived_columns(
     table: &TableRef,
+    query: &SubQuery,
+    hints: &[crate::parser::QueryHint],
+    columns: &mut [Column],
+) -> Result<(), QueryError> {
+    planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
+    if table.name == "$nested_join_preserve" || query.as_select().is_some_and(|s| s.inlined_cte) {
+        return Ok(());
+    }
+    let publish = planner::derived_publishes_names(query) && !table.has_no_merge_hint(hints);
+    let alias = table.alias.as_ref().unwrap_or(&table.name);
+    for column in columns {
+        column
+            .source
+            .publish_derived(alias, Arc::from(column.name.as_str()), publish);
+    }
+    Ok(())
+}
+
+pub(in crate::engine::executor) fn rename_derived_response(
+    table: &TableRef,
+    query: &SubQuery,
+    hints: &[crate::parser::QueryHint],
     response: &mut QueryResponse,
 ) -> Result<(), QueryError> {
     let columns = match response {
@@ -7326,10 +7370,7 @@ fn rename_derived_response(
                 .error("derived query did not return columns"))
         }
     };
-    crate::planner::apply_derived_column_aliases(
-        table,
-        columns.iter_mut().map(|column| &mut column.name),
-    )
+    publish_derived_columns(table, query, hints, columns)
 }
 
 fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
@@ -7489,7 +7530,7 @@ fn execute_derived_select(
         None => execute_inner(),
     }?;
     if let Some(table) = stmt.from.first() {
-        rename_derived_response(table, &mut inner_response)?;
+        rename_derived_response(table, &derived, &stmt.query_hints, &mut inner_response)?;
     }
     if let Some(spec) = derived_frequency_spec {
         let (columns, mut cursor) =

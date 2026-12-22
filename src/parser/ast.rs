@@ -2601,6 +2601,13 @@ impl TryFrom<Statement> for QueryExpr {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedOutput {
+    pub publish: bool,
+    pub table: String,
+    pub slots: Vec<(usize, std::sync::Arc<str>)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Select {
@@ -2620,6 +2627,13 @@ pub struct Select {
     pub json_table: Option<JsonTableSource>,
     pub derived: Option<SubQuery>,
     pub no_merge: bool,
+    /// An inlined WITH reference still follows CTE column naming rules.
+    #[serde(skip)]
+    pub inlined_cte: bool,
+    /// Direct output slots whose derived source was removed by flattening.
+    /// Recomputed for each query, never part of stored SQL definitions.
+    #[serde(skip)]
+    pub merged_output: Option<std::sync::Arc<MergedOutput>>,
     /// MySQL `SELECT STRAIGHT_JOIN`: keep this query block's FROM join order.
     pub straight_join: bool,
     pub joins: Vec<Join>,

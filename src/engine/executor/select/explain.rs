@@ -2800,15 +2800,56 @@ fn explain_select_node(
     Ok(rows)
 }
 
-/// EXPLAIN rows for a SELECT whose FROM joins derived tables / CTE references
-/// the planner can't fold into one physical plan. Each derived source is
-/// recursively explained as a `DERIVED` sub-plan; each top-level reference
-/// becomes a coarse scan row (mirroring MySQL's `<derivedN>` materialise-then
-/// -scan shape). Embedded WHERE/HAVING subqueries are appended as usual.
+/// Expose the access paths of the outer join separately from each
+/// derived producer. Dependent blocks still require structural descriptions.
 fn explain_multi_source_select(
     db: &Arc<Database>,
     select: &Select,
 ) -> Result<Vec<planner::ExplainRow>, QueryError> {
+    // Use the same physical join and access paths as TREE/JSON. Only
+    // dependent and unaliased nested joins need the structural description.
+    if !lateral::in_select(select)
+        && (select.derived.is_some() || super::cte::select_has_join_derived(select))
+        && !select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|j| &j.table))
+            .any(|t| t.name == "$nested_join_preserve")
+    {
+        return super::cte::with_cte_registry_extended(Default::default(), || {
+            let mut rewritten = select.clone();
+            let mut plans = std::collections::HashMap::new();
+            let mut inputs = Vec::new();
+            let mut warnings = Vec::new();
+            let body = plan_select_with_inline_derived_for_explain(
+                db,
+                &mut rewritten,
+                &mut plans,
+                &mut warnings,
+                &mut inputs,
+                &mut false,
+            )?;
+            let mut rows = planner::explain_rows(&body);
+            for row in &mut rows {
+                if row.select_type == "SIMPLE" {
+                    row.select_type = "PRIMARY".into();
+                }
+            }
+            append_select_subquery_explain_rows(db, &rewritten, &mut rows)?;
+            for (key, input) in inputs.iter().rev() {
+                let mut inner = planner::explain_rows(&plans[key]);
+                for row in &mut inner {
+                    if matches!(row.select_type.as_str(), "SIMPLE" | "PRIMARY") {
+                        row.select_type = "DERIVED".into();
+                    }
+                }
+                rows.extend(inner);
+                append_select_subquery_explain_rows(db, &input.select, &mut rows)?;
+            }
+            attach_hint_warnings(&mut rows, &warnings);
+            Ok(rows)
+        });
+    }
     // Validate once in the complete scope before emitting dependent blocks.
     // Standalone planning of a LATERAL body cannot resolve outer columns.
     if lateral::in_select(select) {

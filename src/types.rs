@@ -51,6 +51,15 @@ pub struct Column {
     pub source: ColumnSource,
 }
 
+/// A derived field may have a different protocol origin from the catalog
+/// column used to infer its domain. Keep this data off base-table fields.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DerivedOrigin {
+    pub name: std::sync::Arc<str>,
+    pub table: Option<String>,
+    pub merged: bool,
+}
+
 /// Per-column catalog origin for protocol column definitions. All fields are
 /// empty/zero by default; a `Default` value means "no schema source, use
 /// type-derived metadata".
@@ -79,6 +88,9 @@ pub struct ColumnSource {
     pub org_table: String,
     /// Real underlying column name (`org_name`); differs from `name` on alias.
     pub org_name: String,
+    /// Derived output name for the wire org_name. Keep the physical name
+    /// above intact for CTAS and view type inference.
+    pub derived_origin: Option<std::sync::Arc<DerivedOrigin>>,
     /// MySQL column-definition flags (NOT_NULL / PRI_KEY / UNSIGNED /
     /// AUTO_INCREMENT / ...). Most flags are catalog-derived, but semantic
     /// result flags such as UNSIGNED are also populated for expressions with
@@ -107,6 +119,39 @@ pub struct ColumnSource {
 }
 
 impl ColumnSource {
+    pub(crate) fn wire_origin(&self) -> (&str, &str) {
+        match &self.derived_origin {
+            Some(origin) => (
+                origin.table.as_deref().unwrap_or(&self.org_table),
+                &origin.name,
+            ),
+            None => (&self.org_table, &self.org_name),
+        }
+    }
+    pub(crate) fn publishes_name(&self) -> bool {
+        self.canonical_metadata_name || self.derived_origin.as_ref().is_some_and(|o| o.merged)
+    }
+    pub(crate) fn publish_derived(&mut self, alias: &str, name: std::sync::Arc<str>, merged: bool) {
+        // Merging exposes the innermost visible table alias. A materialized
+        // boundary uses the physical origin until a parent merges over it.
+        let table = match &self.derived_origin {
+            _ if !merged => None,
+            Some(inner) if inner.merged => inner.table.clone(),
+            Some(_) => Some(self.table.clone()),
+            None if !self.table.is_empty() && self.table != self.org_table => {
+                Some(self.table.clone())
+            }
+            None => None,
+        };
+        self.table.clear();
+        self.table.push_str(alias);
+        self.derived_origin = Some(std::sync::Arc::new(DerivedOrigin {
+            name,
+            table,
+            merged,
+        }));
+    }
+
     /// A field selected by an internal grouping slot keeps its native domain.
     pub(crate) fn nullable_field(mut self) -> Self {
         use crate::mysql::protocol::{
@@ -132,6 +177,7 @@ impl ColumnSource {
         self.table.clear();
         self.org_table.clear();
         self.org_name.clear();
+        self.derived_origin = None;
         self = self.nullable_field();
         self.flags &= !(ENUM_FLAG | SET_FLAG);
         self.enum_set_values = None;

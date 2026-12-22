@@ -1016,6 +1016,35 @@ pub(crate) fn execute_compiled_select(
     stmt: &Select,
     compiled: &crate::engine::cache::CompiledSelectPlan,
 ) -> Result<QueryResponse, QueryError> {
+    let response = execute_compiled_select_inner(db, txn, stmt, compiled)?;
+    Ok(apply_merged_output(stmt, response))
+}
+
+pub(super) fn apply_merged_output(stmt: &Select, mut response: QueryResponse) -> QueryResponse {
+    if let Some(output) = &stmt.merged_output {
+        let columns = match &mut response {
+            QueryResponse::ResultSet(result) => result.columns.as_mut_slice(),
+            QueryResponse::SharedResultSet(result) => Arc::make_mut(&mut result.columns),
+            QueryResponse::StreamingResultSet(result) => result.columns.as_mut_slice(),
+            _ => return response,
+        };
+        for (index, name) in &output.slots {
+            if let Some(column) = columns.get_mut(*index) {
+                column
+                    .source
+                    .publish_derived(&output.table, Arc::clone(name), output.publish);
+            }
+        }
+    }
+    response
+}
+
+fn execute_compiled_select_inner(
+    db: &Arc<Database>,
+    txn: TxnView,
+    stmt: &Select,
+    compiled: &crate::engine::cache::CompiledSelectPlan,
+) -> Result<QueryResponse, QueryError> {
     if !compiled.planning_warnings.is_empty() {
         let current = crate::engine::api::statement_warnings_snapshot();
         for (index, warning) in compiled.planning_warnings.iter().enumerate() {
