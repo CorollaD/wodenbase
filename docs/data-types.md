@@ -250,6 +250,11 @@ input selects members bitwise, text input is a comma-separated member list, and 
 output in declaration order. Unknown members raise an error in strict mode and are dropped
 with a warning where downgrading is permitted.
 
+Integer assignments preserve all 64 mask bits. As in MySQL 8.0.46, `DECIMAL` assignments
+first convert to `DOUBLE`. Floating-point inputs truncate toward zero and clamp to the
+signed `BIGINT` range before the resulting bits select members. For `SET('a','b','c')`,
+`1.9999999999999999` becomes `2` in double precision and selects `'b'`.
+
 `SET` suits closed and very small bit sets. When arbitrary tags, member attributes, or
 high-selectivity queries are needed, an association table is usually clearer.
 
@@ -410,6 +415,9 @@ ALTER COPY share the same core conversion rules. The main behaviors:
   inheriting an explicitly empty GLOBAL mode also run in non-strict mode.
 - Statements such as `INSERT IGNORE` and `UPDATE IGNORE` can downgrade some row-level errors
   but do not bypass structural errors, memory errors, or unsupported type shapes.
+- Binary prepared statements preserve the numeric type and scale of valid `MYSQL_TYPE_DECIMAL`
+  and `MYSQL_TYPE_NEWDECIMAL` values through 65 digits of precision and 30 fractional digits.
+  Column conversion then follows the same rules as for a decimal literal.
 - `NO_UNSIGNED_SUBTRACTION` affects the result type of unsigned subtraction.
 - `REAL_AS_FLOAT` affects the declared type of `REAL`.
 - `TIME_TRUNCATE_FRACTIONAL`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, and `ALLOW_INVALID_DATES`

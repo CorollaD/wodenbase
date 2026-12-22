@@ -11781,8 +11781,9 @@ fn stmt_param_to_expr(value: &StmtParamValue) -> Result<Expr, String> {
         StmtParamValue::String(value) => Literal::String(value.clone()),
         StmtParamValue::Decimal { magnitude, scale } => {
             let v = crate::types::Value::DecimalCompact(*magnitude, *scale);
-            Literal::String(v.to_display_string())
+            Literal::Decimal(v.to_display_string())
         }
+        StmtParamValue::WideDecimal(number) => Literal::Decimal(number.format()),
     };
     Ok(Expr::Literal(literal))
 }
@@ -11881,6 +11882,7 @@ fn stmt_param_to_value(
         // NEWDECIMAL params arrive pre-parsed so arithmetic /
         // coercion / codec see them in binary form end-to-end.
         StmtParamValue::Decimal { magnitude, scale } => Value::DecimalCompact(*magnitude, *scale),
+        StmtParamValue::WideDecimal(number) => Value::from_exact_decimal((**number).clone()),
     })
 }
 

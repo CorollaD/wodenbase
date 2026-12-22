@@ -161,7 +161,8 @@ fn coerce_row(table: &TableSchema, values: &mut [Value]) -> Result<(), QueryErro
     }
     for (value, column) in values.iter_mut().zip(&table.columns) {
         let current = std::mem::replace(value, Value::Null);
-        *value = coerce_column_value_for_schema(current, column)?;
+        *value = coerce_column_value_for_schema(current, column)
+            .map_err(crate::engine::api::DiagnosticInputRow::annotate_error)?;
     }
     validate_row_domain_constraints(table, values)?;
     Ok(())
@@ -209,7 +210,8 @@ pub(crate) fn coerce_updated_row(
             continue;
         };
         let current = std::mem::replace(&mut values[idx], Value::Null);
-        values[idx] = coerce_column_value_for_schema(current, column)?;
+        values[idx] = coerce_column_value_for_schema(current, column)
+            .map_err(crate::engine::api::DiagnosticInputRow::annotate_error)?;
     }
     compact_char_columns_for_storage(table, values);
     validate_row_domain_constraints(table, values)?;
@@ -1664,14 +1666,7 @@ fn coerce_enum_assignment(
         return Ok(enum_zero_value());
     }
     let member = if crate::storage::is_numeric_value(&value) {
-        // MySQL 8.0.46 converts DECIMAL through DOUBLE before truncating
-        // (Field_str::store_decimal -> Field_enum::store). Never look up a
-        // numeric input as a member name, even when the ordinal is invalid.
-        let ordinal = match value {
-            Value::Int(n) => n as u64,
-            Value::UInt(n) => n,
-            other => to_f64(other)? as u64,
-        };
+        let ordinal = enum_set_numeric_bits(value)?;
         (1..=members.len() as u64)
             .contains(&ordinal)
             .then(|| members[ordinal as usize - 1].clone())
@@ -1689,64 +1684,16 @@ fn coerce_enum_assignment(
     }
 }
 
-/// Numeric SET assignment truncates fractions before interpreting the integer
-/// as a bitmask. Keep the unsigned domain: casting through i64 would lose bit
-/// 63 of legal DECIMAL/DOUBLE values. The flag marks source-domain overflow.
-fn set_numeric_assignment_mask(value: &Value) -> Option<(u64, bool)> {
-    let from_integer = |number: i128| {
-        if number < i128::from(i64::MIN) {
-            (i64::MIN as u64, true)
-        } else if number > i128::from(u64::MAX) {
-            (u64::MAX, true)
-        } else {
-            (number as u64, false)
-        }
-    };
-    let from_real = |number: f64| {
-        let number = number.trunc();
-        if number.is_finite() && number >= 0.0 && number < 18446744073709551616.0 {
-            (number as u64, false)
-        } else if number.is_finite() && number >= i64::MIN as f64 && number < 0.0 {
-            (number as i64 as u64, false)
-        } else if number.is_sign_negative() {
-            (i64::MIN as u64, true)
-        } else {
-            (u64::MAX, true)
-        }
-    };
-    match value {
-        Value::UInt(number) => Some((*number, false)),
-        Value::Int(number) => Some((*number as u64, false)),
-        Value::Float(number) => Some(from_real(f64::from(*number))),
-        Value::Double(number) => Some(from_real(*number)),
-        Value::Year(year) => Some((if *year == 0 { 0 } else { u64::from(*year) + 1900 }, false)),
-        Value::Decimal(_)
-        | Value::DecimalCompact(..)
-        | Value::Decimal128(..)
-        | Value::DecimalWide(..) => {
-            use crate::util::decimal::{rescale_trunc_i128, ExactDecimal};
-            use num_traits::{Signed, ToPrimitive};
-            let integer = match value.exact_decimal()? {
-                ExactDecimal::I64(number, scale) => {
-                    return Some(from_integer(rescale_trunc_i128(i128::from(number), scale, 0)?));
-                }
-                ExactDecimal::I128(number, scale) => {
-                    return Some(from_integer(rescale_trunc_i128(number, scale, 0)?));
-                }
-                ExactDecimal::Big(number, scale) => {
-                    number / num_bigint::BigInt::from(10u8).pow(u32::from(scale))
-                }
-            };
-            Some(integer.to_i128().map(from_integer).unwrap_or_else(|| {
-                if integer.is_negative() {
-                    (i64::MIN as u64, true)
-                } else {
-                    (u64::MAX, true)
-                }
-            }))
-        }
-        _ => None,
-    }
+/// MySQL 8.0.46 preserves all integer bits. Field_str::store_decimal
+/// converts through DOUBLE, then Field_enum/Field_set::store(double) clamps
+/// to signed BIGINT and truncates toward zero before interpreting the bits.
+/// Rust's saturating float-to-integer cast implements both steps.
+fn enum_set_numeric_bits(value: Value) -> Result<u64, QueryError> {
+    Ok(match value {
+        Value::UInt(number) => number,
+        Value::Int(number) => number as u64,
+        other => to_f64(other)? as i64 as u64,
+    })
 }
 
 fn coerce_set_assignment(
@@ -1759,9 +1706,10 @@ fn coerce_set_assignment(
         return Ok(Value::Null);
     }
     let allowed_mask = u64::MAX >> (64 - members.len().min(64).max(1));
-    if let Some((mask, overflow)) = set_numeric_assignment_mask(&value) {
+    if crate::storage::is_numeric_value(&value) || matches!(value, Value::Year(_)) {
+        let mask = enum_set_numeric_bits(value)?;
         let result = Value::String(set_bitmask_to_csv(mask & allowed_mask, members));
-        return if overflow || mask & !allowed_mask != 0 {
+        return if mask & !allowed_mask != 0 {
             enum_set_truncation(result, "SET", column)
         } else {
             Ok(result)

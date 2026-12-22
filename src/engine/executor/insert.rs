@@ -3503,6 +3503,7 @@ fn apply_insert_duplicate<const TRIGGERS: bool>(
             row.row_id,
             writes,
             Some(compare),
+            TRIGGERS,
             apply,
         )?;
         if let Some(crate::storage::DmlRowImages {
