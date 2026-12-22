@@ -10989,49 +10989,12 @@ fn index_order_covers_order_by(
     if let Some(filter) = filter {
         collect_index_constraints(table, filter, &mut eq_columns, &mut ranges);
     }
-    eq_columns
-        .retain(|column, value| index_bounds::equality_fixes_order_value(table, column, value));
-    let mut index_pos = 0usize;
-    while index_pos < index.columns.len()
-        && eq_columns.contains_key(&normalize_expr_column(&index.columns[index_pos]))
-    {
-        index_pos += 1;
-    }
-    for item in order_by {
-        let Some(column) = expr_column_name(&item.expr) else {
-            return false;
-        };
-        let column = normalize_expr_column(column);
-        if eq_columns.contains_key(&column) {
-            continue;
-        }
-        let mut matched = false;
-        while index_pos < index.columns.len() {
-            let index_column = normalize_expr_column(&index.columns[index_pos]);
-            if index_column == column {
-                if index.column_prefix_len(index_pos).is_some() {
-                    return false;
-                }
-                index_pos += 1;
-                matched = true;
-                break;
-            }
-            if eq_columns.contains_key(&index_column) {
-                index_pos += 1;
-                continue;
-            }
-            return false;
-        }
-        if !matched
-            || table
-                .columns
-                .iter()
-                .all(|schema_col| !schema_col.name.eq_ignore_ascii_case(&column))
-        {
-            return false;
-        }
-    }
-    true
+    index_bounds::covers_order_by(
+        table,
+        index,
+        eq_columns,
+        order_by.iter().map(|item| expr_column_name(&item.expr)),
+    )
 }
 
 fn validate_table_index_hints(table: &TableRef, schema: &TableSchema) -> Result<(), QueryError> {

@@ -2563,46 +2563,13 @@ pub(super) fn fixed_scale_approximate_aggregate(
     aggregates: &[Expr],
     upstream: &PhysicalPlan,
 ) -> bool {
-    let mut fields = Vec::new();
-    crate::engine::executor::select::plan::collect_plan_fields(upstream, &mut fields);
-    aggregates.iter().any(|expr| {
-        let Expr::Function { name, args, .. } = expr else {
-            return false;
-        };
-        if !matches!(name.to_ascii_uppercase().as_str(), "SUM" | "AVG") {
-            return false;
-        }
-        let Some(arg) = args.first() else {
-            return false;
-        };
-        let (qualifier, column) = match arg {
-            Expr::Identifier(column) => (None, column.as_str()),
-            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => (
-                Some(parts[parts.len() - 2].as_str()),
-                parts[parts.len() - 1].as_str(),
-            ),
-            _ => return false,
-        };
-        let mut matches = fields.iter().filter(|field| {
-            field.column.eq_ignore_ascii_case(column)
-                && qualifier.is_none_or(|qualifier| {
-                    field
-                        .alias
-                        .as_deref()
-                        .is_some_and(|alias| alias.eq_ignore_ascii_case(qualifier))
-                        || field.table.eq_ignore_ascii_case(qualifier)
-                })
-        });
-        let Some(field) = matches.next() else {
-            return false;
-        };
-        matches.next().is_none()
-            && matches!(field.column_type, ColumnType::Float | ColumnType::Double)
-            && field
-                .source
-                .decimals
-                .is_some_and(|decimals| decimals != 0x1f)
-    })
+    crate::engine::executor::select::plan::requires_fixed_scale_row_aggregate(
+        upstream,
+        aggregates.iter().filter_map(|expr| match expr {
+            Expr::Function { name, args, .. } => Some((name.as_str(), args.as_slice())),
+            _ => None,
+        }),
+    )
 }
 
 // ---------------------------------------------------------------------
