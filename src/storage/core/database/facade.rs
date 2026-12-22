@@ -1307,6 +1307,9 @@ impl Database {
         }
         db.cleanup_unpublished_index_generations()?;
         db.restore_fulltext_live_row_counts()?;
+        if db.config.durability != DurabilityMode::Memory {
+            db.validate_release_expressions()?;
+        }
         recovery.wal_recovery_us = wal_recovery_us;
         db.last_recovery = recovery;
         // Arm the time-based checkpoint trigger. The atomic starts at 0

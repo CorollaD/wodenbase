@@ -8223,9 +8223,8 @@ fn eval_function_inner(
             // bytes dropped for N > 0), and the bytes concatenated into a
             // BINARY result. `CHAR(0xC3, 0xA9)` gives the two-byte binary
             // `C3 A9`, not a two-character string. NULL arguments are
-            // skipped, matching MySQL. The optional `USING charset` tail
-            // that decodes the bytes as `charset` is not yet parsed and
-            // is tracked separately.
+            // skipped, matching MySQL. CHAR_USING supplies the minimum
+            // code-unit width before decoding an explicit character set.
             expect_min_args(name, args, 1)?;
             let values = eval_args(args, &mut eval_arg)?;
             let values = args
@@ -8243,12 +8242,43 @@ fn eval_function_inner(
         }
         "CHAR_USING" => {
             expect_arg_count(name, args, 2)?;
-            let bytes = eval_arg(&args[0])?;
+            let charset_name = string_value(&eval_arg(&args[1])?);
+            let charset = crate::charset::resolve_charset(&charset_name)?;
+            let unit = match charset.name {
+                "ucs2" | "utf16" | "utf16le" => 2,
+                "utf32" => 4,
+                _ => 1,
+            };
+            let bytes = if let Expr::Function {
+                name,
+                args: char_args,
+                ..
+            } = &args[0]
+            {
+                if name.eq_ignore_ascii_case("CHAR") {
+                    expect_min_args("CHAR", char_args, 1)?;
+                    let values = eval_args(char_args, &mut eval_arg)?;
+                    let values = char_args
+                        .iter()
+                        .zip(values)
+                        .map(|(arg, value)| {
+                            if expr_is_numeric_hexbit_literal(arg) {
+                                coerce_hex_bytes_to_uint(value)
+                            } else {
+                                value
+                            }
+                        })
+                        .collect::<smallvec::SmallVec<[Value; 4]>>();
+                    eval_char_values_with_unit(&values, unit)
+                } else {
+                    eval_arg(&args[0])?
+                }
+            } else {
+                eval_arg(&args[0])?
+            };
             if matches!(bytes, Value::Null) {
                 return Ok(Value::Null);
             }
-            let charset_name = string_value(&eval_arg(&args[1])?);
-            let charset = crate::charset::resolve_charset(&charset_name)?;
             let raw = value_bytes(&bytes);
             if charset.name == "binary" {
                 return Ok(Value::Bytes(raw));
@@ -10902,7 +10932,11 @@ where
             .rem_euclid(8) as u32
                 | 2;
             let (year, week) = mysql_calc_week(dt.date(), mode);
-            Ok(Value::Int(year as i64 * 100 + week as i64))
+            // MySQL exposes YEARWEEK as a nonnegative 32-bit result, even
+            // when mode 1 carries the minimum supported year into year -1.
+            Ok(Value::Int(i64::from(
+                (i64::from(year) * 100 + i64::from(week)) as u32,
+            )))
         }
         "TIME_FORMAT" => {
             expect_arg_count(name, args, 2)?;
@@ -15491,11 +15525,9 @@ pub(crate) fn dynamic_temporal_parameter(expr: &Expr) -> bool {
     matches!(expr, Expr::Placeholder(_)) && !crate::engine::params::auto_parameterized_active()
 }
 
-/// Typed temporal result for textual temporal-function operands. MySQL's
-/// temporal functions return a value that reads as `YYYYMMDD[HHMMSS]` in numeric
-/// context even when their operand was text, so a whole-second result keeps a
-/// DATE/DATETIME lane instead of an opaque string. Results with a fractional
-/// part retain their canonical text, whose fraction width is data dependent.
+/// Preserve the existing textual presentation of temporal scalar results.
+/// Date arithmetic uses a separate numeric payload and applies text precision
+/// only when a consumer requests presentation.
 fn typed_textual_temporal_result(result: NaiveDateTime, date_only: bool, fsp: usize) -> Value {
     if date_only {
         let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch");
@@ -15511,6 +15543,18 @@ fn typed_textual_temporal_result(result: NaiveDateTime, date_only: bool, fsp: us
     } else {
         format_datetime_fsp(result, fsp)
     })
+}
+
+/// String-domain date arithmetic retains temporal numeric provenance until a
+/// consumer binds numeric or text semantics. Presentation is applied there.
+fn numeric_textual_temporal_result(result: NaiveDateTime, date_only: bool) -> Value {
+    if date_only {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch");
+        if let Ok(days) = i32::try_from(result.date().signed_duration_since(epoch).num_days()) {
+            return Value::Date(days);
+        }
+    }
+    Value::DateTime(result.and_utc().timestamp_micros())
 }
 
 /// Prepared DATE arguments permit incomplete calendar components. Calendar
@@ -15791,28 +15835,10 @@ pub(crate) fn eval_date_add_values(
         }
         return Ok(Value::DateTime(result.and_utc().timestamp_micros()));
     }
-    if input_is_date_only && !unit_has_time {
-        Ok(typed_textual_temporal_result(result, true, 0))
-    } else {
-        // Preserve fractional seconds: MySQL's result fsp is the max of the
-        // datetime argument's fsp and the interval's (MICROSECOND unit or a
-        // fractional amount). Previously the `%H:%M:%S` format silently
-        // truncated to whole seconds, so `+ INTERVAL 500000 MICROSECOND` was
-        // a no-op and `.123456` inputs lost their fraction.
-        let arg_fsp = if text_fsp(date_val) > 0 { 6 } else { 0 };
-        let unit_fsp = if unit_upper.contains("MICROSECOND")
-            || (unit_upper.contains("SECOND") && result.nanosecond() > 0)
-        {
-            6
-        } else {
-            0
-        };
-        Ok(typed_textual_temporal_result(
-            result,
-            false,
-            arg_fsp.max(unit_fsp),
-        ))
-    }
+    Ok(numeric_textual_temporal_result(
+        result,
+        input_is_date_only && !unit_has_time,
+    ))
 }
 
 /// `parse_datetime` variant for functions where MySQL maps the zero
@@ -19001,15 +19027,19 @@ pub(crate) fn eval_regexp_replace_values(values: Vec<Value>) -> Result<Value, Qu
 
 /// Shared numeric-to-octet CHAR rendering after argument evaluation.
 pub(crate) fn eval_char_values(values: &[Value]) -> Value {
-    let mut out = Vec::with_capacity(values.len());
+    eval_char_values_with_unit(values, 1)
+}
+
+fn eval_char_values_with_unit(values: &[Value], unit: usize) -> Value {
+    let mut out = Vec::with_capacity(values.len() * unit);
     for value in values {
         if matches!(value, Value::Null) {
             continue;
         }
         let n = string_extent_arg(value) as u32;
         let bytes = n.to_be_bytes();
-        let start = ((n.leading_zeros() / 8) as usize).min(3);
-        out.extend_from_slice(&bytes[start..]);
+        let width = (4 - ((n.leading_zeros() / 8) as usize).min(3)).next_multiple_of(unit);
+        out.extend_from_slice(&bytes[4 - width..]);
     }
     Value::Bytes(out)
 }
@@ -24188,6 +24218,9 @@ pub(crate) fn eval_binary_legacy(
                 let fsp = match crate::engine::expr_type::infer_expr_type_in_table(expr, table).kind
                 {
                     crate::engine::expr_type::ExprTypeKind::Temporal { fsp, .. } => fsp,
+                    crate::engine::expr_type::ExprTypeKind::String { .. } => {
+                        return temporal_string_arithmetic_operand(value);
+                    }
                     _ => 0,
                 };
                 temporal_arithmetic_operand(value, fsp)
@@ -28024,13 +28057,18 @@ pub(crate) fn cast_to_decimal(
     scale: u8,
 ) -> Result<Value, QueryError> {
     use crate::util::decimal as dk;
+    // Calendar digits and microseconds are exact, including localized
+    // TIMESTAMPs. Never stage a temporal DECIMAL conversion through f64.
+    if let Some(number) = temporal_exact_number(value)? {
+        return cast_to_decimal(&number, precision, scale);
+    }
     if scale == 0 {
         if let Some(magnitude) = compact_integral_value(value) {
             return finish_cast_to_decimal(i128::from(magnitude), precision, scale);
         }
     }
     let approximate_text = match value {
-        Value::Float(number) if number.is_finite() => Some(number.to_string()),
+        Value::Float(number) if number.is_finite() => Some(f64::from(*number).to_string()),
         Value::Double(number) if number.is_finite() => Some(number.to_string()),
         _ => None,
     };
@@ -28981,10 +29019,20 @@ pub(crate) fn eval_arithmetic_expression(
     op: BinaryOp,
     right: &Value,
 ) -> Result<Value, QueryError> {
-    let temporal_left =
-        temporal_arithmetic_operand(left, expression_metadata_decimals(left_expr).unwrap_or(0));
-    let temporal_right =
-        temporal_arithmetic_operand(right, expression_metadata_decimals(right_expr).unwrap_or(0));
+    let temporal = |expr: &Expr, value: &Value| {
+        if expr_is_constant(expr)
+            && matches!(
+                crate::engine::expr_type::infer_expr_type_in_table(expr, empty_expr_schema()).kind,
+                crate::engine::expr_type::ExprTypeKind::String { .. }
+            )
+        {
+            temporal_string_arithmetic_operand(value)
+        } else {
+            temporal_arithmetic_operand(value, expression_metadata_decimals(expr).unwrap_or(0))
+        }
+    };
+    let temporal_left = temporal(left_expr, left);
+    let temporal_right = temporal(right_expr, right);
     let left = temporal_left.as_ref().unwrap_or(left);
     let right = temporal_right.as_ref().unwrap_or(right);
     let prepare = |expr: &Expr, value: &Value| {
@@ -29007,6 +29055,14 @@ pub(crate) fn eval_arithmetic_expression(
         BinaryOp::Mod => eval_modulo_expression(left_expr, right_expr, left, right),
         _ => eval_arithmetic(left, op, right),
     }
+}
+
+/// String-domain temporal functions use a real arithmetic result while an
+/// explicit DECIMAL cast still consumes their exact calendar components.
+pub(crate) fn temporal_string_arithmetic_operand(value: &Value) -> Option<Value> {
+    crate::types::temporal_to_mysql_number(value)
+        .filter(|number| number.frac_micros != 0)
+        .map(|number| Value::Double(number.to_f64()))
 }
 
 /// Preserve declared temporal precision independently of the current payload.
@@ -33367,9 +33423,9 @@ pub(crate) fn mysql_calc_week(date: chrono::NaiveDate, mode: u32) -> (i32, u32) 
 
     let calc_weekday = |d: chrono::NaiveDate, sunday_first: bool| -> i64 {
         if sunday_first {
-            d.weekday().num_days_from_sunday() as i64
+            (mysql_weekday_monday(d) as i64 + 1) % 7
         } else {
-            d.weekday().num_days_from_monday() as i64
+            mysql_weekday_monday(d) as i64
         }
     };
     let days_in_year = |y: i32| -> i64 {
@@ -33381,12 +33437,12 @@ pub(crate) fn mysql_calc_week(date: chrono::NaiveDate, mode: u32) -> (i32, u32) 
     };
 
     let mut year = date.year();
-    let day_of_year = date.ordinal() as i64;
     let jan1 = chrono::NaiveDate::from_ymd_opt(year, 1, 1).expect("year-jan1 valid");
     let mut weekday = calc_weekday(jan1, !monday_first);
 
     // daynr - first_daynr: offset counted from the year start (Jan 1 = 0)
-    let mut day_offset = day_of_year - 1;
+    let mut day_offset = mysql_calendar_day_number(year, date.month(), date.day())
+        - mysql_calendar_day_number(year, 1, 1);
 
     if date.month() == 1 && (date.day() as i64) <= 7 - weekday {
         let in_w0_no_carry = (first_weekday && weekday != 0) || (!first_weekday && weekday >= 4);
@@ -35848,7 +35904,13 @@ pub(crate) fn string_context_value(
     ) {
         return Ok(value);
     }
-    match infer().kind {
+    let descriptor = infer();
+    match descriptor.kind {
+        crate::engine::expr_type::ExprTypeKind::String { .. }
+            if descriptor.temporal_string_fsp.is_some() =>
+        {
+            temporal_string_value(value, descriptor.temporal_string_fsp.unwrap())
+        }
         crate::engine::expr_type::ExprTypeKind::Temporal { fsp, .. } => {
             temporal_string_value(value, fsp)
         }

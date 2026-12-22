@@ -18,6 +18,51 @@ covers changes to replication defaults, persisted settings and rollback.
 The recorded formats match 1.1.0. Binaries from 1.1.0 and earlier cannot
 use tables created with the collations introduced in 1.1.1.
 
+## Persisted expression migration
+
+The corrected FLOAT/temporal DECIMAL conversions, fractional date arithmetic,
+UTF16/UTF32 CHAR decoding and year-zero week calculation can change persisted
+expression keys, generated values or partition membership. On each persistent
+open, the server checks affected tables against recovered rows before serving
+queries. It checks generated values, enforced constraints,
+partition placement and public index contents as applicable. Affected tables
+can take longer to open. A schema using a corrected expression can pass when
+its existing data agrees with the current computation.
+
+Use SHOW CREATE TABLE to identify the following expressions in functional
+and partial indexes, generated columns, enforced CHECK constraints and
+partition or subpartition definitions.
+
+- CAST AS DECIMAL
+- DATE_ADD, DATE_SUB, ADDDATE, SUBDATE or TIMESTAMPADD
+- YEARWEEK
+- CHAR USING ucs2, utf16, utf16le or utf32
+- a DECIMAL generated column that depends on FLOAT.
+
+Rehearse the upgrade on a copy. If validation fails, prepare a clean copy
+with the original binary. If only indexes are affected, save their definitions
+and creation settings, drop them with the original build, upgrade, and recreate
+them with the new build. Check uniqueness and run CHECK TABLE EXTENDED before cutover.
+For affected generated columns, CHECK constraints or partitioning, export base
+columns with the source binary and reload into a fresh destination schema so
+generated values, constraints, keys and partition membership are computed by
+the corrected kernels. Ordinary stored numeric values are not rewritten.
+
+The [WAL recovery checks](wal-durability.md) keep the released storage
+format and native replication version map. They require no control feature
+or upgrade marker. Physical compatibility does not make older expression
+kernels safe for keys built with the corrected semantics. Keep peers using
+these expressions on matching builds. To roll back affected objects, use a
+verified pre-upgrade backup and transfer later changes logically.
+
+Stop MySQL replication channels with the original build before upgrading.
+Before restarting them with the new build, re-enter escaped
+`REPLICATE_WILD_DO_TABLE` and `REPLICATE_WILD_IGNORE_TABLE` options with the new
+build. Older configurations can retain an extra layer of SQL literal escapes;
+existing patterns are not guessed or rewritten automatically. Stop the channel,
+apply its intended options, inspect SHOW REPLICA STATUS and verify representative
+tables before resuming. Re-seed if earlier filtering omitted required data.
+
 The current catalog is version 80. It stores the creation settings
 for [functional indexes](statement/ddl/create-index.md). For catalog 79 or earlier, use the
 matching source binary to export logically. Before creating each functional

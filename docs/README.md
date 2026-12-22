@@ -82,6 +82,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [Server Limits](limits.md) | Capacity limits and configurable subsystem budgets |
 | [Data Directory, Persistence, and Recovery](storage-format.md) | File roles, physical compatibility, durability, and crash recovery |
 | [Storage Format Versions](storage-format-versions.md) | Generated registry of current physical formats |
+| [WAL Recovery Checks](wal-durability.md) | Segment continuity, recovery limits and compatibility |
 
 ## Performance and Diagnostics
 

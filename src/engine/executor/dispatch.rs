@@ -9360,6 +9360,7 @@ fn execute_qualified_command(
         }
         Statement::ReplicationAdmin { sql } => {
             implicit_commit_for_ddl(db, session)?;
+            let _mode = crate::parser::ParserSqlModeGuard::activate(session.temporal_sql_mode_bits);
             crate::replication::handle_admin_sql(&sql)
         }
         Statement::WbReplicationAdmin { sql } => {

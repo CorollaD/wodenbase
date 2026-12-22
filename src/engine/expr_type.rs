@@ -892,6 +892,9 @@ impl ExprType {
             ExprTypeKind::Decimal { scale, .. } | ExprTypeKind::Temporal { fsp: scale, .. } => {
                 source.decimals = Some(scale)
             }
+            ExprTypeKind::String { .. } if self.temporal_string_fsp.is_some() => {
+                source.decimals = Some(31)
+            }
             _ => {}
         }
     }
@@ -3457,6 +3460,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             Some(26 * u32::from(context.connection_mbmaxlen)),
                             true,
                         );
+                        result.temporal_string_fsp = Some(6);
                         result.collation_id = Some(context.connection_collation_id);
                         return result;
                     }
@@ -3648,6 +3652,7 @@ fn infer_expr_type_checked(expr: &Expr, context: &TypeContext<'_>) -> ExprType {
                             },
                             true,
                         );
+                        result.temporal_string_fsp = Some(6);
                         result.collation_id = Some(context.connection_collation_id);
                         result
                     }

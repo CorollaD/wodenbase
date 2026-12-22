@@ -4914,6 +4914,7 @@ include!("core/database/slot_cache.rs");
 include!("core/database/row_lock_shard.rs");
 include!("core/database/guards.rs");
 include!("core/database/facade.rs");
+include!("core/database/release_audit_upgrade.rs");
 include!("core/database/catalog_store.rs");
 include!("core/database/catalog_ops.rs");
 include!("core/database/ai.rs");

@@ -6223,7 +6223,7 @@ fn parse_decimal_to_magnitude_from_value(
                 parse_decimal_string_to_magnitude(&v.to_string(), scale)
             }
         }
-        Value::Float(v) => parse_decimal_string_to_magnitude(&v.to_string(), scale),
+        Value::Float(v) => parse_decimal_string_to_magnitude(&f64::from(*v).to_string(), scale),
         Value::Double(v) => parse_decimal_string_to_magnitude(&v.to_string(), scale),
         Value::Date(_)
         | Value::Time(_)
