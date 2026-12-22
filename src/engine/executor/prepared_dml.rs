@@ -1367,8 +1367,16 @@ fn compile_point_write(
                 PreparedPointWriteKind::Update(compile_update(table, stmt)?),
             )
         }
+        // A proven unique equality can delete at most one row. A positive
+        // literal LIMIT can use the same replacement-aware point probe.
+        // Keep zero and late-bound limits on the regular limit evaluator.
         Statement::Delete(stmt)
-            if stmt.order_by.is_empty() && stmt.limit.is_none() && stmt.returning.is_none() =>
+            if stmt.order_by.is_empty()
+                && matches!(
+                    stmt.limit,
+                    None | Some(crate::parser::LimitValue::Rows(1..))
+                )
+                && stmt.returning.is_none() =>
         {
             (stmt.selection.as_ref()?, PreparedPointWriteKind::Delete)
         }

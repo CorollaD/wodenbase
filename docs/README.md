@@ -6,7 +6,7 @@ The current release is [wodenbase 1.1.3](release-notes-1.1.3.md), published
 on December 21, 2026, with PGO packages for macOS Apple Silicon, Linux x86_64,
 Linux ARM64 and Windows x64.
 
-These guides describe the current source checkout. For a release package, use
+These guides describe the 1.1.4 source checkout. For a release package, use
 the matching Git tag's documentation. For upgrades, follow
 [changing versions](changing-versions.md).
 
@@ -15,6 +15,7 @@ the matching Git tag's documentation. For upgrades, follow
 | Document | Contents |
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
+| [wodenbase 1.1.4 Release Notes](release-notes-1.1.4.md) (unreleased) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
 | [wodenbase 1.1.3 Release Notes](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |

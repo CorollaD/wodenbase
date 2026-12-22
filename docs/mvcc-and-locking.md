@@ -38,6 +38,7 @@ transaction end.
 
 - An ordinary RC or RR `SELECT` takes no row locks. It can follow undo past an uncommitted version. A `SERIALIZABLE` read can wait for a conflicting table lock.
 - `SELECT ... FOR UPDATE`, `FOR SHARE`, `UPDATE`, and `DELETE` are current reads. Candidate rows may first be found via snapshot/index, but after acquiring locks the current heap version must be re-read and WHERE re-evaluated, avoiding lost updates or modification of rows that no longer match after changes during the wait.
+- For a single-table `DELETE` on an unpartitioned table, another transaction can replace a candidate with a new physical row under the same non-NULL unique key. The delete rechecks the replacement against the full predicate. This also applies when the search uses only a prefix of a composite unique key. Only successful deletions count toward `LIMIT`. A search that finds no candidate does not reserve a missing key for a later `INSERT`.
 
 `START TRANSACTION` by itself does not fix the RR snapshot; the first consistent read does. `START TRANSACTION WITH CONSISTENT SNAPSHOT` is effective only under RR; other isolation levels produce a warning. Both READ ONLY and READ WRITE RR transactions establish the snapshot on the first consistent read; WITH CONSISTENT SNAPSHOT pins it at transaction start. `READ ONLY` is only an access mode: RC read-only transactions still refresh the snapshot per statement, and all DML returns 1792.
 

@@ -28,9 +28,13 @@ It combines **MySQL syntax and protocol compatibility** with advanced
 PostgreSQL-style features such as sequences, `RETURNING`, and partial indexes,
 aiming to be **the best replacement and upgrade for MySQL databases**.
 
-wodenbase **1.1.3** was released on December 21, 2026. See the
-[1.1.3 release notes](docs/release-notes-1.1.3.md) for query optimization,
-SQL fixes and upgrade steps.
+This branch builds wodenbase **1.1.4**. The
+[1.1.4 release notes](docs/release-notes-1.1.4.md) cover SQL diagnostics,
+join and vector search optimizations, and upgrade checks.
+
+The latest published version, **1.1.3**, was released on December 21, 2026.
+See the [1.1.3 release notes](docs/release-notes-1.1.3.md) for query
+optimization, SQL fixes and upgrade steps.
 
 | Core advantage | What it gives you |
 | --- | --- |

@@ -1,8 +1,8 @@
 # Current Source Changes
 
-This checkout builds wodenbase **1.1.3**. See the
-[1.1.3 release notes](release-notes-1.1.3.md) for changes since `v1.1.2`,
-including query optimization, SQL semantics, online COPY, retrieval and recovery.
+This checkout builds wodenbase **1.1.4**. See the
+[1.1.4 release notes](release-notes-1.1.4.md) for changes and upgrade checks
+since the latest published version, [1.1.3](release-notes-1.1.3.md).
 
 The [official 1.1.3 release](https://github.com/yzsind/wodenbase/releases/tag/v1.1.3)
 was published on December 21, 2026 from source commit `1ac38410`. Its

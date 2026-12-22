@@ -1,5 +1,6 @@
 use super::*;
 use crate::parser::Literal;
+use crate::storage::DeleteRecheck;
 
 pub(super) fn validate_lock_targets(stmt: &Select) -> Result<(), QueryError> {
     if let Some(clause) = &stmt.lock_clause {
@@ -45,6 +46,31 @@ fn lock_select_rows_with_policy(
             result => return result,
         }
     }
+}
+
+fn restart_ordered_read(
+    db: &Database,
+    txn: TxnView,
+    new_locks: Vec<crate::storage::DmlRowRef>,
+) -> Result<Option<Vec<crate::storage::DmlRowRef>>, QueryError> {
+    for origin in new_locks.into_iter().rev() {
+        db.release_new_row_lock(txn.txn_id, origin.storage_id, origin.row_id);
+    }
+    if crate::engine::http::ai_attempted() {
+        return Err(crate::error::catalog::ER_AI_REPLAY_FORBIDDEN
+            .error("ordered lock recheck would replay an AI request attempt"));
+    }
+    if crate::engine::http::sent() {
+        return Err(crate::engine::http::error(
+            "ER_HTTP_REPLAY_FORBIDDEN",
+            "ordered lock recheck requires replay after an HTTP send",
+        ));
+    }
+    Err(QueryError::internal_control(
+        crate::error::InternalErrorKind::OrderChanged,
+        crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
+        "ordered candidates changed while acquiring locks",
+    ))
 }
 
 fn bind_lock_order_aliases(stmt: &Select) -> std::borrow::Cow<'_, Select> {
@@ -239,6 +265,9 @@ fn lock_select_rows_attempt(
         )?
     };
     let rows = db.charged_write_candidates(&table, txn, candidates, &mut candidate_memory)?;
+    if !enforce_rls && DeleteRecheck::restart_ordered(db, txn, &table) {
+        return restart_ordered_read(db, txn, Vec::new());
+    }
     let mut matched = Vec::new();
     candidate_memory.add_force(
         rows.len()
@@ -323,6 +352,9 @@ fn lock_select_rows_attempt(
             new_locks.push(row_ref);
         }
         let current = db.dml_candidate_row_at_for_write(&table, row_ref, txn)?;
+        if !enforce_rls && current.is_none() && DeleteRecheck::restart_ordered(db, txn, &table) {
+            return restart_ordered_read(db, txn, new_locks);
+        }
         let matches = if let Some(current) = current {
             if refreshed.as_ref().unwrap_or(&fulltext).stale(db) {
                 refreshed = Some(super::select::fulltext_row::Providers::new(
@@ -349,24 +381,7 @@ fn lock_select_rows_attempt(
                 }
             }
             if changed {
-                for origin in new_locks.into_iter().rev() {
-                    db.release_new_row_lock(txn.txn_id, origin.storage_id, origin.row_id);
-                }
-                if crate::engine::http::ai_attempted() {
-                    return Err(crate::error::catalog::ER_AI_REPLAY_FORBIDDEN
-                        .error("ordered lock recheck would replay an AI request attempt"));
-                }
-                if crate::engine::http::sent() {
-                    return Err(crate::engine::http::error(
-                        "ER_HTTP_REPLAY_FORBIDDEN",
-                        "ordered lock recheck requires replay after an HTTP send",
-                    ));
-                }
-                return Err(QueryError::internal_control(
-                    crate::error::InternalErrorKind::OrderChanged,
-                    crate::error::catalog::ER_LOCK_WAIT_TIMEOUT,
-                    "ordered candidates changed while acquiring locks",
-                ));
+                return restart_ordered_read(db, txn, new_locks);
             }
             let _rowid = crate::storage::rowid::RowScope::enter(&table, row_ref)?;
             let _scores = active.enter(row_ref);
@@ -1246,6 +1261,7 @@ fn execute_delete_candidates(
     table: &TableSchema,
     registry: &SessionRegistry,
     candidates: DmlCandidateSet,
+    recheck: &DeleteRecheck,
     has_triggers: bool,
     selection_is_correlated: bool,
     outer_alias: Option<&str>,
@@ -1262,10 +1278,14 @@ fn execute_delete_candidates(
     )?;
     let needs_old = has_triggers || stmt.returning.is_some();
     let mut affected_rows = 0u64;
-    for row_ref in candidates.rows {
-        if affected_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
+    let mut rows = candidates.rows.into_iter();
+    let mut retry_memory = None;
+    while (affected_rows as usize) < candidates.limit.unwrap_or(usize::MAX) {
+        let Some(row_ref) =
+            next_delete_candidate(&mut rows, recheck, db, txn, table, &mut retry_memory)?
+        else {
             break;
-        }
+        };
         crate::engine::cancel::check_cancelled()?;
         // Take the row lock before installing any score. A writer that
         // committed during the wait may have replaced or removed the term.
@@ -1939,6 +1959,43 @@ pub(super) fn update_expr_is_generated_default(expr: &Expr, column: &str) -> boo
     }
 }
 
+fn next_delete_candidate(
+    rows: &mut std::vec::IntoIter<crate::storage::DmlRowRef>,
+    recheck: &DeleteRecheck,
+    db: &Database,
+    txn: TxnView,
+    table: &TableSchema,
+    memory: &mut Option<mem_budget::ScopedCharge>,
+) -> Result<Option<crate::storage::DmlRowRef>, QueryError> {
+    if let Some(row) = rows.next() {
+        return Ok(Some(row));
+    }
+    *rows = Vec::new().into_iter();
+    *rows = recheck.replacements(db, txn, table, memory)?.into_iter();
+    Ok(rows.next())
+}
+
+fn delete_with_replacements(
+    db: &Database,
+    txn: TxnView,
+    table: &TableSchema,
+    name: &str,
+    mut candidates: Option<Vec<crate::storage::DmlRowRef>>,
+    recheck: &DeleteRecheck,
+    mut predicate: impl FnMut(&[Value]) -> Result<bool, QueryError>,
+) -> Result<usize, QueryError> {
+    let mut count = 0;
+    let mut memory = None;
+    loop {
+        count += db.delete_rows_with_origin(txn, name, candidates, &mut predicate)?;
+        let rows = recheck.replacements(db, txn, table, &mut memory)?;
+        if rows.is_empty() {
+            return Ok(count);
+        }
+        candidates = Some(rows);
+    }
+}
+
 pub(super) fn execute_delete(
     db: &Arc<Database>,
     session: &mut SessionContext,
@@ -2025,6 +2082,7 @@ pub(super) fn execute_delete(
     if let Some(response) = execute_ordered_index_delete(db, txn, &stmt, &table)? {
         return Ok(response);
     }
+    let recheck = DeleteRecheck::begin(db, &table, txn);
     let ordered_limited_candidates = ordered_limited_dml_candidates(
         db,
         txn,
@@ -2046,6 +2104,7 @@ pub(super) fn execute_delete(
             &table,
             registry,
             candidate_set,
+            &recheck,
             has_delete_triggers,
             selection_is_correlated,
             outer_alias.as_deref(),
@@ -2092,6 +2151,7 @@ pub(super) fn execute_delete(
             &table,
             registry,
             candidate_set,
+            &recheck,
             has_delete_triggers,
             selection_is_correlated,
             outer_alias.as_deref(),
@@ -2110,8 +2170,14 @@ pub(super) fn execute_delete(
                 .map(|expr| CompiledWritePredicate::compile(expr, &table))
         })
         .flatten();
-    let affected_rows =
-        db.delete_rows_with_origin(txn, &stmt.table, origin_candidates, |values| {
+    let affected_rows = delete_with_replacements(
+        db,
+        txn,
+        &table,
+        &stmt.table,
+        origin_candidates,
+        &recheck,
+        |values| {
             crate::engine::cancel::check_cancelled()?;
             if let Some(compiled) = &compiled_selection {
                 return compiled.eval_bool(&table, values);
@@ -2129,7 +2195,8 @@ pub(super) fn execute_delete(
                 ),
                 None => Ok(true),
             }
-        })? as u64;
+        },
+    )? as u64;
     Ok(QueryResponse::OkAffected { affected_rows })
 }
 
@@ -2199,6 +2266,7 @@ pub(super) fn execute_delete_borrowed_simple(
         Some(predicate) => predicate.eval_bool(&table, values),
         None => Ok(true),
     };
+    let recheck = DeleteRecheck::begin(db, &table, txn);
     let ordered_limited_candidates = ordered_limited_dml_candidates(
         db,
         txn,
@@ -2208,82 +2276,77 @@ pub(super) fn execute_delete_borrowed_simple(
         stmt.limit.as_ref(),
         false,
     )?;
-    if let Some(candidate_set) = ordered_limited_candidates {
-        let mut affected_rows = 0u64;
-        for row_ref in candidate_set.rows {
-            if affected_rows as usize >= candidate_set.limit.unwrap_or(usize::MAX) {
-                break;
-            }
-            crate::engine::cancel::check_cancelled()?;
+    // The initial LIMIT pass already filtered these rows. Avoid a third
+    // heap read between that pass and the mandatory locked WHERE recheck.
+    // New row IDs from a replacement probe have not passed the filter.
+    let prefiltered = stmt.limit.is_some()
+        && !stmt.ignore
+        && stmt
+            .selection
+            .as_ref()
+            .is_none_or(crate::planner::expr_is_deterministic);
+    let candidate_set = if let Some(set) = ordered_limited_candidates {
+        set
+    } else {
+        let mut memory = mem_budget::ScopedCharge::tracked();
+        let candidates =
+            candidate_row_refs_for_write(db, txn, &table, stmt.selection.as_ref(), &mut memory)?;
+        if !stmt.ignore {
+            let affected_rows = delete_with_replacements(
+                db,
+                txn,
+                &table,
+                &stmt.table,
+                candidates,
+                &recheck,
+                |values| {
+                    crate::engine::cancel::check_cancelled()?;
+                    row_matches(values)
+                },
+            )? as u64;
+            return Ok(Some(QueryResponse::OkAffected { affected_rows }));
+        }
+        let rows = db.charged_write_candidates(&table, txn, candidates, &mut memory)?;
+        let refs = rows.into_iter().map(|row| row.row_ref).collect();
+        DmlCandidateSet::new(refs, None)?
+    };
+    let mut retry_memory = None;
+    let mut affected_rows = 0u64;
+    let mut rows = candidate_set.rows.into_iter();
+    while (affected_rows as usize) < candidate_set.limit.unwrap_or(usize::MAX) {
+        let Some(row_ref) =
+            next_delete_candidate(&mut rows, &recheck, db, txn, &table, &mut retry_memory)?
+        else {
+            break;
+        };
+        crate::engine::cancel::check_cancelled()?;
+        if !prefiltered || retry_memory.is_some() {
             let Some(row) = db.dml_candidate_row_at_for_write(&table, row_ref, txn)? else {
                 continue;
             };
+            let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row_ref)?;
             if !row_matches(&row.values)? {
                 continue;
             }
-            match db.delete_row_by_id_at_if(
-                txn,
-                &table,
-                row_ref.storage_id,
-                row_ref.row_id,
-                &row_matches,
-            ) {
-                Ok(true) => affected_rows += 1,
-                Ok(false) => {}
-                Err(err) if stmt.ignore && is_ignorable_delete_error(&err) => {
-                    crate::engine::api::push_statement_condition(
-                        crate::error::ConditionLevel::Warning,
-                        &err,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
         }
-        return Ok(Some(QueryResponse::OkAffected { affected_rows }));
-    }
-    let mut candidate_memory = mem_budget::ScopedCharge::tracked();
-    let candidates = candidate_row_refs_for_write(
-        db,
-        txn,
-        &table,
-        stmt.selection.as_ref(),
-        &mut candidate_memory,
-    )?;
-    if stmt.ignore {
-        let rows =
-            db.charged_write_candidates(&table, txn, candidates.clone(), &mut candidate_memory)?;
-        let mut affected_rows = 0u64;
-        for row in rows {
-            let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
-            crate::engine::cancel::check_cancelled()?;
-            let matches = row_matches(&row.values)?;
-            if !matches {
-                continue;
+        match db.delete_row_by_id_at_if(
+            txn,
+            &table,
+            row_ref.storage_id,
+            row_ref.row_id,
+            &row_matches,
+        ) {
+            Ok(true) => affected_rows += 1,
+            Ok(false) => {}
+            Err(err) if stmt.ignore && is_ignorable_delete_error(&err) => {
+                crate::engine::api::push_statement_condition(
+                    crate::error::ConditionLevel::Warning,
+                    &err,
+                );
             }
-            match db.delete_row_by_id_at_if(
-                txn,
-                &table,
-                row.row_ref.storage_id,
-                row.row_ref.row_id,
-                &row_matches,
-            ) {
-                Ok(true) => affected_rows += 1,
-                Ok(false) => {}
-                Err(err) if is_ignorable_delete_error(&err) => {
-                    crate::engine::api::push_statement_condition(
-                        crate::error::ConditionLevel::Warning,
-                        &err,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         }
-        return Ok(Some(QueryResponse::OkAffected { affected_rows }));
     }
-    let affected_rows = db.delete_rows_with_origin(txn, &stmt.table, candidates, |values| {
-        crate::engine::cancel::check_cancelled()?;
-        row_matches(values)
-    })? as u64;
     Ok(Some(QueryResponse::OkAffected { affected_rows }))
 }
 
@@ -2331,13 +2394,30 @@ fn execute_ordered_index_delete(
         snapshot_scn: u64::MAX,
         ..txn
     };
+    let _recheck = DeleteRecheck::begin(db, table, txn);
     let ascending = stmt.order_by.iter().all(|item| item.asc);
-    let mut forward = ascending
-        .then(|| db.range_index_snapshot_cursor(table, index, low.clone(), high.clone(), current))
-        .transpose()?;
-    let mut reverse = (!ascending)
-        .then(|| db.range_index_snapshot_reverse_cursor(table, index, low, high, current))
-        .transpose()?;
+    let forward_cursor = || {
+        ascending
+            .then(|| {
+                db.range_index_snapshot_cursor(table, index, low.clone(), high.clone(), current)
+            })
+            .transpose()
+    };
+    let reverse_cursor = || {
+        (!ascending)
+            .then(|| {
+                db.range_index_snapshot_reverse_cursor(
+                    table,
+                    index,
+                    low.clone(),
+                    high.clone(),
+                    current,
+                )
+            })
+            .transpose()
+    };
+    let mut forward = forward_cursor()?;
+    let mut reverse = reverse_cursor()?;
     let mut affected_rows = 0usize;
     while affected_rows < limit {
         crate::engine::cancel::check_cancelled()?;
@@ -2360,8 +2440,13 @@ fn execute_ordered_index_delete(
             crate::engine::cancel::check_cancelled()?;
             Ok(true)
         })?;
-        // A candidate deleted by another writer does not consume LIMIT.
-        // Refill from the cursor rather than truncating a stale prefix.
+        // A replacement can sort before the cursor's resume position. This
+        // path has no predicates or callbacks to replay, and our own deletes
+        // stay invisible to the refreshed current read.
+        if affected_rows < limit && DeleteRecheck::restart_ordered(db, txn, table) {
+            forward = forward_cursor()?;
+            reverse = reverse_cursor()?;
+        }
     }
     Ok(Some(QueryResponse::OkAffected {
         affected_rows: affected_rows as u64,

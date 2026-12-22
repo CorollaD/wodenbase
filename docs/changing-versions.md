@@ -5,6 +5,10 @@ changing binaries. Incompatible formats require logical transfer into a fresh
 data directory and backup repository, with native replicas recreated using
 the destination build.
 
+The [1.1.4 upgrade checklist](release-notes-1.1.4.md#moving-from-113-to-114)
+covers persisted expression validation and escaped MySQL replication filters.
+The recorded formats match 1.1.3.
+
 The [1.1.3 upgrade checklist](release-notes-1.1.3.md#moving-from-112-to-113)
 covers changes to SQL results and metadata, memory admission and online COPY.
 The recorded persistent formats match 1.1.2.
