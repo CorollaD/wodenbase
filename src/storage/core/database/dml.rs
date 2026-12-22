@@ -2102,7 +2102,8 @@ impl Database {
             self.acquire_table_write_binding(txn.txn_id, &table)?;
             let rows = self.dml_candidate_rows(&table, txn, candidates, &mut retained)?;
             let mut count = 0;
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
@@ -2188,7 +2189,8 @@ impl Database {
                 ..table.indexes.len())
                 .map(|_| Default::default())
                 .collect();
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(
                     &table,
@@ -3314,6 +3316,7 @@ impl Database {
             None,
             apply_updates,
             None,
+            false,
         )
     }
 
@@ -3330,6 +3333,7 @@ impl Database {
         row_id: RowId,
         changed_columns: Option<&[usize]>,
         noop_compare_columns: Option<&[usize]>,
+        typed_assignments: bool,
         apply: F,
     ) -> Result<(bool, Option<crate::storage::DmlRowImages>), QueryError>
     where
@@ -3347,6 +3351,7 @@ impl Database {
                 None,
                 apply,
                 Some(&mut images),
+                typed_assignments,
             )?;
         Ok((changed, images))
     }
@@ -3373,6 +3378,7 @@ impl Database {
                 row_id,
                 changed_columns,
                 noop_compare_columns,
+                false,
                 apply,
             )
         } else {
@@ -3416,6 +3422,7 @@ impl Database {
             Some(affected_index_positions),
             apply_updates,
             None,
+            false,
         )
     }
 
@@ -3791,6 +3798,7 @@ impl Database {
         affected_index_positions: Option<&[usize]>,
         mut apply_updates: F,
         mut images: Option<&mut Option<crate::storage::DmlRowImages>>,
+        typed_assignments: bool,
     ) -> Result<bool, QueryError>
     where
         F: FnMut(&[Value]) -> Result<Vec<Value>, QueryError>,
@@ -3859,7 +3867,15 @@ impl Database {
             }
             let base_values = &current.values;
             let mut new_values = apply_updates(base_values)?;
-            coerce_updated_row(table, &mut new_values, changed_columns)?;
+            // BEFORE triggers receive already-coerced assignments. Preserve
+            // their ordinal-zero ENUM values during the final validation.
+            if typed_assignments {
+                with_enum_field_copy_coercion(|| {
+                    coerce_updated_row(table, &mut new_values, changed_columns)
+                })?;
+            } else {
+                coerce_updated_row(table, &mut new_values, changed_columns)?;
+            }
             materialize_generated_columns(table, &mut new_values, effective_changed_columns)?;
             crate::engine::rls::check_row(
                 self,
@@ -4265,7 +4281,8 @@ impl Database {
             // statements without changing SQL ordering (ORDER/LIMIT uses the
             // point-write path before reaching this batch implementation).
             rows.sort_unstable_by_key(|row| row.row_ref);
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 let _candidate = retained.split(row.values.allocated_bytes());
                 let _rowid_scope = crate::storage::rowid::RowScope::enter(&table, row.row_ref)?;
                 crate::engine::cancel::check_cancelled()?;

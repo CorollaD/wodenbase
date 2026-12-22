@@ -2945,6 +2945,20 @@ pub(crate) fn eval_system_variable(
                 _ => {}
             }
         }
+        // Row and constant expression evaluators do not always receive the
+        // database explicitly. Use the owning statement instead of reading
+        // the registration defaults for storage-backed variables.
+        let active;
+        let db = match db {
+            Some(db) => Some(db),
+            None => {
+                active = session
+                    .expression_database
+                    .upgrade()
+                    .or_else(current_expression_database);
+                active.as_deref()
+            }
+        };
         crate::engine::sysvar::registry().read_sql(name, scope, Some(session), db)
     })
 }
@@ -6875,6 +6889,13 @@ fn eval_function_inner(
                 Some(v) => v.user(),
                 None => "root@localhost".to_string(),
             })))
+        }
+        crate::planner::date_filter::CALENDAR_EXCEPTION => {
+            let value = eval_one(name, args, &mut eval_arg)?;
+            Ok(Value::Int(i64::from(
+                !matches!(value, Value::Null)
+                    && crate::planner::date_filter::calendar_day(&value).is_none(),
+            )))
         }
         "__WB_RLS_GUARD" => {
             expect_arg_count(name, args, 2)?;

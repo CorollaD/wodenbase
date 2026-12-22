@@ -1122,7 +1122,8 @@ where
     } else {
         Vec::new()
     };
-    for row_ref in candidates.rows {
+    for (input_row, row_ref) in candidates.update_rows() {
+        let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(input_row);
         if matched_rows as usize >= candidates.limit.unwrap_or(usize::MAX) {
             break;
         }
@@ -1179,6 +1180,7 @@ where
                 row_ref.row_id,
                 writes,
                 compare,
+                has_triggers,
                 update,
             )
         } else {
@@ -1496,7 +1498,8 @@ pub(super) fn execute_update_borrowed_simple(
     if let Some(candidate_set) = ordered_limited_candidates {
         let mut affected_rows = 0u64;
         let mut matched_rows = 0u64;
-        for row_ref in candidate_set.rows {
+        for (input_row, row_ref) in candidate_set.update_rows() {
+            let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(input_row);
             if matched_rows as usize >= candidate_set.limit.unwrap_or(usize::MAX) {
                 break;
             }
@@ -1683,7 +1686,8 @@ pub(super) fn execute_prepared_range_update(
         crate::engine::perf_events::record_rows_examined(candidates.len() as u64);
         db.with_deferred_zone_map_updates(txn.txn_id, table, &update.changed_columns, || {
             let mut changed = 0u64;
-            for row_id in candidates.rows {
+            for (index, row_id) in candidates.rows.into_iter().enumerate() {
+                let _diagnostic_row = crate::engine::api::DiagnosticInputRow::enter(index + 1);
                 crate::engine::cancel::check_cancelled()?;
                 let row_matched = std::cell::Cell::new(false);
                 let mut predicate = |values: &[Value]| {
@@ -2584,18 +2588,19 @@ pub(super) fn ordered_limited_dml_candidates(
         candidate_row_refs_for_write(db, txn, table, selection, &mut candidate_memory)?;
     if order_by.is_empty() && limit_counts_matches && !retain_refill_candidates {
         if let Some(limit) = limit {
-            let mut matched_refs = Vec::new();
-            let mut refs_memory = candidate_memory.sibling();
+            let mut result = DmlCandidateSet::empty(candidate_memory.sibling(), Some(limit));
+            let mut scanned = 0;
             let mut accept = |row: crate::storage::DmlStoredRow| -> Result<bool, QueryError> {
+                scanned += 1;
                 let _scores = fulltext.enter(row.row_ref);
                 let matches = match selection {
                     Some(expr) => eval_bool(expr, table, &row.values)?,
                     None => true,
                 };
                 if matches {
-                    refs_memory.push_owned(&mut matched_refs, row.row_ref, 0)?;
+                    result.push_scanned(row.row_ref, scanned)?;
                 }
-                Ok(matched_refs.len() >= limit)
+                Ok(result.rows.len() >= limit)
             };
             match &base_candidates {
                 Some(candidates) => {
@@ -2611,11 +2616,7 @@ pub(super) fn ordered_limited_dml_candidates(
                     db.dml_candidate_rows_with_origin_streaming_until(table, txn, &mut accept)?
                 }
             }
-            return Ok(Some(DmlCandidateSet {
-                rows: matched_refs,
-                _memory: refs_memory,
-                limit: Some(limit),
-            }));
+            return Ok(Some(result));
         }
     }
     let mut rows =
@@ -2651,7 +2652,8 @@ pub(super) fn ordered_limited_dml_candidates(
         })
         .collect();
     let mut matched = Vec::new();
-    for row in rows.drain(..) {
+    let mut unordered = DmlCandidateSet::empty(candidate_memory.sibling(), limit);
+    for (index, row) in rows.drain(..).enumerate() {
         let _scores = fulltext.enter(row.row_ref);
         let _rowid_scope = crate::storage::rowid::RowScope::enter(table, row.row_ref)?;
         let matches = match selection {
@@ -2659,6 +2661,16 @@ pub(super) fn ordered_limited_dml_candidates(
             None => true,
         };
         if !matches {
+            continue;
+        }
+        if order_by.is_empty() {
+            unordered.push_scanned(row.row_ref, index + 1)?;
+            if limit_counts_matches
+                && !retain_refill_candidates
+                && unordered.rows.len() == limit.unwrap_or(usize::MAX)
+            {
+                break;
+            }
             continue;
         }
         let mut keys = Vec::with_capacity(order_by.len());
@@ -2673,17 +2685,11 @@ pub(super) fn ordered_limited_dml_candidates(
             row_ref: row.row_ref,
             keys,
         });
-        // LIMIT without ORDER BY is naturally streaming: once UPDATE has
-        // matched K rows no later row can enter its window.
-        if order_by.is_empty()
-            && limit_counts_matches
-            && !retain_refill_candidates
-            && matched.len() == limit.unwrap_or(usize::MAX)
-        {
-            break;
-        }
     }
-    let mut matched_refs = if !order_by.is_empty() && matched.len() > DML_IN_MEMORY_SORT_ROWS {
+    if order_by.is_empty() {
+        return Ok(Some(unordered));
+    }
+    let mut matched_refs = if matched.len() > DML_IN_MEMORY_SORT_ROWS {
         super::select::external_sort::sort_precomputed_dml_refs(
             db.data_dir(),
             matched
@@ -2693,9 +2699,7 @@ pub(super) fn ordered_limited_dml_candidates(
             &fields,
         )?
     } else {
-        if !order_by.is_empty() {
-            matched.sort_by(|left, right| compare_ranked_dml_rows(left, right, &fields));
-        }
+        matched.sort_by(|left, right| compare_ranked_dml_rows(left, right, &fields));
         matched.into_iter().map(|row| row.row_ref).collect()
     };
     if limit_counts_matches && !retain_refill_candidates && fulltext.is_empty() {
@@ -2710,6 +2714,9 @@ pub(super) fn ordered_limited_dml_candidates(
 pub(super) struct DmlCandidateSet {
     pub rows: Vec<crate::storage::DmlRowRef>,
     pub limit: Option<usize>,
+    // Without ORDER BY, diagnostics count scanned rows, including WHERE
+    // misses. Store just the suffix after the first gap in a filtered LIMIT.
+    scan_positions: Vec<usize>,
     _memory: mem_budget::ScopedCharge,
 }
 
@@ -2723,8 +2730,38 @@ impl DmlCandidateSet {
         Ok(Self {
             rows,
             limit,
+            scan_positions: Vec::new(),
             _memory: memory,
         })
+    }
+
+    fn empty(memory: mem_budget::ScopedCharge, limit: Option<usize>) -> Self {
+        Self {
+            rows: Vec::new(),
+            limit,
+            scan_positions: Vec::new(),
+            _memory: memory,
+        }
+    }
+
+    fn push_scanned(
+        &mut self,
+        row: crate::storage::DmlRowRef,
+        position: usize,
+    ) -> Result<(), QueryError> {
+        self._memory.push_owned(&mut self.rows, row, 0)?;
+        if position != self.rows.len() {
+            self._memory
+                .push_owned(&mut self.scan_positions, position, 0)?;
+        }
+        Ok(())
+    }
+
+    fn update_rows(&self) -> impl Iterator<Item = (usize, crate::storage::DmlRowRef)> + '_ {
+        let prefix = self.rows.len() - self.scan_positions.len();
+        (1..=prefix)
+            .chain(self.scan_positions.iter().copied())
+            .zip(self.rows.iter().copied())
     }
 }
 

@@ -1421,6 +1421,9 @@ pub struct Database {
     index_repair_epochs: Arc<IndexRepairEpochs>,
     retained_index_deletes: Arc<AtomicU64>,
     retained_index_purge_frontier: AtomicU64,
+    // Serializes retention transitions and ledger pruning against historical
+    // view selection through snapshot registration. Never held by a cursor.
+    temporal_admission: parking_lot::RwLock<()>,
     undo_purge_serial: parking_lot::Mutex<()>,
     deferred_index_purge_rows: AtomicU64,
     deferred_index_purge_us: AtomicU64,
@@ -5321,6 +5324,7 @@ mod zone_map_page;
 include!("core/heap.rs");
 include!("core/overflow.rs");
 include!("core/btree.rs");
+mod exact_probes;
 include!("core/root_routing.rs");
 include!("core/packed_index_leaf.rs");
 include!("core/vector_page_io.rs");

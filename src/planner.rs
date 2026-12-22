@@ -1,4 +1,5 @@
 mod column_validation;
+pub(crate) mod date_filter;
 mod rrf;
 pub(crate) mod shared_alias;
 use column_validation::{
@@ -6998,6 +6999,13 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         );
     }
 
+    date_filter::prefilter(
+        db,
+        select,
+        &tables,
+        &residual_predicates,
+        &mut base_predicates,
+    );
     for ((table, predicate), reference) in tables
         .iter()
         .zip(base_predicates.iter_mut())

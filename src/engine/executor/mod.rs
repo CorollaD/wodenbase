@@ -3232,6 +3232,9 @@ impl StorageQueryEngine {
         {
             session.expression_registry = Some(Arc::downgrade(&self.registry));
         }
+        if session.expression_database.as_ptr() != Arc::as_ptr(&self.db) {
+            session.expression_database = Arc::downgrade(&self.db);
+        }
     }
 
     fn execute_with_operation(

@@ -672,6 +672,15 @@ impl DiagnosticInputRow {
     pub(crate) fn enter(row: usize) -> Self {
         Self(DIAGNOSTIC_INPUT_ROW.with(|current| current.replace(row)))
     }
+
+    /// Column conversion errors bypass the warning collector in strict mode.
+    #[cold]
+    pub(crate) fn annotate_error(error: QueryError) -> QueryError {
+        match DIAGNOSTIC_INPUT_ROW.with(|current| current.get()) {
+            0 | 1 => error,
+            row => error.with_input_row_number(row),
+        }
+    }
 }
 
 impl Drop for DiagnosticInputRow {
@@ -2943,6 +2952,9 @@ pub struct SessionContext {
     pub x509_issuer: Option<String>,
     pub user_variables: super::user_variables::UserVariables,
     pub(crate) expression_registry: Option<std::sync::Weak<super::SessionRegistry>>,
+    /// Streaming SELECT workers clone the session but do not inherit the
+    /// dispatch thread's database scope. Never keep an engine alive here.
+    pub(crate) expression_database: std::sync::Weak<Database>,
     /// Execution-local PREPARE binding; never replaces the live sysvar.
     pub(crate) prepared_div_precision_increment: Option<u8>,
     pub(crate) prepared_numeric_parameter_types: Option<Arc<PreparedNumericParameters>>,
@@ -3993,6 +4005,7 @@ impl SessionContext {
             x509_issuer: None,
             user_variables: super::user_variables::UserVariables::default(),
             expression_registry: None,
+            expression_database: std::sync::Weak::new(),
             prepared_div_precision_increment: None,
             prepared_numeric_parameter_types: None,
             xml_parameter_binding: 0,
