@@ -282,3 +282,151 @@ fn metadata_naming_internal_dictionary_names_and_identities() {
         vec!["table_id", "foreign_key_name", "ordinal_position"]
     );
 }
+
+#[test]
+fn derived_metadata_matches_mysql_projection_boundaries() {
+    let dir = tempdir();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE dict(id INT PRIMARY KEY, code VARCHAR(16))")
+        .unwrap();
+    engine.execute("INSERT INTO dict VALUES (1,'a')").unwrap();
+    for (sql, label, original, origin) in [
+        (
+            "SELECT d.CODE FROM (SELECT * FROM dict) d ORDER BY d.id",
+            "code",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.code FROM (SELECT CODE FROM dict) d LIMIT 1",
+            "CODE",
+            "CODE",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT b.code FROM dict b) d",
+            "code",
+            "code",
+            "b",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT b.code FROM dict b LIMIT 1) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT code AS Alt FROM dict) d",
+            "Alt",
+            "Alt",
+            "dict",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT UPPER(code) AS Alt FROM dict) d",
+            "Alt",
+            "Alt",
+            "",
+        ),
+        (
+            "SELECT d.code AS C FROM (SELECT CODE FROM dict) d",
+            "C",
+            "CODE",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM dict a JOIN (SELECT * FROM dict) d ON a.id=d.id",
+            "code",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT * FROM dict LIMIT 1) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT DISTINCT code FROM dict) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT MAX(code) AS Alt FROM dict) d",
+            "alt",
+            "Alt",
+            "",
+        ),
+        (
+            "SELECT d.CODE FROM (SELECT code FROM dict GROUP BY code) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        (
+            "SELECT d.code FROM (SELECT * FROM (SELECT CODE FROM dict LIMIT 1) k) d",
+            "CODE",
+            "CODE",
+            "k",
+        ),
+        (
+            "SELECT d.CoDe FROM (SELECT code FROM dict UNION ALL SELECT code FROM dict) d",
+            "CoDe",
+            "code",
+            "",
+        ),
+        (
+            "SELECT d.alt FROM (SELECT code FROM dict) d(Alt)",
+            "Alt",
+            "Alt",
+            "dict",
+        ),
+        (
+            "SELECT /*+ NO_MERGE(d) */ d.CODE FROM (SELECT * FROM dict) d",
+            "CODE",
+            "code",
+            "dict",
+        ),
+        ("SELECT d.alt FROM (SELECT 1 AS Alt) d", "alt", "Alt", ""),
+        (
+            "SELECT d.CODE FROM (SELECT * FROM dict) d WHERE FALSE",
+            "code",
+            "code",
+            "dict",
+        ),
+    ] {
+        let check = |columns: &[Column]| {
+            let col = &columns[0];
+            let source = &col.source;
+            assert_eq!(
+                (
+                    col.name.as_str(),
+                    source.table.as_str(),
+                    source.wire_origin().0,
+                    source.wire_origin().1
+                ),
+                (label, "d", origin, original),
+                "{sql}"
+            );
+        };
+        check(&query(&engine, &mut session, sql).columns);
+        check(
+            &engine
+                .describe_prepared_statement(&mut session, sql)
+                .unwrap(),
+        );
+        let statement = crate::parser::parse_statement(sql).unwrap();
+        let response =
+            QueryEngine::execute_prepared_statement(&engine, &mut session, sql, statement)
+                .unwrap()
+                .unwrap()
+                .materialize()
+                .unwrap();
+        let QueryResponse::ResultSet(result) = response else {
+            panic!("{sql}")
+        };
+        check(&result.columns);
+    }
+}

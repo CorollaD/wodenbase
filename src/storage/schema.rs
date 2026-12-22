@@ -5395,6 +5395,7 @@ impl TableSchema {
             collation_coercibility: Some(2),
             dynamic_parameter: false,
             round_decimal_result: false,
+            derived_origin: None,
             canonical_metadata_name: false,
             wire_type,
             schema: self.database.clone(),

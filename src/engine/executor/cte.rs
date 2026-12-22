@@ -124,10 +124,12 @@ pub(crate) fn lookup_cte(name: &str) -> Option<Arc<CteResult>> {
 /// aliases are local to a query block and must never key a shared spool map.
 /// A NUL prefix keeps these internal names outside the SQL identifier namespace;
 /// the process-wide counter also separates nested materializers and workers.
+pub(crate) const INLINE_DERIVED_PREFIX: &str = "\0wb_inline_derived_";
+
 pub(super) fn next_inline_derived_name() -> String {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("\0wb_inline_derived_{id}")
+    format!("{INLINE_DERIVED_PREFIX}{id}")
 }
 
 /// Update the named entry in the active registry. Used by the recursive CTE
@@ -2568,16 +2570,25 @@ fn materialize_inline_derived_sources<'q>(
         session: &mut SessionContext,
         name: String,
         subquery: crate::parser::SubQuery,
-        columns: Vec<String>,
+        table: Option<&crate::parser::TableRef>,
+        hints: &[crate::parser::QueryHint],
         registry: &SessionRegistry,
     ) -> Result<(), QueryError> {
         let synthetic = CteDef {
             name: name.clone(),
-            columns,
+            columns: table.map(|t| t.column_aliases.clone()).unwrap_or_default(),
             is_recursive: false,
             query: subquery,
         };
-        let result = materialize_non_recursive(db, session, &synthetic, registry, None)?;
+        let mut result = materialize_non_recursive(db, session, &synthetic, registry, None)?;
+        if let Some(table) = table {
+            super::select::publish_derived_columns(
+                table,
+                &synthetic.query,
+                hints,
+                &mut result.columns,
+            )?;
+        }
         set_cte_result(&name, Arc::new(result));
         Ok(())
     }
@@ -2616,12 +2627,15 @@ fn materialize_inline_derived_sources<'q>(
                         .flatten()
                         .map(|hint| super::dispatch::set_window_topk_hint(Some(hint)));
                 let name = next_inline_derived_name();
-                let columns = select
-                    .from
-                    .first()
-                    .map(|table| table.column_aliases.clone())
-                    .unwrap_or_default();
-                materialize_source(db, session, name.clone(), subquery, columns, registry)?;
+                materialize_source(
+                    db,
+                    session,
+                    name.clone(),
+                    subquery,
+                    select.from.first(),
+                    &select.query_hints,
+                    registry,
+                )?;
                 if let Some(table) = select.from.first_mut() {
                     table.name = name;
                     table.alias = Some(alias);
@@ -2645,7 +2659,8 @@ fn materialize_inline_derived_sources<'q>(
                     session,
                     name.clone(),
                     subquery,
-                    join.table.column_aliases.clone(),
+                    Some(&join.table),
+                    &select.query_hints,
                     registry,
                 )?;
                 join.table.name = name;
@@ -8224,6 +8239,7 @@ fn try_inline_cte_into_select(
 ) -> bool {
     let make_inner = || {
         let mut inner = cte_body.clone();
+        inner.inlined_cte = true;
         inner.no_merge = inner.no_merge || no_merge;
         SubQuery::Select(Box::new(inner))
     };

@@ -127,9 +127,18 @@ fn materialize_window_sources(
         let _rollup_topk_guard = derived_hint.map(|hint| {
             crate::engine::executor::select::plan::set_rollup_window_topk_hint(Some(hint))
         });
-        let inner = crate::engine::executor::cte::with_cte_materialization_active(true, || {
-            execute_subquery_response(db, txn, &derived, registry)
-        })?;
+        let mut inner =
+            crate::engine::executor::cte::with_cte_materialization_active(true, || {
+                execute_subquery_response(db, txn, &derived, registry)
+            })?;
+        if let Some(table) = stmt.from.first() {
+            crate::engine::executor::select::rename_derived_response(
+                table,
+                &derived,
+                &stmt.query_hints,
+                &mut inner,
+            )?;
+        }
         let alias = stmt
             .from
             .first()
@@ -152,10 +161,16 @@ fn materialize_window_sources(
     // JOIN-clause derived tables.
     for join in &mut stmt.joins {
         if let Some(derived) = join.derived.take() {
-            let inner =
+            let mut inner =
                 crate::engine::executor::cte::with_cte_materialization_active(true, || {
                     execute_subquery_response(db, txn, &derived, registry)
                 })?;
+            crate::engine::executor::select::rename_derived_response(
+                &join.table,
+                &derived,
+                &stmt.query_hints,
+                &mut inner,
+            )?;
             let alias = join
                 .table
                 .alias

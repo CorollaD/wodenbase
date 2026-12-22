@@ -896,3 +896,110 @@ fn shared_derived_alias_right_join_star_and_nested_cte() {
     assert_eq!(rows_of(run(q)), vec![vec![Value::Int(1), Value::Int(42)]]);
     assert!(rows_of(run(&q.replace("x.v-41", "x.v-40"))).is_empty());
 }
+
+#[test]
+fn derived_join_string_prefix_access_and_explain() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE revisions(id INT PRIMARY KEY, item VARCHAR(16), kind VARCHAR(8), rev INT, KEY by_item(item,kind,rev))").unwrap();
+    let values = (0..2000)
+        .map(|id| format!("({id},'P{}','A',{})", id / 5, id % 5))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!(
+            "INSERT INTO revisions VALUES {values},(2000,'P7','A',NULL),(2001,'P7','B',3)"
+        ))
+        .unwrap();
+    engine.execute("ANALYZE TABLE revisions").unwrap();
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    engine.execute_with_session(&mut session, "PREPARE revisions_ps FROM 'SELECT r.id FROM revisions r JOIN (SELECT MAX(rev) last_rev FROM revisions WHERE item=? AND kind=?) d ON r.rev=d.last_rev WHERE r.item=? AND r.kind=?'").unwrap();
+    for (item, expected) in [
+        ("'P7'", Some(39)),
+        ("'P50'", Some(254)),
+        ("NULL", None),
+        ("'P7'", Some(39)),
+    ] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @item={item},@kind='A'"))
+            .unwrap();
+        status.reset();
+        let rows = rows_of(
+            support::execute_materialized(
+                &engine,
+                &mut session,
+                "EXECUTE revisions_ps USING @item,@kind,@item,@kind",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        );
+        let reads = status.snapshot().value(SessionCounter::HandlerReadRndNext);
+        assert!(reads <= 8, "{reads} sequential reads for prepared {item}");
+    }
+    for hint in ["", "FORCE INDEX(by_item)"] {
+        for (item, expected) in [("P7", Some(38)), ("P50", Some(253)), ("missing", None)] {
+            let sql = format!("SELECT r.id FROM revisions r {hint}, (SELECT MAX(m.rev) last_rev FROM revisions m WHERE m.item='{item}' AND m.kind='A' AND m.rev<=3) d WHERE r.item='{item}' AND r.rev=d.last_rev AND r.kind='A'");
+            status.reset();
+            let rows = rows_of(support::execute_materialized(&engine, &mut session, &sql).unwrap());
+            assert_eq!(
+                rows,
+                expected
+                    .into_iter()
+                    .map(|id| vec![Value::Int(id)])
+                    .collect::<Vec<_>>()
+            );
+            let reads = status.snapshot().value(SessionCounter::HandlerReadRndNext);
+            assert!(reads <= 8, "{reads} sequential reads: {sql}");
+        }
+        for join in [
+            "JOIN (SELECT 1 z) d ON 1=1",
+            "JOIN (SELECT MAX(rev) z FROM revisions WHERE item='P7' AND kind='A') d ON r.rev=d.z",
+        ] {
+            let sql = format!(
+                "SELECT r.id FROM revisions r {hint} {join} WHERE r.item='P7' AND r.kind='A'"
+            );
+            let plan = rows_of(engine.execute(&format!("EXPLAIN {sql}")).unwrap());
+            assert!(
+                plan.iter().any(|row| row[2] == Value::String("r".into())
+                    && row[6] == Value::String("by_item".into())
+                    && row[4] == Value::String("ref".into())),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+    // Join reordering must not reintroduce an index excluded by the user.
+    for (hint, allowed) in [
+        ("IGNORE INDEX(by_item)", false),
+        ("IGNORE INDEX FOR JOIN(by_item)", false),
+        ("USE INDEX(PRIMARY)", false),
+        ("IGNORE INDEX FOR ORDER BY(by_item)", true),
+    ] {
+        let sql = format!("SELECT r.id FROM revisions r {hint} JOIN (SELECT MAX(rev) z FROM revisions WHERE item='P7' AND kind='A') d ON r.rev=d.z WHERE r.item='P7' AND r.kind='A'");
+        let plan = rows_of(engine.execute(&format!("EXPLAIN {sql}")).unwrap());
+        let access = plan
+            .iter()
+            .find(|row| row[2] == Value::String("r".into()))
+            .unwrap();
+        assert_eq!(
+            access[6] == Value::String("by_item".into()),
+            allowed,
+            "{sql}: {plan:?}"
+        );
+        assert_eq!(
+            rows_of(support::execute_materialized(&engine, &mut session, &sql).unwrap()),
+            vec![vec![Value::Int(39)]],
+            "{sql}"
+        );
+    }
+}

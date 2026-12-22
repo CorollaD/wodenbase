@@ -1261,6 +1261,8 @@ mod tests {
             json_table: None,
             derived: None,
             no_merge: false,
+            inlined_cte: false,
+            merged_output: None,
             straight_join: false,
             for_update: false,
             lock_clause: None,

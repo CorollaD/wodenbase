@@ -430,6 +430,7 @@ fn unify_setop_approximate_column_metadata(left: &mut [Column], right: &mut [Col
             column.source.table.clear();
             column.source.org_table.clear();
             column.source.org_name.clear();
+            column.source.derived_origin = None;
             column.source.wire_type = None;
             column.source.length = None;
             column.source.numeric_precision = merged_spec.map(|spec| spec.0);
@@ -497,6 +498,7 @@ pub(crate) fn unify_setop_declared_column_metadata(
             column.source.table.clear();
             column.source.org_table.clear();
             column.source.org_name.clear();
+            column.source.derived_origin = None;
             descriptor.apply_to_source(&mut column.source);
         }
     }
@@ -751,6 +753,7 @@ fn unify_setop_numeric_columns(
                 column.source.table.clear();
                 column.source.org_table.clear();
                 column.source.org_name.clear();
+                column.source.derived_origin = None;
                 column.source.length = None;
                 column.source.numeric_precision = None;
                 column.source.decimals = None;
@@ -3379,9 +3382,11 @@ fn materialize_setop_inline_derived<'q>(
             response,
             db.data_dir().to_path_buf(),
         )?;
-        crate::planner::apply_derived_column_aliases(
+        crate::engine::executor::select::publish_derived_columns(
             table,
-            result.columns.iter_mut().map(|column| &mut column.name),
+            derived,
+            &[],
+            &mut result.columns,
         )?;
         Ok(std::sync::Arc::new(result))
     }

@@ -31911,7 +31911,7 @@ pub(crate) fn metadata_column_name<'a>(
     name: &'a str,
     source: &crate::types::ColumnSource,
 ) -> Option<&'a str> {
-    source.canonical_metadata_name.then_some(name)
+    source.publishes_name().then_some(name)
 }
 
 /// Group binding may wrap a reference without changing its naming policy.
