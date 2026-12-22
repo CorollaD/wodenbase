@@ -20,6 +20,11 @@ synchronization. A durability or compensation failure can quarantine the
 database until restart recovery; applications must handle an unsuccessful
 commit explicitly. See [persistence and recovery](storage-format.md).
 
+Set `WB_DURABILITY` at startup and check the `durability` metric in
+`information_schema.WB_ENGINE_STATUS`. The read-only global variable
+`innodb_flush_log_at_trx_commit` reports the active mode as 1 for `strict`,
+2 for `relaxed` and 0 for `memory`. Attempting to set it returns error 1238.
+
 ## Snapshot Lifecycle and Isolation Levels
 
 | Isolation level | Plain consistent read | Current read/write | Key boundaries |

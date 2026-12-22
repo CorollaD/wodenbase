@@ -436,8 +436,11 @@ can close immediately.
   with `CHANGE WB MASTER TO`. If the existing `WB_ROLE` conflicts with the
   read-only replica role, change it to `auto` or `replica`; the repair does not
   automatically restore the original primary identity.
-- A native replica without a configured source is allowed to start in order to
-  receive administrative SQL, while business writes are still refused.
+- An existing, seeded native replica can start without a source for read-only
+  access and administration. An unseeded replica needs a source before it can
+  accept SQL. After `RESET WB REPLICATION`, remove the startup source if the
+  replica should stay detached. Otherwise startup can install a new base backup.
+  See [native replication administration](native-replication.md#status-and-administration).
 - Environment variables for logical replication are used only to initialize the
   channel the first time. Persisted configuration takes precedence; `RESET
   REPLICA ALL` stores a deletion marker so a restart does not recreate the
