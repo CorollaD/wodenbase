@@ -1178,6 +1178,9 @@ fn materialize_join_source_with_derived(
         // Set only missing metadata so catalog-backed and explicitly supplied
         // protocol sources remain authoritative.
         annotate_derived_column_collations(sub, &mut rs.columns);
+        if table_ref.name == "$nested_join_preserve" {
+            planner::shared_alias::restore_join_leaves(db, sub, &mut rs.columns)?;
+        }
         crate::planner::apply_derived_column_aliases(
             table_ref,
             rs.columns.iter_mut().map(|column| &mut column.name),
@@ -3498,6 +3501,7 @@ pub(super) fn prepare_select_for_planning(
                 .error("FULL JOIN LATERAL requires an independent SELECT on the right"));
         }
     }
+    planner::shared_alias::bind(db, stmt)?;
     planner::resolve_wildcard_order_ordinals(db, stmt)?;
     planner::resolve_join_using_natural(db, stmt)?;
     // GROUP BY alias references must be substituted on the executed
@@ -4023,6 +4027,7 @@ pub(super) fn execute_select(
             crate::engine::session_registry::ProcessState::RemovingDuplicates,
         )
     });
+    let shared_aliases = planner::shared_alias::bind(db, &mut stmt)?;
     // Some physical routes replace the projection with synthetic fields.
     // Retain result precision provenance from the SQL projection at entry.
     let decimal_outputs: smallvec::SmallVec<[usize; 4]> = if stmt
@@ -4046,7 +4051,7 @@ pub(super) fn execute_select(
     let mut response = with_session_registry(registry.clone(), || {
         self::eval::with_subquery_context(db, txn, || execute_select_inner(db, txn, stmt, registry))
     })?;
-    if !decimal_outputs.is_empty() {
+    if !decimal_outputs.is_empty() || !shared_aliases.is_empty() {
         let columns = match &mut response {
             QueryResponse::ResultSet(result) => Some(result.columns.as_mut_slice()),
             QueryResponse::SharedResultSet(result) => Some(Arc::make_mut(&mut result.columns)),
@@ -4054,6 +4059,7 @@ pub(super) fn execute_select(
             _ => None,
         };
         if let Some(columns) = columns {
+            planner::shared_alias::publish(columns, &shared_aliases);
             for index in decimal_outputs {
                 if let Some(column) = columns.get_mut(index) {
                     column.source.round_decimal_result = true;
@@ -5750,6 +5756,17 @@ pub(crate) fn describe_select_columns(
     db: &Database,
     stmt: &Select,
 ) -> Result<Vec<Column>, QueryError> {
+    if planner::shared_alias::has_collision(stmt) {
+        let mut bound = stmt.clone();
+        let aliases = planner::shared_alias::bind(db, &mut bound)?;
+        let mut columns = describe_distinct_sources(db, &bound)?;
+        planner::shared_alias::publish(&mut columns, &aliases);
+        return Ok(columns);
+    }
+    describe_distinct_sources(db, stmt)
+}
+
+fn describe_distinct_sources(db: &Database, stmt: &Select) -> Result<Vec<Column>, QueryError> {
     // USING/NATURAL publish merged columns. Bind that projection before any
     // metadata-only shortcut concatenates the independent source fields.
     if planner::select_has_join_using_natural(stmt) {
@@ -6046,7 +6063,10 @@ fn describe_nested_join_columns(db: &Database, stmt: &Select) -> Result<Vec<Colu
                 },
             )?
         };
-        if derived.is_some() {
+        if let Some(sub) = derived {
+            if table.name == "$nested_join_preserve" {
+                planner::shared_alias::restore_join_leaves(db, sub, &mut columns)?;
+            }
             planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
         }
         let bare_table = table.name.rsplit('.').next().unwrap_or(&table.name);

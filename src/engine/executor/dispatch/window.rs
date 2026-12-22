@@ -1206,6 +1206,7 @@ pub(in crate::engine::executor) fn execute_windowed_select(
                     .error("cannot establish row provenance for locking window query")
             });
     }
+    let shared_aliases = crate::planner::shared_alias::bind(db, &mut stmt)?;
     let mut ctes = materialize_window_sources(db, txn, &mut stmt, registry)?;
     // A FROM-less window query still has one logical input row in MySQL.
     // Feed that row through the same CTE-scan/window pipeline as every other
@@ -1259,13 +1260,24 @@ pub(in crate::engine::executor) fn execute_windowed_select(
             final_options,
         )
     };
-    crate::engine::executor::select::with_session_registry(registry.clone(), || {
-        if ctes.is_empty() {
-            run()
-        } else {
-            crate::engine::executor::cte::with_cte_registry_extended(ctes, run)
-        }
-    })
+    let mut response =
+        crate::engine::executor::select::with_session_registry(registry.clone(), || {
+            if ctes.is_empty() {
+                run()
+            } else {
+                crate::engine::executor::cte::with_cte_registry_extended(ctes, run)
+            }
+        })?;
+    if !shared_aliases.is_empty() {
+        let columns = match &mut response {
+            QueryResponse::ResultSet(r) => r.columns.as_mut_slice(),
+            QueryResponse::SharedResultSet(r) => Arc::make_mut(&mut r.columns),
+            QueryResponse::StreamingResultSet(r) => r.columns.as_mut_slice(),
+            _ => return Ok(response),
+        };
+        crate::planner::shared_alias::publish(columns, &shared_aliases);
+    }
+    Ok(response)
 }
 
 pub(in crate::engine::executor) fn execute_windowed_select_for_analyze(
