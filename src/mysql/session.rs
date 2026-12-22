@@ -4721,10 +4721,11 @@ where
                     }),
             };
             if let Ok((parsed, execution_class, params)) = parsed_and_class {
+                let lock_safe = read_avoids_txn_admission(&self.context, parsed.as_ref());
                 if execution_class
                     == Some(crate::engine::cache::SelectExecutionClass::ReadOnlyNonBlocking)
-                    && statement_is_lock_safe_read(parsed.as_ref())
-                    && context_allows_inline_lock_safe_read(&self.context)
+                    && lock_safe
+                    && workload_allows_inline(&self.context)
                     && !self
                         .engine
                         .read_requires_worker(&self.context, parsed.as_ref())
@@ -4841,8 +4842,7 @@ where
                 // acquire row locks (FOR UPDATE / FOR SHARE). Gate it before
                 // it consumes a blocking-pool worker, just like a prepared
                 // locking read.
-                needs_txn_admission = !statement_is_lock_safe_read(parsed.as_ref())
-                    || !context_allows_inline_lock_safe_read(&self.context);
+                needs_txn_admission = !lock_safe;
                 parsed_for_blocking = Some((parsed, params));
             }
         }
@@ -9641,12 +9641,13 @@ where
         // catalog read permit through it would deadlock its write admission;
         // planning and ANALYZE also belong on a blocking worker.
         let ai = crate::engine::ai::sql::statement_has_ai(statement.as_ref());
+        let lock_safe = read_avoids_txn_admission(&self.context, statement.as_ref());
         if !http
             && !ai
             && !matches!(statement.as_ref(), Statement::Explain { .. })
-            && statement_is_lock_safe_read(statement.as_ref())
+            && lock_safe
             && !statement_has_computed_ordering(statement.as_ref())
-            && context_allows_inline_lock_safe_read(&self.context)
+            && workload_allows_inline(&self.context)
             && !self
                 .engine
                 .read_requires_worker(&self.context, statement.as_ref())
@@ -9696,12 +9697,7 @@ where
         // gate. Match the text HTTP route; retain any already-owned permit.
         // Transaction control can finish an already-open transaction. Never
         // queue its completion behind admission for new lock-taking statements.
-        if !http
-            && !graph_read
-            && !is_transaction_control(statement.as_ref())
-            && (!statement_is_lock_safe_read(statement.as_ref())
-                || !context_allows_inline_lock_safe_read(&self.context))
-        {
+        if !http && !graph_read && !is_transaction_control(statement.as_ref()) && !lock_safe {
             self.acquire_txn_admission().await;
         }
         let _http_session = if http {
@@ -13056,12 +13052,13 @@ pub(crate) fn statement_is_lock_safe_read<'q>(
     }
 }
 
-fn context_allows_inline_lock_safe_read(context: &SessionContext) -> bool {
-    if !workload_allows_inline(context) {
-        return false;
-    }
-    context.effective_isolation() != crate::storage::IsolationLevel::Serializable
-        || (context.autocommit && !context.explicit_txn && context.current_txn.is_none())
+// Priority decides whether a read must run on a worker. It cannot turn a
+// nonlocking read into a writer. In particular, diagnostics may be needed
+// to resolve contention when all transaction permits are held by writers.
+fn read_avoids_txn_admission(context: &SessionContext, statement: &Statement) -> bool {
+    (context.effective_isolation() != crate::storage::IsolationLevel::Serializable
+        || (context.autocommit && !context.explicit_txn && context.current_txn.is_none()))
+        && statement_is_lock_safe_read(statement)
 }
 
 pub(crate) fn statement_contains_blocking_function<'q>(
@@ -16130,6 +16127,98 @@ mod tests {
             &mut encoded,
         );
         assert_eq!(encoded, b"\x06000042");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_reads_leave_transaction_admission_for_writers() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = Arc::new(crate::engine::StorageQueryEngine::open(dir.path()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mut session = Session::try_new(
+            1,
+            peer,
+            stream,
+            None,
+            engine,
+            Arc::new(SessionRegistry::new()),
+        )
+        .unwrap();
+        session.authenticated = true;
+        session.context.current_database = "test".into();
+        session.context.isolation = crate::storage::IsolationLevel::ReadCommitted;
+        let sql = "SELECT REQUESTING_THREAD_ID FROM performance_schema.data_lock_waits WHERE BLOCKING_THREAD_ID=1";
+
+        // Exercise both dispatchers before the command loop releases idle
+        // permits. A lock observer must work even when every writer slot is busy.
+        session.handle_single_query(sql.into()).await.unwrap();
+        let first = crate::mysql::packet::read_packet(&mut client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.payload[0], 1, "expected one result column");
+        assert!(
+            session.txn_admission.is_none(),
+            "text read took a writer slot"
+        );
+        let parsed = Arc::new(parse_statement(sql).unwrap());
+        session
+            .admit_workload(sql, Some(parsed.clone()), &[], None)
+            .await
+            .unwrap();
+        assert!(
+            !workload_allows_inline(&session.context),
+            "exercise worker dispatch"
+        );
+        let response = session
+            .execute_prepared_statement_blocking(
+                Arc::from(sql),
+                parsed,
+                Vec::new(),
+                None,
+                crate::engine::perf_events::prepared_statement_texts(sql),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .materialize()
+            .unwrap();
+        assert!(matches!(response, QueryResponse::ResultSet(_)));
+        assert!(
+            session.txn_admission.is_none(),
+            "prepared read took a writer slot"
+        );
+    }
+
+    #[test]
+    fn transaction_admission_preserves_locking_and_serializable_reads() {
+        use crate::storage::IsolationLevel;
+        let mut context = SessionContext::default();
+        context.isolation = IsolationLevel::ReadCommitted;
+        let select = parse_statement("SELECT id FROM t").unwrap();
+        assert!(read_avoids_txn_admission(&context, &select));
+        for sql in [
+            "SELECT id FROM t FOR UPDATE",
+            "SELECT id FROM t FOR SHARE",
+            "UPDATE t SET id=1",
+            "SELECT GET_LOCK('lock',1)",
+        ] {
+            assert!(
+                !read_avoids_txn_admission(&context, &parse_statement(sql).unwrap()),
+                "{sql}"
+            );
+        }
+        context.isolation = IsolationLevel::Serializable;
+        assert!(read_avoids_txn_admission(&context, &select));
+        context.autocommit = false;
+        assert!(!read_avoids_txn_admission(&context, &select));
+        context.autocommit = true;
+        context.explicit_txn = true;
+        assert!(!read_avoids_txn_admission(&context, &select));
     }
 
     #[tokio::test]
