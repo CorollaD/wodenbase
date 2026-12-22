@@ -3,6 +3,7 @@ mod ai;
 mod audit_five_resolution;
 mod audit_fixes_1127;
 mod audit_repair_20261209;
+mod audit_replication;
 mod audit_reports_20261207;
 mod auth_management;
 mod availability;

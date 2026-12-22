@@ -1551,14 +1551,20 @@ impl Database {
                                 .tables
                                 .retain(|_, existing| existing.id != *object_id);
                             if let Some(table) = table {
-                                // Promotion allocates from the live catalog. Physical
-                                // partition IDs share the same namespace as table IDs.
-                                let max_id = table
-                                    .storage_ids()
-                                    .into_iter()
-                                    .chain(std::iter::once(table.id))
-                                    .max()
-                                    .unwrap_or(table.id);
+                                // Even a metadata-only ALTER can invalidate a cached write
+                                // binding after promotion. Fence the logical table and its
+                                // physical leaves before publishing the new definition.
+                                self.table_locks_sharded
+                                    .set_schema_floor(table.id, table.schema_version);
+                                let mut max_id = table.id;
+                                if let Some(partitioning) = &table.partitioning {
+                                    for id in partitioning.storage_ids() {
+                                        self.table_locks_sharded
+                                            .set_schema_floor(id, table.schema_version);
+                                        max_id = max_id.max(id);
+                                    }
+                                }
+                                // Promotion allocates from the same namespace for tables and leaves.
                                 catalog.next_table_id =
                                     catalog.next_table_id.max(max_id.saturating_add(1));
                                 for column in &table.columns {
@@ -1574,16 +1580,6 @@ impl Database {
                                 if table.row_generation_txn_id == txn_id {
                                     self.primary_definition_highwater
                                         .fetch_max(commit_scn, Ordering::Release);
-                                }
-                                if table.primary_definition_scn != 0
-                                    || table.row_generation_txn_id == txn_id
-                                {
-                                    self.table_locks_sharded
-                                        .set_schema_floor(table.id, table.schema_version);
-                                    for id in table.storage_ids() {
-                                        self.table_locks_sharded
-                                            .set_schema_floor(id, table.schema_version);
-                                    }
                                 }
                                 catalog.tables.insert(table.qualified_name(), table.clone());
                             }

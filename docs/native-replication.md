@@ -22,6 +22,12 @@ reservation, row/table locks, and prepared metadata locks. Rollback retains
 these protections until its EndTxn compensation boundary, so subsequent DDL
 can proceed without restarting or reseeding the replica.
 
+When a replica applies a table definition, it also updates the minimum schema
+version accepted for writes to the table and its partitions. After promotion,
+a write using an older definition fails with error 1412 (table definition
+changed), even if the ALTER changed only metadata or constraints. Retry the
+transaction using the current definition.
+
 ## Local two-node rehearsal
 
 Use a disposable directory tree and two terminals. The SQL ports are 14837/14838;
