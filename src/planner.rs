@@ -1,5 +1,6 @@
 mod column_validation;
 mod rrf;
+pub(crate) mod shared_alias;
 use column_validation::{
     validate_expr_columns, validate_window_frame_columns, validate_window_operand_aliases,
     validate_window_output_aliases,

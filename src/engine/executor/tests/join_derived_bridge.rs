@@ -662,3 +662,237 @@ fn limited_left_join_respects_null_safe_equality_and_typed_filters() {
         .all(|r| r[0].to_display_string() == "y" && r[1].to_display_string() == "2024"));
     assert_eq!(run(&q.replace("<=>", "=")).len(), 1);
 }
+
+#[test]
+fn shared_derived_alias_binds_columns_before_join_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut s, sql);
+    for q in [
+        "CREATE TABLE items (id INT, score INT)",
+        "CREATE TABLE weights (k INT, factor INT)",
+        "INSERT INTO items VALUES (1,40),(2,30),(3,20)",
+        "INSERT INTO weights VALUES (1,5),(2,6),(2,7)",
+    ] {
+        run(q).unwrap();
+    }
+    let q = "SELECT x.id,x.factor FROM items x LEFT JOIN
+        (SELECT * FROM weights) x ON x.id=x.k
+        WHERE x.score>=20 ORDER BY x.score DESC,x.factor LIMIT 10";
+    let expected = vec![
+        vec![Value::Int(1), Value::Int(5)],
+        vec![Value::Int(2), Value::Int(6)],
+        vec![Value::Int(2), Value::Int(7)],
+        vec![Value::Int(3), Value::Null],
+    ];
+    assert_eq!(rows_of(run(q).unwrap()), expected);
+    run(&format!("EXPLAIN ANALYZE {q}")).unwrap();
+    run(&format!("PREPARE p FROM '{}'", q.replace(">=20", ">=?"))).unwrap();
+    run("SET @v=20").unwrap();
+    assert_eq!(rows_of(run("EXECUTE p USING @v").unwrap()), expected);
+    run("SET @v=40").unwrap();
+    assert_eq!(rows_of(run("EXECUTE p USING @v").unwrap()), expected[..1]);
+    let reverse = "SELECT x.id,x.factor FROM (SELECT k,factor FROM weights) x
+        JOIN items x ON x.k=x.id ORDER BY x.id,x.factor";
+    assert_eq!(rows_of(run(reverse).unwrap()), expected[..3]);
+    for (sql, code) in [
+        (
+            "SELECT x.id FROM items x, (SELECT k AS id FROM weights) x",
+            1052,
+        ),
+        (
+            "SELECT id FROM items x, (SELECT k AS id FROM weights) x",
+            1052,
+        ),
+        (
+            "SELECT 1 FROM items x, (SELECT k AS id FROM weights) x WHERE x.id=1",
+            1052,
+        ),
+        (
+            "SELECT 1 FROM items x JOIN (SELECT k AS id FROM weights) x ON x.id=1",
+            1052,
+        ),
+        (
+            "SELECT x.no_such FROM items x, (SELECT k FROM weights) x",
+            1054,
+        ),
+        ("SELECT 1 FROM items x, weights x", 1066),
+        ("SELECT 1 FROM (SELECT 1 a) x, (SELECT 2 b) x", 1066),
+    ] {
+        assert_eq!(run(sql).unwrap_err().code(), code, "{sql}");
+    }
+}
+
+#[test]
+fn shared_derived_alias_preserves_source_order_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut s, sql);
+    for sql in [
+        "CREATE TABLE left_keys (k INT)",
+        "CREATE TABLE local_keys (k INT)",
+        "INSERT INTO local_keys VALUES (1),(2)",
+        "CREATE TABLE right_keys (v INT)",
+        "INSERT INTO left_keys VALUES (1),(2)",
+        "INSERT INTO right_keys VALUES (1),(2)",
+    ] {
+        run(sql).unwrap();
+    }
+
+    for sql in [
+        "SELECT x.* FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v ORDER BY x.k",
+        "SELECT * FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT * FROM right_keys) x(v) ON x.k=x.v ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT 1 v UNION ALL SELECT 2) x ON x.k=x.v ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v GROUP BY x.k,x.v HAVING x.v>0 ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v WHERE EXISTS(SELECT 1 FROM local_keys x WHERE x.k=x.v) ORDER BY x.k",
+        "WITH d AS (SELECT v FROM right_keys) SELECT x.k,x.v FROM left_keys x JOIN d x ON x.k=x.v ORDER BY x.k",
+    ] {
+        let result=run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(rows_of(result),vec![vec![Value::Int(1),Value::Int(1)],vec![Value::Int(2),Value::Int(2)]],"{sql}");
+    }
+
+    // A later table with a second k cannot make the earlier ON ambiguous.
+    let q = "SELECT x.v FROM left_keys x JOIN right_keys y ON x.k=y.v
+        JOIN (SELECT 3 k, 9 v) x ON y.v=2";
+    assert_eq!(rows_of(run(q).unwrap()), vec![vec![Value::Int(9)]]);
+    // Joining on a key does not collapse qualified stars on a LEFT JOIN.
+    let q = "SELECT x.* FROM left_keys x LEFT JOIN (SELECT 1 k,9 v) x USING(k) ORDER BY 1";
+    assert_eq!(
+        rows_of(run(q).unwrap()),
+        vec![
+            vec![Value::Int(1), Value::Int(1), Value::Int(9)],
+            vec![Value::Int(2), Value::Null, Value::Null]
+        ]
+    );
+    let q = "SELECT x.k,x.v,__wb_derived_1.v FROM left_keys x
+        JOIN (SELECT 7 v) x ON x.k=2 JOIN right_keys __wb_derived_1 ON __wb_derived_1.v=1";
+    assert_eq!(
+        rows_of(run(q).unwrap()),
+        vec![vec![Value::Int(2), Value::Int(7), Value::Int(1)]]
+    );
+    for (sql, code) in [
+        (
+            "SELECT x.k FROM left_keys x, (SELECT 1 v) x WHERE __wb_derived_1.v=1",
+            1054,
+        ),
+        (
+            "WITH d AS (SELECT 1 k) SELECT 1 FROM d x,(SELECT 2 v) x",
+            1066,
+        ),
+        (
+            "SELECT x.k FROM left_keys x, (SELECT 1 v) x, right_keys x",
+            1066,
+        ),
+        (
+            "SELECT x.k FROM left_keys x, (SELECT 1 v) x, (SELECT 2 a) x",
+            1066,
+        ),
+    ] {
+        assert_eq!(run(sql).unwrap_err().code(), code, "{sql}");
+    }
+}
+
+#[test]
+fn shared_derived_alias_nested_groups_and_result_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        support::execute_materialized(&engine, &mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    for q in [
+        "CREATE TABLE left_keys (k INT)",
+        "CREATE TABLE right_keys (v INT)",
+        "INSERT INTO left_keys VALUES (1),(2)",
+        "INSERT INTO right_keys VALUES (1),(2)",
+    ] {
+        run(q);
+    }
+    for q in [
+        "SELECT x.k,x.v FROM left_keys x LEFT JOIN ((SELECT 42 v) x JOIN right_keys y ON y.v=1) ON x.v>10 ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x LEFT JOIN (SELECT 42 v) x ON x.k>=1 ORDER BY x.k",
+        "SELECT x.k,(SELECT x.v) AS vv FROM left_keys x JOIN (SELECT 42 v) x ON x.k>=1 ORDER BY x.k",
+    ] {
+        let QueryResponse::ResultSet(result)=run(q) else {panic!("{q}")};
+        assert_eq!(result.rows,vec![vec![Value::Int(1),Value::Int(42)],vec![Value::Int(2),Value::Int(42)]],"{q}");
+        assert!(result.columns.iter().all(|c| c.source.table=="x"),"{q}: {:?}",result.columns);
+    }
+    let q="SELECT x.k,x.v,ROW_NUMBER() OVER (ORDER BY x.v) AS n FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v ORDER BY x.k";
+    let QueryResponse::ResultSet(result) = run(q) else {
+        panic!("{q}")
+    };
+    assert_eq!(result.columns[1].source.table, "x");
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(result.rows[1][2].to_display_string(), "2");
+    let q = "SELECT x.k,k,x.* FROM left_keys x LEFT JOIN (SELECT 1 k,42 v) x USING(k) ORDER BY 2";
+    assert_eq!(
+        rows_of(run(q)),
+        vec![
+            vec![
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(42)
+            ],
+            vec![
+                Value::Null,
+                Value::Int(2),
+                Value::Int(2),
+                Value::Null,
+                Value::Null
+            ]
+        ]
+    );
+}
+
+#[test]
+fn shared_derived_alias_right_join_star_and_nested_cte() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        support::execute_materialized(&engine, &mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    run("CREATE TABLE samples(k INT)");
+    run("INSERT INTO samples VALUES (1),(2)");
+
+    let q = "SELECT x.k,k,x.* FROM samples x RIGHT JOIN (SELECT 3 k,2 v) x USING(k)";
+    let QueryResponse::ResultSet(result) = run(q) else {
+        panic!("{q}")
+    };
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            Value::Null,
+            Value::Int(3),
+            Value::Int(3),
+            Value::Int(2),
+            Value::Null
+        ]]
+    );
+    assert!(
+        result.columns.iter().all(|c| c.source.table == "x"),
+        "{:?}",
+        result.columns
+    );
+    // Bare and qualified wildcards have different ordering on RIGHT JOIN.
+    for (wildcard, expected) in [
+        ("*", vec![Value::Null, Value::Int(3)]),
+        ("x.*", vec![Value::Int(3), Value::Null]),
+    ] {
+        let q = format!("SELECT {wildcard} FROM samples x RIGHT JOIN (SELECT 3 v) x ON x.k=x.v");
+        assert_eq!(rows_of(run(&q)), vec![expected]);
+    }
+
+    let q = "SELECT x.k,x.v FROM samples x JOIN (SELECT 42 v) x ON x.k=1
+             WHERE EXISTS(WITH matching AS (SELECT 1 k)
+                 SELECT 1 FROM matching WHERE matching.k=x.v-41)";
+    assert_eq!(rows_of(run(q)), vec![vec![Value::Int(1), Value::Int(42)]]);
+    assert!(rows_of(run(&q.replace("x.v-41", "x.v-40"))).is_empty());
+}
