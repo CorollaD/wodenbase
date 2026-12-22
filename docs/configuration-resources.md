@@ -835,7 +835,14 @@ transactions serialize instead of making the sole worker wait on another
 transaction's row locks. Connections waiting for admission suspend asynchronously
 on Tokio and hold no locks yet, so they occupy no blocking worker. Setting a
 positive integer overrides the requested value but remains subject to the safety
-caps above; `0` disables it only as a diagnostic escape switch.
+caps above. Setting `0` disables it only as a diagnostic escape switch.
+
+A nonlocking read can run on a blocking worker without taking a transaction
+permit. This lets monitoring queries observe lock waits even when all transaction
+permits are in use. Workload priority and its execution limits still apply.
+Locking reads and reads inside a SERIALIZABLE transaction retain transaction
+admission.
+
 ### Cost-based workload priority
 
 Cost-based workload priority is enabled by default. It classifies statements
