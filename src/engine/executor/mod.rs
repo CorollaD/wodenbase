@@ -4101,6 +4101,94 @@ impl StorageQueryEngine {
     }
 }
 
+/// Keep metadata work on the reactor bounded. Only a single ordinary
+/// relation, explicit field projections and scalar predicates qualify.
+/// Views, table functions and expression metadata use full preparation.
+pub(crate) fn direct_prepare_select_bytes(statement: &Statement) -> Option<usize> {
+    let Statement::Select(select) = statement else {
+        return None;
+    };
+    let [source] = select.from.as_slice() else {
+        return None;
+    };
+    if select.table.as_deref() != Some(source.name.as_str())
+        || source.has_table_function()
+        || source.system_time.is_some()
+        || source.sample.is_some()
+        || !source.partitions.is_empty()
+        || select.derived.is_some()
+        || select.values.is_some()
+        || select.json_table.is_some()
+        || !select.joins.is_empty()
+        || !select.query_hints.is_empty()
+        || !select.hint_warnings.is_empty()
+        || select.for_update
+        || select.lock_clause.is_some()
+        || !select.named_windows.is_empty()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.grouping_sets.is_empty()
+        || select.projection.len() > 128
+        || !select.projection.iter().all(|item| {
+            matches!(
+                item,
+                SelectItem::Expr {
+                    expr: Expr::Identifier(_) | Expr::CompoundIdentifier(_),
+                    ..
+                }
+            )
+        })
+    {
+        return None;
+    }
+    struct Plain {
+        valid: bool,
+        nodes: usize,
+    }
+    impl crate::parser::visit::AstVisitor for Plain {
+        fn enter_expr(&mut self, expr: &Expr) {
+            self.nodes += 1;
+            self.valid &= matches!(
+                expr,
+                Expr::Identifier(_)
+                    | Expr::CompoundIdentifier(_)
+                    | Expr::Placeholder(_)
+                    | Expr::Literal(_)
+                    | Expr::InList { .. }
+                    | Expr::IsNull(_)
+                    | Expr::IsNotNull(_)
+                    | Expr::Between { .. }
+                    | Expr::Binary {
+                        op: BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::NullSafeEq
+                            | BinaryOp::Lt
+                            | BinaryOp::LtEq
+                            | BinaryOp::Gt
+                            | BinaryOp::GtEq
+                            | BinaryOp::And
+                            | BinaryOp::Or,
+                        ..
+                    }
+            );
+        }
+        fn continue_expr_walk(&self) -> bool {
+            self.valid
+        }
+    }
+    let mut plain = Plain {
+        valid: true,
+        nodes: 0,
+    };
+    crate::parser::visit::visit_select(&mut plain, select);
+    (plain.valid && plain.nodes <= 256).then_some(
+        std::mem::size_of::<Statement>()
+            + plain.nodes * std::mem::size_of::<Expr>()
+            + select.projection.capacity() * std::mem::size_of::<SelectItem>()
+            + select.order_by.capacity() * std::mem::size_of::<OrderBy>(),
+    )
+}
+
 impl QueryEngine for StorageQueryEngine {
     fn try_prepare_execution(
         &self,
@@ -4528,6 +4616,72 @@ impl QueryEngine for StorageQueryEngine {
             self.db.record_select_parse_cache_hit();
             let qualified = self.prepare_statement_template(session, sql, parsed)?;
             Ok((Arc::new(qualified), Vec::new()))
+        })())
+    }
+
+    fn try_prepare_direct_select(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+        param_count: usize,
+        previous: Option<&crate::engine::api::PreparedSelectMemo>,
+    ) -> Option<Result<crate::engine::api::PreparedSelectBinding, QueryError>> {
+        if sql.len() > 4096
+            || param_count > 128
+            || !select_keyword_prefix(sql)
+            || !self.plan_cache_enabled
+            || !session.temp_tables.is_empty()
+            || previous.is_some_and(|memo| {
+                memo.authorization_account != session.authenticated_as
+                    || !compiled_select::memo_is_current(
+                        &self.db,
+                        memo,
+                        self.plan_cache.current_epoch(),
+                        session,
+                    )
+            })
+        {
+            return None;
+        }
+        let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
+        let source = self
+            .statement_cache
+            .get(&crate::engine::cache::ParsedStatementKey::new(sql, bits))?;
+        direct_prepare_select_bytes(&source)?;
+        let Statement::Select(select) = source.as_ref() else {
+            return None;
+        };
+        let key = qualification::qualify_table_name(session, select.table.as_deref()?);
+        if select::is_system_table_query(&key) || self.db.table(&key).ok()?.columns.len() > 256 {
+            return None;
+        }
+        Some((|| {
+            session.check_cancelled()?;
+            let _reclaim = mem_budget::ReclaimDatabaseScope::enter(&self.db);
+            let _cancel = crate::engine::cancel::install_session_cancel_context(session);
+            crate::engine::cancel::set_process_base_state(
+                crate::engine::session_registry::ProcessState::Preparing,
+            );
+            self.db.record_select_parse_cache_hit();
+            let mut parsed = (*source).clone();
+            let mut count = 0;
+            crate::parser::number_statement_placeholders(&mut parsed, &mut count);
+            if count != param_count {
+                return Err(crate::mysql::errors::error(
+                    crate::mysql::errors::ER_WRONG_ARGUMENTS,
+                    format!("placeholder count mismatch: parsed {count}, expected {param_count}"),
+                ));
+            }
+            let qualified = self.prepare_statement_template(session, sql, parsed)?;
+            // Authorize exactly as full DESCRIBE does. This shape has no
+            // views or routines, so the qualified tree can be bound once.
+            authorize_statement(&self.db, session, &source)?;
+            let (columns, numeric) = self.describe_bound_statement(session, &qualified)?;
+            Ok(crate::engine::api::PreparedSelectBinding {
+                parsed: Arc::new(qualified),
+                columns,
+                numeric,
+            })
         })())
     }
 
@@ -7338,11 +7492,26 @@ impl StorageQueryEngine {
             dispatch::expand_views(&self.db, session, &mut statement, 0)
         })?;
         routines::resolve_stored_functions(&self.db, session, &mut statement, &self.registry)?;
+        self.describe_bound_statement(session, &statement)
+            .map(|(columns, _)| columns)
+    }
+
+    fn describe_bound_statement(
+        &self,
+        session: &mut SessionContext,
+        statement: &Statement,
+    ) -> Result<
+        (
+            Vec<Column>,
+            Option<crate::engine::api::PreparedNumericContext>,
+        ),
+        QueryError,
+    > {
         // DESCRIBE/PREPARE is a binding operation and must observe the same
         // type-affecting session state as EXECUTE. Previously this path ran
         // outside both TLS scopes, so GROUP_CONCAT always advertised the
         // default 1024 cap and div/collation inference could use defaults.
-        let numeric = prepared_numeric::bind(&self.db, session, &statement)?;
+        let numeric = prepared_numeric::bind(&self.db, session, statement)?;
         let saved_precision = session.prepared_div_precision_increment;
         let saved_types = session.prepared_numeric_parameter_types.take();
         session.prepared_div_precision_increment =
@@ -7355,13 +7524,13 @@ impl StorageQueryEngine {
             group_concat_max_len,
             || {
                 crate::engine::expr::with_session_expr_info(session, || {
-                    describe_statement_columns(&self.db, session, &statement)
+                    describe_statement_columns(&self.db, session, statement)
                 })
             },
         );
         session.prepared_div_precision_increment = saved_precision;
         session.prepared_numeric_parameter_types = saved_types;
-        columns
+        columns.map(|columns| (columns, numeric))
     }
 
     fn execute_with_log_metadata(

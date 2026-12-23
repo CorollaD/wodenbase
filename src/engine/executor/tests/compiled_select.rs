@@ -2765,3 +2765,92 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
         }
     }
 }
+
+#[test]
+fn reprepare_select_guards_catalog_temporary_tables_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE rprep (id INT PRIMARY KEY, tag VARCHAR(16))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO rprep VALUES (1,'x'),(2,'y')")
+        .unwrap();
+    let sql = "SELECT id AS k,tag FROM rprep WHERE tag=? ORDER BY id LIMIT ?";
+    let parsed = engine.prepare_cached(&mut session, sql, 2).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let values = [Value::String("x".into()), Value::UInt(1)];
+    let result = compiled(&engine, &mut session, &mut state, &parsed, sql, &values)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows_of(result).len(), 1);
+    let PreparedSelectMemoState::Ready(memo) = state else {
+        panic!("expected memo")
+    };
+    let expected = engine
+        .describe_prepared_statement(&mut session, sql)
+        .unwrap();
+    let fresh = engine
+        .try_prepare_direct_select(&mut session, sql, 2, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.parsed, parsed);
+    assert_eq!(fresh.columns, expected);
+    let bad = engine
+        .try_prepare_direct_select(&mut session, sql, 1, None)
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(
+        bad,
+        engine.prepare_cached(&mut session, sql, 1).unwrap_err()
+    );
+    let reopen = |session: &mut SessionContext| {
+        engine.try_prepare_direct_select(session, sql, 2, Some(&memo))
+    };
+    assert_eq!(reopen(&mut session).unwrap().unwrap().columns, expected);
+    let limit = session.sysvars.sql_select_limit;
+    session.sysvars.sql_select_limit = 3;
+    assert!(reopen(&mut session).is_none());
+    session.sysvars.sql_select_limit = limit;
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE TEMPORARY TABLE rprep(id INT, tag INT)",
+        )
+        .unwrap();
+    assert!(reopen(&mut session).is_none());
+    engine
+        .execute_with_session(&mut session, "DROP TEMPORARY TABLE rprep")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE rprep ADD COLUMN other INT")
+        .unwrap();
+    assert!(reopen(&mut session).is_none());
+}
+
+#[test]
+fn reprepare_select_declines_dynamic_or_unbounded_metadata() {
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT ? FROM t",
+        "SELECT f(id) FROM t",
+        "SELECT id FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT id FROM t FOR UPDATE",
+        "SELECT id FROM t JOIN u ON t.k=u.k",
+        "SELECT id FROM t WHERE tag=@@sql_mode",
+        "SELECT id FROM t WHERE k=ABS(?)",
+        "SELECT id FROM t WHERE k=1 ORDER BY f(k)",
+    ] {
+        let stmt = crate::parser::parse_statement(sql).unwrap();
+        assert!(
+            crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none(),
+            "{sql}"
+        );
+    }
+    let list = vec!["?"; 257].join(",");
+    let stmt =
+        crate::parser::parse_statement(&format!("SELECT id FROM t WHERE id IN ({list})")).unwrap();
+    assert!(crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none());
+}

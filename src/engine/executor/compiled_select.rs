@@ -327,7 +327,7 @@ pub(super) fn compile_prepared_select(
 pub(super) fn compile_prepared_select_from_memo(
     db: &Arc<Database>,
     session: &SessionContext,
-    parsed: &Arc<Statement>,
+    parsed: &Statement,
     params: &[crate::types::Value],
     plan_cache: &crate::engine::cache::PlanCache,
     previous: Option<&PreparedSelectMemo>,
@@ -374,8 +374,7 @@ pub(super) fn compile_prepared_select_from_memo(
         let mut normalized = select.into_owned();
         super::dispatch::apply_sql_select_limit(session, &mut normalized);
         prepare_select_for_planning(db, &mut normalized).ok()?;
-        let semantic_statement = Statement::Select(normalized.clone());
-        let fingerprint = crate::engine::auto_param::structural_fingerprint(&semantic_statement);
+        let fingerprint = crate::engine::auto_param::structural_fingerprint(&normalized);
         (Arc::new(normalized), Arc::<str>::from(fingerprint))
     };
     let catalog_epoch = db.catalog_publication_epoch();

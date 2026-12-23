@@ -1995,6 +1995,14 @@ impl std::fmt::Debug for SelectivitySample {
     }
 }
 
+/// A direct SELECT binding. Result columns and numeric parameter domains
+/// come from the same catalog and expression scope.
+pub struct PreparedSelectBinding {
+    pub(crate) parsed: Arc<Statement>,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) numeric: Option<PreparedNumericContext>,
+}
+
 /// Per-prepared-handle L0 memo. It borrows the immutable cross-session
 /// compiled plan and retains only handle-local presentation plus its last
 /// authorized catalog epoch. Privilege/MDL recipes live on the shared plan;
@@ -2535,6 +2543,19 @@ pub trait QueryEngine: Send + Sync + 'static {
         _sql: &str,
         _expected_param_count: usize,
     ) -> Option<Result<(Arc<Statement>, Vec<Column>), QueryError>> {
+        None
+    }
+
+    /// Optional bounded SELECT preparation from the parser cache. The
+    /// caller can offer a plan for the identical SQL and parser context.
+    /// Decline stale plans or any source requiring general name resolution.
+    fn try_prepare_direct_select(
+        &self,
+        _session: &mut SessionContext,
+        _sql: &str,
+        _param_count: usize,
+        _previous: Option<&PreparedSelectMemo>,
+    ) -> Option<Result<PreparedSelectBinding, QueryError>> {
         None
     }
 

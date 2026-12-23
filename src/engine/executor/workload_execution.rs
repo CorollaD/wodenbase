@@ -786,7 +786,7 @@ impl StorageQueryEngine {
         let mut memo_source = Arc::clone(&source);
         let mut uncached = None;
         let mut literal_values = false;
-        let mut memo_params = retained_bindings(bound);
+        let memo_params;
         if is_progress_statement(&source) {
             cost = Some(0.0);
         } else if let Some((insert_cost, insert_deps)) =
@@ -809,7 +809,9 @@ impl StorageQueryEngine {
                     bound,
                 );
             }
-            if memo.is_none() {
+            if memo.is_some() {
+                memo_params = retained_bindings(bound);
+            } else {
                 let mut statement = (*source).clone();
                 // Text statements use the same automatic parameterization as
                 // their ordinary execution path. Prepared inputs are already
@@ -891,7 +893,7 @@ impl StorageQueryEngine {
                             memo = compiled_select::compile_prepared_select_from_memo(
                                 &self.db,
                                 session,
-                                &Arc::new(statement.clone()),
+                                &statement,
                                 bound,
                                 &self.plan_cache,
                                 None,
