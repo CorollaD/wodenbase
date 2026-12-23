@@ -267,6 +267,8 @@ pub struct Session<E: QueryEngine> {
     /// shape. This gives COM_QUERY the same borrow-only execution envelope as
     /// a server-side prepared handle without changing wire semantics.
     text_shape_memos: Option<TextShapeMemoCache>,
+    /// A single-use plan handoff for adjacent CLOSE / PREPARE commands.
+    closed_select: Option<Box<ClosedSelect>>,
     /// statement_id → PreparedStatement. Looked up once per
     /// COM_STMT_EXECUTE and COM_STMT_CLOSE; ahash is ~2.9× cheaper than
     /// std SipHash-1-3 on the `u32` key so every prepared-heavy client
@@ -665,6 +667,67 @@ impl TextStatementMemo {
             shape_sql: Arc::clone(shape_sql),
             _charge: charge,
         })
+    }
+}
+
+/// Never retain the handle, result metadata, parameter type vector, long
+/// data, cursor or counters. The plan is only a candidate: EXECUTE must
+/// validate its dependencies, authorization, parameter domains and costs.
+struct ClosedSelect {
+    sql: Arc<str>,
+    database: Arc<str>,
+    mode: u16,
+    param_count: usize,
+    parsed: Arc<Statement>,
+    memo: Arc<crate::engine::api::PreparedSelectMemo>,
+    _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+impl ClosedSelect {
+    fn take_from(handle: PreparedStatement, engine: &impl QueryEngine) -> Option<Box<Self>> {
+        use crate::engine::executor::mem_budget::{
+            ControlledMemoryCategory, ControlledMemoryCharge,
+        };
+        let crate::engine::api::PreparedSelectMemoState::Ready(memo) = handle.select_memo_state
+        else {
+            return None;
+        };
+        if handle.sql.len() > 4096
+            || handle.param_count > 128
+            || handle.cursor.is_some()
+            || handle.long_data_bytes.is_some()
+            || handle.long_data_error.is_some()
+            || handle.sum_errors != 0
+            || handle.static_has_http
+            || handle.needs_async_progress
+            || memo.has_locking_read
+            || memo.compiled.replan_partial_indexes
+        {
+            return None;
+        }
+        let parsed = handle.parsed?;
+        let ast_bytes = crate::engine::executor::direct_prepare_select_bytes(&parsed)?;
+        // Shared physical operators and selectivity samples carry their own
+        // charges. Reserve space for the private ASTs and memo envelope.
+        let bytes = std::mem::size_of::<Self>()
+            + handle.database.len()
+            + 2 * ast_bytes
+            + std::mem::size_of::<crate::engine::api::PreparedSelectMemo>()
+            + handle.sql.len() * 16;
+        let charge = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::DerivedCache,
+            bytes,
+        )?;
+        engine.remember_direct_select(&handle.sql, &parsed, &memo, bytes);
+        Some(Box::new(Self {
+            sql: handle.sql,
+            database: handle.database,
+            mode: handle.parser_sql_mode_bits,
+            param_count: handle.param_count,
+            parsed,
+            memo,
+            _charge: charge,
+        }))
     }
 }
 
@@ -1287,6 +1350,7 @@ where
     /// `Prepared_stmt_count` gauge in sync. The single funnel for all
     /// bulk-clear sites (reset connection / change user / teardown).
     fn clear_prepared(&mut self) {
+        self.closed_select = None;
         if let Some(cache) = self.text_shape_memos.as_mut() {
             cache.slots.fill_with(|| None);
         }
@@ -1697,6 +1761,7 @@ where
             text_statement_l0: None,
             text_result_metadata: None,
             text_shape_memos: TextShapeMemoCache::try_new(),
+            closed_select: None,
             prepared: PreparedMap::default(),
             has_prepared_cursors: false,
             prepared_memory_bytes: 0,
@@ -2817,6 +2882,9 @@ where
                 }
             }
             let command = packet.payload[0];
+            if command != COM_STMT_PREPARE {
+                self.closed_select = None;
+            }
             if let Some(kind) = crate::engine::status_counters::classify_protocol_com(command) {
                 crate::engine::status_counters::record_session_com(&self.context, kind);
             }
@@ -5616,6 +5684,7 @@ where
     }
 
     async fn handle_stmt_prepare(&mut self, sql_bytes: &[u8]) -> io::Result<()> {
+        let previous = self.closed_select.take();
         let prepare_started = std::time::Instant::now();
         self.context.clear_warnings();
         crate::engine::api::clear_statement_warnings();
@@ -5708,13 +5777,38 @@ where
                 .processlist_result_columns()
                 .map(|columns| Ok((Arc::new(Statement::ShowProcesslist { full }), columns)))
         });
-        let inline_preparation = processlist.or_else(|| match self.try_catalog_read_permit() {
-            Ok(_catalog) => self.engine.try_prepare_cached_inline(
+        let mut select_memo_state = crate::engine::api::PreparedSelectMemoState::default();
+        let mut rebound_numeric = None;
+        let inline_preparation = processlist.or_else(|| {
+            let _catalog = self.try_catalog_read_permit().ok()?;
+            let previous = previous.filter(|old| {
+                old.mode == mode_bits
+                    && old.database.as_ref() == self.context.current_database
+                    && old.sql.as_ref() == effective_sql
+                    && old.param_count == param_count
+            });
+            if let Some(result) = self.engine.try_prepare_direct_select(
                 &mut self.context,
                 &effective_sql,
                 param_count,
-            ),
-            Err(()) => None,
+                previous.as_ref().map(|old| old.memo.as_ref()),
+            ) {
+                return Some(result.map(|binding| {
+                    rebound_numeric = Some(binding.numeric);
+                    // A new qualification must never adopt a prior plan.
+                    if let Some(memo) = previous
+                        .filter(|old| old.parsed == binding.parsed)
+                        .map(|old| old.memo)
+                        .or(binding.initial_memo)
+                    {
+                        select_memo_state =
+                            crate::engine::api::PreparedSelectMemoState::Ready(memo);
+                    }
+                    (binding.parsed, binding.columns)
+                }));
+            }
+            self.engine
+                .try_prepare_cached_inline(&mut self.context, &effective_sql, param_count)
         });
         let preparation = match inline_preparation {
             Some(result) => result,
@@ -5754,10 +5848,13 @@ where
                 .await?;
             return Ok(());
         }
-        let numeric_context = match self
-            .engine
-            .prepare_numeric_context(&self.context, parsed.as_deref())
-        {
+        let numeric_context = match rebound_numeric.map_or_else(
+            || {
+                self.engine
+                    .prepare_numeric_context(&self.context, parsed.as_deref())
+            },
+            Ok,
+        ) {
             Ok(context) => context,
             Err(err) => {
                 self.write_error_packet(self.command_response_sequence, &err)
@@ -5846,7 +5943,7 @@ where
             cursor: None,
             result_metadata,
             perf_texts,
-            select_memo_state: crate::engine::api::PreparedSelectMemoState::default(),
+            select_memo_state,
             dml_state: crate::engine::api::PreparedDmlState::default(),
             memory_bytes: 0,
             timer_prepare: u64::try_from(
@@ -5944,20 +6041,14 @@ where
             .write_packet(self.command_response_sequence, &prepare_ok)
             .await?;
         let mut sequence_id = self.command_response_sequence.wrapping_add(1);
-        for _idx in 0..if send_prepare_metadata {
-            param_count
-        } else {
-            0
-        } {
-            batch
-                .write_packet(
-                    sequence_id,
-                    &parameter_definition_packet(crate::charset::collation_id(
-                        &self.context.collation_connection,
-                    )),
-                )
-                .await?;
-            sequence_id = sequence_id.wrapping_add(1);
+        if send_prepare_metadata && param_count > 0 {
+            let definition = parameter_definition_packet(crate::charset::collation_id(
+                &self.context.collation_connection,
+            ));
+            for _ in 0..param_count {
+                batch.write_packet(sequence_id, &definition).await?;
+                sequence_id = sequence_id.wrapping_add(1);
+            }
         }
         if send_prepare_metadata && param_count > 0 && !deprecate_eof {
             batch
@@ -8614,6 +8705,9 @@ where
                     .prepared_memory_bytes
                     .saturating_sub(prepared.memory_bytes);
                 crate::engine::status_counters::adjust_prepared_stmt_count(-1);
+                if self.context.temp_tables.is_empty() {
+                    self.closed_select = ClosedSelect::take_from(prepared, self.engine.as_ref());
+                }
                 self.publish_prepared_memory();
             }
         }
@@ -15890,6 +15984,99 @@ SELECT 1 +";
             !bound.contains("99999"),
             "future wrapper must be masked: {bound}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reprepare_select_rebinds_values_and_invalidates_ddl_on_wire() {
+        use crate::engine::api::PreparedSelectMemoState;
+        use crate::mysql::packet::read_packet;
+        const SQL: &[u8] = b"SELECT id FROM repeat_t WHERE tag IN (?,?) ORDER BY id";
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(crate::engine::StorageQueryEngine::open(dir.path()).unwrap());
+        engine
+            .execute("CREATE TABLE test.repeat_t (id INT PRIMARY KEY, tag VARCHAR(8), KEY k(tag))")
+            .unwrap();
+        engine
+            .execute("INSERT INTO test.repeat_t VALUES (1,'x'),(2,'y'),(3,NULL)")
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mut session = Session::new(
+            4212,
+            peer,
+            stream,
+            None,
+            engine.clone(),
+            Arc::new(SessionRegistry::new()),
+        );
+        session.authenticated = true;
+        session.context.current_database = "test".into();
+        let mut previous = None;
+        let mut prior_id = None;
+        let mut definition = None;
+        for (tag, expected) in [(b'x', 1i32), (b'y', 2), (b'x', 1)] {
+            session.handle_stmt_prepare(SQL).await.unwrap();
+            let ok = &read_packet(&mut client).await.unwrap().unwrap().payload;
+            assert_eq!(ok[0], 0, "{ok:?}");
+            assert_eq!(&ok[5..9], &[1, 0, 2, 0]);
+            let id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+            assert_ne!(prior_id, Some(id));
+            prior_id = Some(id);
+            let first = read_packet(&mut client).await.unwrap().unwrap();
+            let second = read_packet(&mut client).await.unwrap().unwrap();
+            assert_eq!(first.payload, second.payload);
+            read_packet(&mut client).await.unwrap().unwrap();
+            let column = &read_packet(&mut client).await.unwrap().unwrap().payload;
+            assert_eq!(definition.get_or_insert_with(|| column.clone()), column);
+            read_packet(&mut client).await.unwrap().unwrap();
+            let handle = &session.prepared[&id];
+            assert!(handle.param_types.is_none());
+            assert_eq!(handle.count_execute, 0);
+            if let Some(old) = previous.take() {
+                let PreparedSelectMemoState::Ready(reopened) = &handle.select_memo_state else {
+                    panic!("expected a validated plan on reopening")
+                };
+                assert!(Arc::ptr_eq(&old, reopened));
+            }
+            let mut execute = id.to_le_bytes().to_vec();
+            let string = crate::mysql::protocol::MYSQL_TYPE_VAR_STRING;
+            execute.extend_from_slice(&[0, 1, 0, 0, 0, 0, 1, string, 0, string, 0, 1, tag, 1, tag]);
+            session.handle_stmt_execute(&execute).await.unwrap();
+            let header = read_packet(&mut client).await.unwrap().unwrap();
+            assert_eq!(&header.payload[..], &[1]);
+            read_packet(&mut client).await.unwrap().unwrap();
+            read_packet(&mut client).await.unwrap().unwrap();
+            let row = read_packet(&mut client).await.unwrap().unwrap();
+            assert_eq!(&row.payload[..2], &[0, 0]);
+            assert_eq!(&row.payload[2..], &expected.to_le_bytes());
+            assert_eq!(
+                read_packet(&mut client).await.unwrap().unwrap().payload[0],
+                0xfe
+            );
+            let PreparedSelectMemoState::Ready(plan) = &session.prepared[&id].select_memo_state
+            else {
+                panic!("compiled plan")
+            };
+            previous = Some(Arc::clone(plan));
+            session.handle_stmt_close(&id.to_le_bytes()).await.unwrap();
+            assert!(session.prepared.is_empty());
+            assert_eq!(session.prepared_memory_bytes, 0);
+        }
+        engine
+            .execute("ALTER TABLE test.repeat_t DROP COLUMN tag")
+            .unwrap();
+        session.handle_stmt_prepare(SQL).await.unwrap();
+        let error = read_packet(&mut client).await.unwrap().unwrap();
+        assert_eq!(error.payload[0], 0xff);
+        assert_eq!(
+            u16::from_le_bytes(error.payload[1..3].try_into().unwrap()),
+            1054
+        );
+        assert!(session.prepared.is_empty());
+        assert!(session.closed_select.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

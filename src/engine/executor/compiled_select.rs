@@ -327,7 +327,7 @@ pub(super) fn compile_prepared_select(
 pub(super) fn compile_prepared_select_from_memo(
     db: &Arc<Database>,
     session: &SessionContext,
-    parsed: &Arc<Statement>,
+    parsed: &Statement,
     params: &[crate::types::Value],
     plan_cache: &crate::engine::cache::PlanCache,
     previous: Option<&PreparedSelectMemo>,
@@ -374,8 +374,7 @@ pub(super) fn compile_prepared_select_from_memo(
         let mut normalized = select.into_owned();
         super::dispatch::apply_sql_select_limit(session, &mut normalized);
         prepare_select_for_planning(db, &mut normalized).ok()?;
-        let semantic_statement = Statement::Select(normalized.clone());
-        let fingerprint = crate::engine::auto_param::structural_fingerprint(&semantic_statement);
+        let fingerprint = crate::engine::auto_param::structural_fingerprint(&normalized);
         (Arc::new(normalized), Arc::<str>::from(fingerprint))
     };
     let catalog_epoch = db.catalog_publication_epoch();
@@ -463,9 +462,124 @@ pub(super) fn compile_prepared_select_from_memo(
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         alternates: parking_lot::Mutex::new(Vec::new()),
         selectivity_static: std::sync::OnceLock::new(),
-        selectivity_sample,
+        selectivity_sample: std::sync::OnceLock::from(selectivity_sample),
         selectivity_vector_dependency,
     })
+}
+
+/// Per-engine shortcuts to *existing* shared physical plans. A slot owns no
+/// parameter values, sample, authorization decision or mutable handle state.
+/// A weak reference lets ordinary plan eviction reclaim the operator tree.
+#[derive(Default)]
+pub(super) struct PrepareShortcuts {
+    slots: [parking_lot::Mutex<Option<Arc<PrepareShortcut>>>; 16],
+}
+
+struct PrepareShortcut {
+    sql: Arc<str>,
+    parsed: Arc<Statement>,
+    semantics: PreparedPlanSemantics,
+    compiled: std::sync::Weak<crate::engine::cache::CompiledSelectPlan>,
+    presentation: Arc<Select>,
+    cost: Option<f64>,
+    fingerprint: Arc<str>,
+    signature: Arc<str>,
+    _charge: super::mem_budget::ControlledMemoryCharge,
+}
+
+impl PrepareShortcuts {
+    fn slot(&self, sql: &str) -> &parking_lot::Mutex<Option<Arc<PrepareShortcut>>> {
+        use std::hash::Hasher;
+        let mut hash = ahash::AHasher::default();
+        hash.write(sql.as_bytes());
+        &self.slots[hash.finish() as usize % self.slots.len()]
+    }
+
+    pub(super) fn remember(
+        &self,
+        sql: &Arc<str>,
+        parsed: &Arc<Statement>,
+        memo: &PreparedSelectMemo,
+        bytes: usize,
+    ) {
+        use super::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+        if memo.has_locking_read || memo.compiled.replan_partial_indexes {
+            return;
+        }
+        let slot = self.slot(sql);
+        let Some(current) = slot.try_lock() else {
+            return;
+        };
+        if current.as_ref().is_some_and(|old| {
+            old.compiled.as_ptr() == Arc::as_ptr(&memo.compiled)
+                && old.sql == *sql
+                && old.signature == memo.parameter_plan_signature
+        }) {
+            return;
+        }
+        drop(current);
+        // Never reclaim memory or drop an evicted entry under the slot lock.
+        let Some(charge) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::DerivedCache,
+            bytes
+                + std::mem::size_of::<PrepareShortcut>()
+                + memo.structural_fingerprint.len()
+                + memo.parameter_plan_signature.len(),
+        ) else {
+            return;
+        };
+        let entry = Arc::new(PrepareShortcut {
+            sql: Arc::clone(sql),
+            parsed: Arc::clone(parsed),
+            semantics: memo.semantics.clone(),
+            compiled: Arc::downgrade(&memo.compiled),
+            presentation: Arc::clone(&memo.presentation_select),
+            cost: memo.workload_cost,
+            fingerprint: Arc::clone(&memo.structural_fingerprint),
+            signature: Arc::clone(&memo.parameter_plan_signature),
+            _charge: charge,
+        });
+        if let Some(mut current) = slot.try_lock() {
+            let old = current.replace(entry);
+            drop(current);
+            drop(old);
+        }
+    }
+
+    pub(super) fn lookup(
+        &self,
+        db: &Database,
+        epoch: u64,
+        session: &SessionContext,
+        sql: &str,
+        parsed: &Statement,
+    ) -> Option<Arc<PreparedSelectMemo>> {
+        let entry = self.slot(sql).try_lock()?.clone()?;
+        // The identity inside semantics includes account, roles, RLS policy
+        // and auth epoch. The qualified AST also pins database and aliases.
+        if entry.sql.as_ref() != sql
+            || entry.parsed.as_ref() != parsed
+            || !entry.semantics.matches_session(db, session)
+        {
+            return None;
+        }
+        let memo = PreparedSelectMemo {
+            semantics: entry.semantics.clone(),
+            compiled: entry.compiled.upgrade()?,
+            presentation_select: Arc::clone(&entry.presentation),
+            has_locking_read: false,
+            workload_cost: entry.cost,
+            structural_fingerprint: Arc::clone(&entry.fingerprint),
+            parameter_plan_signature: Arc::clone(&entry.signature),
+            authorization_account: session.authenticated_as.clone(),
+            authorized_auth_epoch: Default::default(),
+            alternates: Default::default(),
+            selectivity_static: Default::default(),
+            selectivity_sample: Default::default(),
+            selectivity_vector_dependency: Default::default(),
+        };
+        memo_catalog_is_valid(db, &memo, epoch).then(|| Arc::new(memo))
+    }
 }
 
 /// Alternate memos retained per prepared handle.
@@ -590,9 +704,12 @@ fn current_parameter_signature_matches(
 ) -> bool {
     // Catalog and session guards have already passed. Reuse only the
     // selectivity tier, still checking domain and LIMIT/OFFSET classes.
-    let suffix = if let Some(sample) = memo.selectivity_sample.as_ref().filter(|sample| {
-        sample.catalog_epoch == db.catalog_publication_epoch() && sample.bindings == params
-    }) {
+    let sample = memo.selectivity_sample.get();
+    let epoch = db.catalog_publication_epoch();
+    let suffix = if let Some(sample) = sample
+        .and_then(Option::as_ref)
+        .filter(|sample| sample.catalog_epoch == epoch && sample.bindings == params)
+    {
         &memo.parameter_plan_signature[sample.suffix_start..]
     } else if has_parameter_independent_cardinality(&memo.compiled)
         || *memo.selectivity_static.get_or_init(|| {
@@ -612,12 +729,25 @@ fn current_parameter_signature_matches(
             })
             .as_str()
     };
-    crate::engine::auto_param::parameter_plan_signature_matches(
+    let matches = crate::engine::auto_param::parameter_plan_signature_matches(
         &memo.presentation_select,
         params,
         &memo.parameter_plan_signature,
         suffix,
-    )
+    );
+    // Only the first matching execution of a detached plan can populate
+    // its local sample. A rejected binding must never seed this shortcut.
+    if matches
+        && sample.is_none()
+        && !suffix.is_empty()
+        && memo.selectivity_vector_dependency.get() == Some(&false)
+    {
+        let start = memo.parameter_plan_signature.len() - suffix.len();
+        let _ = memo
+            .selectivity_sample
+            .set(capture_selectivity_sample(epoch, start, params));
+    }
+    matches
 }
 
 /// A unique probe or a residual-free range with a fixed ordered row goal

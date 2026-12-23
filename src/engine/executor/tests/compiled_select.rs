@@ -2725,7 +2725,14 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
     let PreparedSelectMemoState::Ready(memo) = &state else {
         panic!("prepared memo")
     };
-    let check = |value: &Value| {
+    engine.remember_direct_select(&std::sync::Arc::from(sql), &parsed, memo, 4096);
+    let fresh = engine
+        .try_prepare_direct_select(&mut SessionContext::default(), sql, 1, None)
+        .unwrap()
+        .unwrap()
+        .initial_memo
+        .unwrap();
+    let validate = |memo: &crate::engine::api::PreparedSelectMemo, value: &Value| {
         let mut suffix = None;
         let valid = crate::engine::executor::compiled_select::memo_matches_execution(
             engine.db_for_tests(),
@@ -2737,6 +2744,12 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
         );
         (valid, suffix.is_some())
     };
+    assert_eq!(validate(&fresh, &hot), (false, true));
+    assert!(fresh.selectivity_sample.get().is_none());
+    assert_eq!(validate(&fresh, &rare), (true, true));
+    assert_eq!(validate(&fresh, &rare), (true, false));
+    assert_eq!(validate(&fresh, &hot), (false, true));
+    let check = |value: &Value| validate(memo, value);
     assert_eq!(check(&rare), (true, false));
     assert_eq!(check(&hot), (false, true));
     assert!(!check(&Value::Int(1)).0);
@@ -2761,7 +2774,160 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
             let PreparedSelectMemoState::Ready(memo) = fresh else {
                 panic!("prepared memo")
             };
-            assert!(memo.selectivity_sample.is_none());
+            assert!(matches!(memo.selectivity_sample.get(), Some(None)));
         }
     }
+}
+
+#[test]
+fn reprepare_select_guards_catalog_temporary_tables_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE rprep (id INT PRIMARY KEY, tag VARCHAR(16))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO rprep VALUES (1,'x'),(2,'y')")
+        .unwrap();
+    let sql = "SELECT id AS k,tag FROM rprep WHERE tag=? ORDER BY id LIMIT ?";
+    let parsed = engine.prepare_cached(&mut session, sql, 2).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let values = [Value::String("x".into()), Value::UInt(1)];
+    let result = compiled(&engine, &mut session, &mut state, &parsed, sql, &values)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows_of(result).len(), 1);
+    let PreparedSelectMemoState::Ready(memo) = state else {
+        panic!("expected memo")
+    };
+    let expected = engine
+        .describe_prepared_statement(&mut session, sql)
+        .unwrap();
+    let fresh = engine
+        .try_prepare_direct_select(&mut session, sql, 2, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.parsed, parsed);
+    assert_eq!(fresh.columns, expected);
+    let bad = engine
+        .try_prepare_direct_select(&mut session, sql, 1, None)
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(
+        bad,
+        engine.prepare_cached(&mut session, sql, 1).unwrap_err()
+    );
+    let reopen = |session: &mut SessionContext| {
+        engine.try_prepare_direct_select(session, sql, 2, Some(&memo))
+    };
+    assert_eq!(reopen(&mut session).unwrap().unwrap().columns, expected);
+    let limit = session.sysvars.sql_select_limit;
+    session.sysvars.sql_select_limit = 3;
+    assert!(reopen(&mut session).is_none());
+    session.sysvars.sql_select_limit = limit;
+    engine
+        .execute_with_session(
+            &mut session,
+            "CREATE TEMPORARY TABLE rprep(id INT, tag INT)",
+        )
+        .unwrap();
+    assert!(reopen(&mut session).is_none());
+    engine
+        .execute_with_session(&mut session, "DROP TEMPORARY TABLE rprep")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE rprep ADD COLUMN other INT")
+        .unwrap();
+    assert!(reopen(&mut session).is_none());
+}
+
+#[test]
+fn reprepare_select_declines_dynamic_or_unbounded_metadata() {
+    for sql in [
+        "SELECT * FROM t",
+        "SELECT ? FROM t",
+        "SELECT f(id) FROM t",
+        "SELECT id FROM t WHERE id IN (SELECT id FROM u)",
+        "SELECT id FROM t FOR UPDATE",
+        "SELECT id FROM t JOIN u ON t.k=u.k",
+        "SELECT id FROM t WHERE tag=@@sql_mode",
+        "SELECT id FROM t WHERE k=ABS(?)",
+        "SELECT id FROM t WHERE k=1 ORDER BY f(k)",
+    ] {
+        let stmt = crate::parser::parse_statement(sql).unwrap();
+        assert!(
+            crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none(),
+            "{sql}"
+        );
+    }
+    let list = vec!["?"; 257].join(",");
+    let stmt =
+        crate::parser::parse_statement(&format!("SELECT id FROM t WHERE id IN ({list})")).unwrap();
+    assert!(crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none());
+}
+
+#[test]
+fn reprepare_select_fresh_connection_only_borrows_the_physical_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE fresh_ps (id INT PRIMARY KEY, tag VARCHAR(16))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO fresh_ps VALUES (1,'x'),(2,'y')")
+        .unwrap();
+    let sql = "SELECT id FROM fresh_ps WHERE tag=?";
+    let mut a = SessionContext::default();
+    let parsed = engine.prepare_cached(&mut a, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let first = compiled(
+        &engine,
+        &mut a,
+        &mut state,
+        &parsed,
+        sql,
+        &[Value::String("x".into())],
+    )
+    .unwrap()
+    .unwrap();
+    let PreparedSelectMemoState::Ready(memo) = state else {
+        panic!("expected plan")
+    };
+    engine.remember_direct_select(&std::sync::Arc::from(sql), &parsed, &memo, 4096);
+    let mut b = SessionContext::default();
+    let open = |s: &mut SessionContext| {
+        engine
+            .try_prepare_direct_select(s, sql, 1, None)
+            .unwrap()
+            .unwrap()
+            .initial_memo
+    };
+    let fresh = open(&mut b).expect("shortcut");
+    assert!(!std::sync::Arc::ptr_eq(&memo, &fresh));
+    assert!(std::sync::Arc::ptr_eq(&memo.compiled, &fresh.compiled));
+    assert!(fresh.selectivity_sample.get().is_none());
+    assert!(fresh.alternates.lock().is_empty());
+    assert_eq!(
+        fresh
+            .authorized_auth_epoch
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let mut other = PreparedSelectMemoState::Ready(fresh);
+    let values = [Value::String("y".into())];
+    let second = compiled(&engine, &mut b, &mut other, &parsed, sql, &values)
+        .unwrap()
+        .unwrap();
+    let expected = legacy(&engine, &mut b, &parsed, sql, &values).unwrap();
+    let rows = rows_of(second);
+    assert_ne!(rows_of(first), rows);
+    assert_eq!(rows, rows_of(expected));
+    b.sysvars.sql_select_limit = 4;
+    assert!(open(&mut b).is_none());
+    engine
+        .execute("ALTER TABLE fresh_ps ADD COLUMN extra INT")
+        .unwrap();
+    assert!(open(&mut a).is_none());
 }

@@ -1995,6 +1995,15 @@ impl std::fmt::Debug for SelectivitySample {
     }
 }
 
+/// A direct SELECT binding. Result columns and numeric parameter domains
+/// come from the same catalog and expression scope.
+pub struct PreparedSelectBinding {
+    pub(crate) initial_memo: Option<Arc<PreparedSelectMemo>>,
+    pub(crate) parsed: Arc<Statement>,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) numeric: Option<PreparedNumericContext>,
+}
+
 /// Per-prepared-handle L0 memo. It borrows the immutable cross-session
 /// compiled plan and retains only handle-local presentation plus its last
 /// authorized catalog epoch. Privilege/MDL recipes live on the shared plan;
@@ -2033,7 +2042,9 @@ pub struct PreparedSelectMemo {
     /// `presentation_select`; valid for as long as the memo's catalog
     /// dependencies, which are revalidated first on every EXECUTE.
     pub(crate) selectivity_static: std::sync::OnceLock<bool>,
-    pub(crate) selectivity_sample: Option<Box<SelectivitySample>>,
+    /// A shortcut starts unbound. Populate once with this handle's own
+    /// first validated sample, never with a different client's values.
+    pub(crate) selectivity_sample: std::sync::OnceLock<Option<Box<SelectivitySample>>>,
     /// `has_vector_cost_dependency(presentation_select)`, memoized for the
     /// per-EXECUTE selectivity signature.
     pub(crate) selectivity_vector_dependency: std::sync::OnceLock<bool>,
@@ -2535,6 +2546,29 @@ pub trait QueryEngine: Send + Sync + 'static {
         _sql: &str,
         _expected_param_count: usize,
     ) -> Option<Result<(Arc<Statement>, Vec<Column>), QueryError>> {
+        None
+    }
+
+    /// Offer an eligible closed handle's plan as a weak lookup shortcut.
+    fn remember_direct_select(
+        &self,
+        _sql: &Arc<str>,
+        _parsed: &Arc<Statement>,
+        _memo: &PreparedSelectMemo,
+        _bytes: usize,
+    ) {
+    }
+
+    /// Optional bounded SELECT preparation from the parser cache. The
+    /// caller can offer a plan for the identical SQL and parser context.
+    /// Decline stale plans or any source requiring general name resolution.
+    fn try_prepare_direct_select(
+        &self,
+        _session: &mut SessionContext,
+        _sql: &str,
+        _param_count: usize,
+        _previous: Option<&PreparedSelectMemo>,
+    ) -> Option<Result<PreparedSelectBinding, QueryError>> {
         None
     }
 
