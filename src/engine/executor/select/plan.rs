@@ -1219,6 +1219,19 @@ fn execute_compiled_select_inner(
         }
     }
 
+    // Correlated probes consume their result immediately inside this
+    // statement. Avoid a streaming worker for one bounded set of candidates.
+    if !force_batch
+        && crate::engine::params::has_correlated_bindings()
+        && !super::analyze_stats::is_recording()
+    {
+        if let Some(result) =
+            super::simple::bounded_correlated_lookup(db, txn, stmt, &compiled.physical)?
+        {
+            return Ok(QueryResponse::ResultSet(result));
+        }
+    }
+
     // Building a complete vector graph and a top-level streaming worker costs
     // more than the useful work for a single-table range that provably fits in
     // one batch. Scalar aggregates retain the stable plan-estimate gate; plain,

@@ -1828,3 +1828,62 @@ fn derived_join_guards_collation_hints_and_diagnostics() {
         assert!(prepare(&q).derived.is_some(), "{q}");
     }
 }
+
+#[test]
+fn derived_correlated_lookup_preserves_scalar_errors_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE probes(k VARCHAR(16))",
+        "CREATE TABLE entries(id INT PRIMARY KEY,grp INT,k VARCHAR(16),rank_no INT,KEY by_grp(grp))",
+        "INSERT INTO probes VALUES ('a'),('b'),('C'),(NULL),('a')",
+        "INSERT INTO entries VALUES(1,1,'a',5),(2,1,'b',8),(3,2,'a',9),(4,1,NULL,12)"
+    ] { e.execute(sql).unwrap(); }
+    let rows = (0..2400)
+        .map(|i| format!("({}, {}, 'unused', 0)", i + 5, i / 4 + 3))
+        .collect::<Vec<_>>()
+        .join(",");
+    e.execute(&format!("INSERT INTO entries VALUES {rows}"))
+        .unwrap();
+    e.execute("ANALYZE TABLE entries").unwrap();
+    let sql = "SELECT (SELECT rank_no FROM entries d WHERE d.grp=1 AND p.k=d.k) AS r
+        FROM (SELECT k FROM probes GROUP BY k) p ORDER BY p.k";
+    let mut session = SessionContext::default();
+    let read = |session: &mut SessionContext| {
+        rows_of(support::execute_materialized(&e, session, sql).unwrap())
+    };
+    let before = vec![
+        vec![Value::Null],
+        vec![Value::Int(5)],
+        vec![Value::Int(8)],
+        vec![Value::Null],
+    ];
+    let probes = &crate::engine::executor::select::simple::BOUNDED_CORRELATED_PROBES;
+    let start = probes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(&mut session), before);
+    assert!(probes.load(std::sync::atomic::Ordering::Relaxed) > start);
+    e.execute_with_session(&mut session, "BEGIN").unwrap();
+    e.execute_with_session(&mut session, "UPDATE entries SET rank_no=10 WHERE id=1")
+        .unwrap();
+    assert_eq!(read(&mut session)[1], vec![Value::Int(10)]);
+    e.execute_with_session(&mut session, "INSERT INTO entries VALUES (9999,1,'a',7)")
+        .unwrap();
+    let err = support::execute_materialized(&e, &mut session, sql).unwrap_err();
+    assert_eq!(err.code(), 1242);
+    e.execute_with_session(&mut session, "ROLLBACK").unwrap();
+    assert_eq!(read(&mut session), before);
+
+    // Exceed the candidate budget with non-matching entries. The probe
+    // must replay on the normal path rather than truncate the result.
+    let skew = (0..300)
+        .map(|i| format!("({},2,'other',0)", 3000 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    e.execute(&format!(
+        "INSERT INTO entries VALUES {skew},(4000,2,'b',43)"
+    ))
+    .unwrap();
+    let over = sql.replace("grp=1", "grp=2");
+    let result = rows_of(support::execute_materialized(&e, &mut session, &over).unwrap());
+    assert_eq!(result[2], vec![Value::Int(43)]);
+}
