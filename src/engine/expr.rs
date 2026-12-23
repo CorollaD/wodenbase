@@ -92,6 +92,7 @@ pub(crate) struct SessionExprInfo {
     timestamp_override: f64,
     statement_now_micros: i64,
     join_size_limit: Option<u64>,
+    windowing_use_high_precision: bool,
     explicit_defaults_for_timestamp: bool,
     block_encryption_mode: String,
     default_week_format: u32,
@@ -511,6 +512,7 @@ fn capture_session_expr_info_with_variables(
         != 0
         || session.temporal_sql_mode_bits & crate::engine::api::TEMPORAL_MODE_EXPLICIT == 0;
     SessionExprInfo {
+        windowing_use_high_precision: session.sysvars.windowing_use_high_precision,
         join_size_limit: (!session.sysvars.sql_big_selects)
             .then_some(session.sysvars.max_join_size),
         database: session.current_database.clone(),
@@ -2050,6 +2052,14 @@ pub(crate) fn prepared_arithmetic_expr_value(
         return Ok(value);
     };
     Ok(prepared_arithmetic_operand(Some(*index), &value, op)?.unwrap_or(value))
+}
+
+pub(crate) fn windowing_use_high_precision() -> bool {
+    with_session_view(|view| match view {
+        Some(SessionView::Borrowed(s)) => s.sysvars.windowing_use_high_precision,
+        Some(SessionView::Owned(info)) => info.windowing_use_high_precision,
+        None => true,
+    })
 }
 
 /// Session `div_precision_increment` — extra fractional digits added by
