@@ -10385,9 +10385,17 @@ pub(super) fn parse_query_hints(text: &str) -> (Vec<QueryHint>, Vec<String>) {
                 hints.push(QueryHint::MaxExecutionTime { ms });
             }
             "SET_VAR" => {
-                if args.len() != 1 {
-                    warnings.push("SET_VAR: requires (name=value)".to_string());
-                } else if let Some((name, value)) = args[0].split_once('=') {
+                // Spaces around '=' do not separate SET_VAR arguments.
+                if let Some((name, value)) =
+                    argument_text
+                        .and_then(|s| s.split_once('='))
+                        .filter(|(name, value)| {
+                            !name.trim().is_empty()
+                                && !value.trim().is_empty()
+                                && !value.contains([',', '='])
+                                && split_hint_arguments(value).len() == 1
+                        })
+                {
                     let name = name.trim().to_ascii_lowercase();
                     let value = value
                         .trim()
@@ -10399,6 +10407,7 @@ pub(super) fn parse_query_hints(text: &str) -> (Vec<QueryHint>, Vec<String>) {
                         "select_into_buffer_size"
                             | "select_into_disk_sync"
                             | "select_into_disk_sync_delay"
+                            | "windowing_use_high_precision"
                     ) {
                         hints.push(QueryHint::SetVar { name, value });
                     } else {

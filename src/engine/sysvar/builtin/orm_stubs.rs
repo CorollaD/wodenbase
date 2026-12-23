@@ -807,12 +807,6 @@ fn register_scoped_advisory_variables(reg: &mut Registry) {
             false,
             Access::SessionAdmin,
         ),
-        (
-            "windowing_use_high_precision",
-            Scope::Both,
-            true,
-            Access::ReadWrite,
-        ),
     ] {
         reg.register(SysVar::session_advisory(
             SysVarDef::new(name, scope, DataType::Bool)

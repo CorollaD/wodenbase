@@ -4040,6 +4040,61 @@ fn evaluate_window_per_partition_inner(
                         }
                         result[idx] = finish(state)?;
                     }
+                } else if !crate::engine::expr::windowing_use_high_precision()
+                    && aggregate::can_slide(&frame_ranges)
+                {
+                    // Reverse Welford for outgoing rows. Each input enters and
+                    // leaves at most once. Empty frames advance neither cursor.
+                    let mut state: Moments = (0, 0.0, 0.0);
+                    let (mut lo, mut next) = (0, 0);
+                    let mut last_value = 0.0;
+                    for (pos, (frame, &row)) in frame_ranges.iter().zip(partition).enumerate() {
+                        if pos % 256 == 0 {
+                            crate::engine::cancel::check_cancelled()?;
+                        }
+                        if frame.start > frame.end {
+                            result[row] = Value::Null;
+                            continue;
+                        }
+                        if frame.start >= next {
+                            state = (0, 0.0, 0.0);
+                            lo = frame.start;
+                            next = lo;
+                        }
+                        while lo < frame.start {
+                            if lo % 256 == 0 {
+                                crate::engine::cancel::check_cancelled()?;
+                            }
+                            if let Some(x) = vals[lo] {
+                                if state.0 <= 2 {
+                                    // Only the newest non-NULL value can remain.
+                                    // Recover it directly after large cancellations.
+                                    state = (
+                                        state.0 - 1,
+                                        if state.0 == 2 { last_value } else { 0.0 },
+                                        0.0,
+                                    );
+                                } else {
+                                    state.0 -= 1;
+                                    let delta = x - state.1;
+                                    state.1 -= delta / state.0 as f64;
+                                    state.2 = (-delta).mul_add(x - state.1, state.2);
+                                }
+                            }
+                            lo += 1;
+                        }
+                        while next <= frame.end {
+                            if next % 256 == 0 {
+                                crate::engine::cancel::check_cancelled()?;
+                            }
+                            if let Some(x) = vals[next] {
+                                last_value = x;
+                                step(&mut state, Some(x));
+                            }
+                            next += 1;
+                        }
+                        result[row] = finish(state)?;
+                    }
                 } else if no_exclusion
                     && frame_ranges
                         .iter()

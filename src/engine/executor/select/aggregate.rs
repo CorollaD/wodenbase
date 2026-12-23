@@ -1402,10 +1402,8 @@ pub(crate) fn accumulate_numeric_state(
 /// rows leaving it. For an `Exact` state this is exact i128 subtraction
 /// (the precise inverse of the add), so sliding yields the identical
 /// magnitude a fresh per-frame re-accumulation would. A `Float` state
-/// subtracts in f64 — only ever reached for float inputs, which the
-/// window fast path does not route to vec for exactly this reason
-/// (f64 add/subtract is not associative and would drift from the
-/// legacy fresh-recompute path).
+/// subtracts in f64 when windowing_use_high_precision is disabled.
+/// Floating-point addition and subtraction are not exact inverses.
 pub(crate) fn subtract_numeric_state(
     state: &mut NumericAggState,
     value: &Value,
