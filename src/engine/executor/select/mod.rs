@@ -5983,42 +5983,82 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         let alias = stmt.from.first().and_then(|source| source.alias.as_deref());
         return single_table_result_columns(stmt, &table, alias);
     }
-    // PREPARE needs binding and wire types, but no join-order search, index
-    // costing or runtime topology. Plain inner joins expose the concatenated
-    // base-table fields regardless of their eventual physical order.
+    // A plain join's output can be bound in FROM order. Include the
+    // metadata-only CTEs installed above for derived sources. Null extension
+    // depends on the logical join, never on its cost or choice of build side.
     if stmt.group_by_modifier == crate::parser::GroupByModifier::None
         && stmt.grouping_sets.is_empty()
         && stmt.named_windows.is_empty()
         && stmt.joins.iter().all(|join| {
             matches!(
                 join.join_type,
-                crate::parser::JoinType::Inner | crate::parser::JoinType::Cross
+                crate::parser::JoinType::Inner
+                    | crate::parser::JoinType::Cross
+                    | crate::parser::JoinType::Left
             ) && join.derived.is_none()
                 && !join.lateral
                 && !join.natural
                 && join.using_columns.is_empty()
         })
     {
-        let sources = stmt
-            .from
-            .iter()
-            .take(1)
-            .chain(stmt.joins.iter().map(|join| &join.table));
+        // A correlated expression can depend on the physical binder's
+        // enclosing scope. Keep that path for CTE and outer joins.
+        let plain_scope = || {
+            stmt.group_by.is_empty()
+                && stmt.having.is_none()
+                && stmt.rls_expression_settings.is_none()
+                && stmt.rls_security_context.is_none()
+                && stmt.query_hints.is_empty()
+                && stmt.hint_warnings.is_empty()
+                && stmt
+                    .order_by
+                    .iter()
+                    .all(|o| matches!(o.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+                && !crate::parser::visit::select_body_contains_subquery(stmt)
+                && !crate::engine::executor::dispatch::select_has_window_functions(stmt)
+        };
+        let mut checked_scope = false;
+        let sources = stmt.from.iter().take(1).map(|table| (table, None)).chain(
+            stmt.joins
+                .iter()
+                .map(|join| (&join.table, Some(&join.join_type))),
+        );
         let mut fields = Vec::new();
         let mut supported = true;
-        for source in sources {
+        for (source, join_type) in sources {
             if source.system_time.is_some()
                 || source.has_table_function()
-                || crate::engine::executor::cte::lookup_cte(&source.name).is_some()
                 || is_system_table_query(&source.name)
             {
                 supported = false;
                 break;
             }
-            let schema = db.table(&source.name)?;
-            let table = crate::planner::PlanTable::new(schema.id, schema, source.alias.clone());
-            for position in 0..table.schema.columns.len() {
-                plan::push_table_fields(&mut fields, &table, Some(std::slice::from_ref(&position)));
+            let start = fields.len();
+            let scan = planner::try_plan_cte_scan(source);
+            if !checked_scope
+                && (scan.is_some() || matches!(join_type, Some(crate::parser::JoinType::Left)))
+            {
+                if !plain_scope() {
+                    supported = false;
+                    break;
+                }
+                checked_scope = true;
+            }
+            if let Some(scan) = scan {
+                plan::collect_plan_fields(&scan, &mut fields);
+            } else {
+                let schema = db.table(&source.name)?;
+                let table = crate::planner::PlanTable::new(schema.id, schema, source.alias.clone());
+                for position in 0..table.schema.columns.len() {
+                    plan::push_table_fields(
+                        &mut fields,
+                        &table,
+                        Some(std::slice::from_ref(&position)),
+                    );
+                }
+            }
+            if let Some(kind) = join_type {
+                plan::mark_outer_join_fields(&mut fields, start, kind);
             }
         }
         if supported {
@@ -7541,9 +7581,25 @@ fn execute_derived_select(
     // regular CteScan leaf and let the common planner execute every outer
     // Filter/Aggregate/Sort/Limit/Projection shape. The former implementation
     // rebuilt all of those operators over a fully materialised Vec<PlanRow>.
-    let child_hint = body_hint.as_ref().filter(|_| matches!(&derived,
-        crate::parser::SubQuery::Select(inner) if inner.derived.is_none() && inner.joins.is_empty()
-            && inner.from.len() == 1 && !crate::engine::executor::dispatch::select_has_window_functions(inner)))
+    // Preserve a distinct cache namespace through a transparent equijoin
+    // of derived inputs, so each producer can reuse its own compiled plan.
+    let child_hint = body_hint
+        .as_ref()
+        .filter(|_| {
+            derived.as_select().is_some_and(|inner| {
+                let leaf = inner.derived.is_none() && inner.joins.is_empty();
+                let join = inner.derived.is_some()
+                    && !inner.joins.is_empty()
+                    && inner
+                        .joins
+                        .iter()
+                        .all(|j| j.derived.is_some() && !j.lateral)
+                    && cte_lookup_cache_candidate(inner);
+                inner.from.len() == 1
+                    && (leaf || join)
+                    && !crate::engine::executor::dispatch::select_has_window_functions(inner)
+            })
+        })
         .map(|hint| {
             let mut child = hint.clone();
             child.normalized_sql = Arc::from(format!("{}:derived", hint.normalized_sql));
@@ -7692,6 +7748,11 @@ fn execute_derived_select(
     }
     let mut result = materialize_response_with_spill(inner_response, db.data_dir().to_path_buf())?;
     if !stmt.joins.is_empty() {
+        if let Some(response) =
+            extremum_join::grouped::try_annotate(db, txn, &stmt, &derived, &result)?
+        {
+            return Ok(response);
+        }
         if let SubQuery::Select(body) = &derived {
             result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
         }

@@ -1892,3 +1892,103 @@ fn derived_correlated_lookup_preserves_scalar_errors_and_snapshot() {
     let result = rows_of(support::execute_materialized(&e, &mut session, &over).unwrap());
     assert_eq!(result[2], vec![Value::Int(43)]);
 }
+
+#[test]
+fn derived_left_join_binding_preserves_fields_without_physical_search() {
+    use crate::engine::cbo::trace;
+    use crate::engine::executor::select::describe_select_columns;
+    use crate::mysql::protocol::{NOT_NULL_FLAG, UNSIGNED_FLAG};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE readings (k INT PRIMARY KEY, v BIGINT UNSIGNED NOT NULL, extra INT INVISIBLE)").unwrap();
+    let db = engine.db_for_tests();
+    let connection = u32::MAX - 2219;
+    let _trace = trace::activate(connection, true);
+    let parse = |sql: &str| {
+        let crate::parser::Statement::Select(stmt) = crate::parser::parse_statement(sql).unwrap()
+        else {
+            panic!("select")
+        };
+        stmt
+    };
+    for left in ["test.readings", "(SELECT * FROM test.readings)"] {
+        let sql = format!("SELECT l.*, r.v AS matched FROM {left} l LEFT JOIN (SELECT k,v FROM test.readings WHERE v>0) r ON l.k=r.k");
+        trace::begin(&sql);
+        let fields = describe_select_columns(db, &parse(&sql)).unwrap();
+        trace::complete_statement();
+        let events = trace::rows()[0][1].to_display_string();
+        assert_eq!(fields.len(), 3);
+        assert_ne!(fields[1].source.flags & NOT_NULL_FLAG, 0);
+        assert_eq!(fields[2].source.flags & NOT_NULL_FLAG, 0);
+        assert_ne!(fields[2].source.flags & UNSIGNED_FLAG, 0);
+        assert!(
+            events.contains("plan_selected") && !events.contains("physical_properties"),
+            "{events}"
+        );
+        let error =
+            describe_select_columns(db, &parse(&sql.replace("r.k", "r.missing"))).unwrap_err();
+        assert_eq!(error.code(), 1054);
+    }
+    trace::clear_connection(connection);
+}
+
+#[test]
+fn grouped_derived_extremum_reuses_finer_groups_and_rechecks_parameters() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let mut run =
+        |sql: &str| rows_of(support::execute_materialized(&e, &mut session, sql).unwrap());
+    e.execute(
+        "CREATE TABLE measurements(bucket INT, k VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, v INT)",
+    )
+    .unwrap();
+    e.execute("INSERT INTO measurements VALUES (1,'a',-2),(1,'A',3),(1,'A',3),(1,'b',NULL),(1,NULL,8),(2,'a',42)").unwrap();
+    let sql="SELECT l.*,r.peak FROM (SELECT * FROM measurements WHERE bucket=1 GROUP BY bucket,k,v) l LEFT JOIN (SELECT k,MAX(v) AS peak FROM measurements WHERE bucket=1 GROUP BY k) r ON r.k=l.k";
+    let rows = run(sql);
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert_eq!(
+            row[3],
+            if row[1] == Value::Null || row[2] == Value::Null {
+                Value::Null
+            } else {
+                Value::Int(3)
+            },
+            "{row:?}"
+        );
+    }
+    assert_eq!(status.snapshot().value(SessionCounter::CreatedTmpTables), 1);
+    let minimum = run(&sql.replace("MAX(v)", "MIN(v)"));
+    assert_eq!(minimum.iter().filter(|r| r[3] == Value::Int(-2)).count(), 2);
+    let mut run = |sql: &str| support::execute_materialized(&e, &mut session, sql).unwrap();
+    run(&format!(
+        "PREPARE q FROM '{}'",
+        sql.replace("bucket=1", "bucket=?")
+    ));
+    for (other, expected) in [(1, 3), (2, 42), (1, 3)] {
+        run(&format!("SET @a=1,@b={other}"));
+        let rows = rows_of(run("EXECUTE q USING @a,@b"));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter().filter(|r| r[3] == Value::Int(expected)).count(),
+            2
+        );
+    }
+    run("BEGIN");
+    run("INSERT INTO measurements VALUES (1,'a',50)");
+    assert_eq!(
+        rows_of(run(sql))
+            .iter()
+            .filter(|r| r[3] == Value::Int(50))
+            .count(),
+        3
+    );
+    run("ROLLBACK");
+    assert_eq!(rows_of(run(sql)), rows);
+}
