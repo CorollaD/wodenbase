@@ -8,6 +8,7 @@ pub(crate) mod sampling;
 pub(crate) use eval::aggregate_function_result_type;
 mod explain;
 pub(super) mod external_sort;
+pub(crate) mod extremum_join;
 pub(crate) mod fulltext_context;
 pub(crate) mod fulltext_functions;
 pub(crate) mod fulltext_row;
@@ -1178,10 +1179,10 @@ fn materialize_join_source_with_derived(
         // Set only missing metadata so catalog-backed and explicitly supplied
         // protocol sources remain authoritative.
         annotate_derived_column_collations(sub, &mut rs.columns);
-        crate::planner::apply_derived_column_aliases(
-            table_ref,
-            rs.columns.iter_mut().map(|column| &mut column.name),
-        )?;
+        if table_ref.name == "$nested_join_preserve" {
+            planner::shared_alias::restore_join_leaves(db, sub, &mut rs.columns)?;
+        }
+        publish_derived_columns(table_ref, sub, &[], &mut rs.columns)?;
         return Ok(MaterializedSource {
             alias: alias.clone(),
             // Keep the internal nested-join marker.  `source_to_plan_rows`
@@ -1314,10 +1315,7 @@ fn materialize_lateral_join_source_for_row(
             format!("could not materialise lateral derived JOIN '{alias}'"),
         ));
     };
-    crate::planner::apply_derived_column_aliases(
-        table_ref,
-        rs.columns.iter_mut().map(|column| &mut column.name),
-    )?;
+    publish_derived_columns(table_ref, derived, &[], &mut rs.columns)?;
     Ok(MaterializedSource {
         alias: alias.clone(),
         table_name: alias,
@@ -1412,10 +1410,7 @@ fn compile_scalar_lateral_projection(
         validate_select_static_collations(bound)?;
     }
     let mut columns = describe_subquery_columns(db, &bound)?;
-    crate::planner::apply_derived_column_aliases(
-        table,
-        columns.iter_mut().map(|column| &mut column.name),
-    )?;
+    publish_derived_columns(table, derived, &[], &mut columns)?;
     Ok(Some((columns, program)))
 }
 
@@ -1460,7 +1455,7 @@ fn nested_loop_lateral_join(
         // Bind types and names only. A synthetic NULL row is not an invocation.
         let bound = eval::bind_correlated_subquery_tree(db, derived, &null_left);
         let mut columns = describe_subquery_columns(db, &bound)?;
-        planner::apply_derived_column_aliases(table_ref, columns.iter_mut().map(|c| &mut c.name))?;
+        publish_derived_columns(table_ref, derived, &[], &mut columns)?;
         return Ok((
             Vec::new(),
             MaterializedSource {
@@ -1501,10 +1496,7 @@ fn nested_loop_lateral_join(
             let QueryResponse::ResultSet(mut rs) = response else {
                 unreachable!("materialized lateral SELECT must return rows");
             };
-            crate::planner::apply_derived_column_aliases(
-                table_ref,
-                rs.columns.iter_mut().map(|column| &mut column.name),
-            )?;
+            publish_derived_columns(table_ref, derived, &[], &mut rs.columns)?;
             MaterializedSource {
                 alias: alias.clone(),
                 table_name: alias.clone(),
@@ -2747,102 +2739,44 @@ fn mark_sources_by_column(col: &str, sources: &[MaterializedSource], mask: &mut 
 }
 
 fn expr_source_mask_walk(expr: &Expr, sources: &[MaterializedSource], mask: &mut u64) {
-    match expr {
-        Expr::Identifier(name) => mark_sources_by_column(name, sources, mask),
-        Expr::CompoundIdentifier(parts) => {
-            let col = parts.last().map(|s| s.as_str()).unwrap_or("");
-            if parts.len() >= 2 {
-                let q = parts[parts.len() - 2].as_str();
-                let mut matched = false;
-                for (i, s) in sources.iter().enumerate() {
-                    let bare = s
-                        .table_name
-                        .rsplit_once('.')
-                        .map(|(_, t)| t)
-                        .unwrap_or(s.table_name.as_str());
-                    if s.alias.eq_ignore_ascii_case(q) || bare.eq_ignore_ascii_case(q) {
-                        *mask |= 1u64 << i;
-                        matched = true;
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            match expr {
+                Expr::Identifier(name) => mark_sources_by_column(name, sources, mask),
+                Expr::CompoundIdentifier(parts) => {
+                    let col = parts.last().map(|s| s.as_str()).unwrap_or("");
+                    if parts.len() >= 2 {
+                        let q = parts[parts.len() - 2].as_str();
+                        let mut matched = false;
+                        for (i, s) in sources.iter().enumerate() {
+                            let bare = s
+                                .table_name
+                                .rsplit_once('.')
+                                .map(|(_, t)| t)
+                                .unwrap_or(s.table_name.as_str());
+                            if s.alias.eq_ignore_ascii_case(q) || bare.eq_ignore_ascii_case(q) {
+                                *mask |= 1u64 << i;
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            mark_sources_by_column(col, sources, mask);
+                        }
+                    } else {
+                        mark_sources_by_column(col, sources, mask);
                     }
                 }
-                if !matched {
-                    mark_sources_by_column(col, sources, mask);
-                }
-            } else {
-                mark_sources_by_column(col, sources, mask);
+                _ => {}
             }
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_source_mask_walk(expr, sources, mask),
-        Expr::Binary { left, right, .. } => {
-            expr_source_mask_walk(left, sources, mask);
-            expr_source_mask_walk(right, sources, mask);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_source_mask_walk(expr, sources, mask);
-            expr_source_mask_walk(low, sources, mask);
-            expr_source_mask_walk(high, sources, mask);
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_source_mask_walk(expr, sources, mask);
-            for e in list {
-                expr_source_mask_walk(e, sources, mask);
-            }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_source_mask_walk(expr, sources, mask);
-            expr_source_mask_walk(pattern, sources, mask);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                expr_source_mask_walk(o, sources, mask);
-            }
-            for c in conditions {
-                expr_source_mask_walk(c, sources, mask);
-            }
-            for r in results {
-                expr_source_mask_walk(r, sources, mask);
-            }
-            if let Some(e) = else_result {
-                expr_source_mask_walk(e, sources, mask);
-            }
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            for a in args {
-                expr_source_mask_walk(a, sources, mask);
-            }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            for a in args {
-                expr_source_mask_walk(a, sources, mask);
-            }
-            for p in partition_by {
-                expr_source_mask_walk(p, sources, mask);
-            }
-            for o in order_by {
-                expr_source_mask_walk(&o.expr, sources, mask);
-            }
-        }
-        // Literals, params, user variables, and subquery-bearing nodes
-        // contribute no source dependency here (subquery predicates are
-        // excluded from push-down by the caller).
-        _ => {}
-    }
+            // Subquery predicates are excluded from pushdown by the caller.
+            !matches!(
+                expr,
+                Expr::InSubquery { .. } | Expr::QuantifiedComparison { .. }
+            )
+        },
+        |_| {},
+    );
 }
 
 /// True when `e` is an `=` predicate that cleanly connects the already-joined
@@ -3498,6 +3432,7 @@ pub(super) fn prepare_select_for_planning(
                 .error("FULL JOIN LATERAL requires an independent SELECT on the right"));
         }
     }
+    planner::shared_alias::bind(db, stmt)?;
     planner::resolve_wildcard_order_ordinals(db, stmt)?;
     planner::resolve_join_using_natural(db, stmt)?;
     // GROUP BY alias references must be substituted on the executed
@@ -3808,7 +3743,7 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
             Arc::new(TableSchema::synthetic_for_planning(&source.name, &columns)),
         ));
     }
-    let resolve = |expr: &Expr| {
+    let resolve_column = |expr: &Expr| {
         use std::borrow::Cow;
         let (name, qualifier) = match expr {
             Expr::Identifier(name) => (name.as_str(), None),
@@ -3846,12 +3781,27 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
                 if found.is_some() {
                     return None;
                 }
-                found = Some(&schema.columns[index].data_type);
+                found = Some((schema.as_ref(), index));
             }
         }
         found
     };
+    let resolve =
+        |expr: &Expr| resolve_column(expr).map(|(table, index)| &table.columns[index].data_type);
     validate_select_collations_with(stmt, |expr| {
+        // Bind each explicit COLLATE against its own source, before the
+        // optimizer extracts ON/WHERE equality keys or removes empty inputs.
+        crate::parser::visit::try_inspect_value_expr::<QueryError>(expr, |node| {
+            if let Expr::Function { name, args, .. } = node {
+                if name.eq_ignore_ascii_case("COLLATE") {
+                    if let Some((schema, _)) = args.first().and_then(&resolve_column) {
+                        crate::engine::expr::validate_expr_collations(node, schema)?;
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
         crate::engine::expr::validate_expr_temporal_literals_with_resolver(expr, None, &resolve)
     })
 }
@@ -4008,6 +3958,7 @@ pub(super) fn execute_select(
             crate::engine::session_registry::ProcessState::RemovingDuplicates,
         )
     });
+    let shared_aliases = planner::shared_alias::bind(db, &mut stmt)?;
     // Some physical routes replace the projection with synthetic fields.
     // Retain result precision provenance from the SQL projection at entry.
     let decimal_outputs: smallvec::SmallVec<[usize; 4]> = if stmt
@@ -4031,7 +3982,7 @@ pub(super) fn execute_select(
     let mut response = with_session_registry(registry.clone(), || {
         self::eval::with_subquery_context(db, txn, || execute_select_inner(db, txn, stmt, registry))
     })?;
-    if !decimal_outputs.is_empty() {
+    if !decimal_outputs.is_empty() || !shared_aliases.is_empty() {
         let columns = match &mut response {
             QueryResponse::ResultSet(result) => Some(result.columns.as_mut_slice()),
             QueryResponse::SharedResultSet(result) => Some(Arc::make_mut(&mut result.columns)),
@@ -4039,6 +3990,7 @@ pub(super) fn execute_select(
             _ => None,
         };
         if let Some(columns) = columns {
+            planner::shared_alias::publish(columns, &shared_aliases);
             for index in decimal_outputs {
                 if let Some(column) = columns.get_mut(index) {
                     column.source.round_decimal_result = true;
@@ -4089,6 +4041,11 @@ fn execute_select_inner(
     // Normalize WHERE / HAVING / JOIN-ON before planning and execution so
     // every physical executor observes the same rewritten predicate tree.
     prepare_select_for_planning(db, &mut stmt)?;
+    // Derive the row bound from this execution's bindings and read schema.
+    // A template must never retain the first execution's offset or keys.
+    if !txn.dirty_read {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt);
+    }
     if crate::engine::expr::session_join_size_limit().is_some() {
         let planned = planner::plan_select(db, &stmt)?;
         plan::validate_join_size(&planned.physical)?;
@@ -4290,13 +4247,25 @@ fn execute_select_inner(
         .clone()
         .or_else(|| stmt.from.first().map(|source| source.name.clone()))
     else {
-        return execute_const_select(db, txn, &stmt);
+        let response = execute_const_select(db, txn, &stmt)?;
+        return Ok(plan::apply_merged_output(&stmt, response));
     };
     if !from_is_cte && !is_system_table_query(&table_name) {
         inject_order_limit_lower_bound(db, &mut stmt, &table_name)?;
     }
+    // A producer or an uncached prepared execution may have bindings
+    // without an owner cache key. Supply domains only for plan construction.
+    let plan_uncached = || {
+        crate::engine::params::with_current_params(|values, _| {
+            let build = || planner::plan_prepared_physical_select(db, &stmt);
+            match values {
+                Some(params) if !params.is_empty() => planner::with_planning_params(params, build),
+                _ => build(),
+            }
+        })
+    };
     if from_is_cte && !cte_lookup_cache_candidate(&stmt) {
-        let physical = planner::plan_prepared_physical_select(db, &stmt)?;
+        let physical = plan_uncached()?;
         return execute_physical_select(db, txn, &stmt, &physical);
     }
     // Take the hint exactly once per SELECT, so nested subqueries don't
@@ -4321,7 +4290,7 @@ fn execute_select_inner(
         !db.read_definition_changed_since(txn) && !generate_series::needs_runtime_description(&stmt)
     });
     if from_is_cte && plan_hint.is_none() {
-        let physical = planner::plan_prepared_physical_select(db, &stmt)?;
+        let physical = plan_uncached()?;
         return execute_physical_select(db, txn, &stmt, &physical);
     }
     if let Some(hint) = plan_hint {
@@ -4415,7 +4384,7 @@ fn execute_select_inner(
 
     let compiled = crate::engine::cache::CompiledSelectPlan::new(
         Arc::new(stmt.clone()),
-        Arc::new(planner::plan_prepared_physical_select(db, &stmt)?),
+        Arc::new(plan_uncached()?),
         smallvec::SmallVec::new(),
         smallvec::SmallVec::new(),
         0,
@@ -4745,12 +4714,47 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
     let alias_map = derived_projection_alias_map(&inner.projection)?;
     let derived_ref = select.from.first()?;
     let derived_qualifier = derived_ref.alias.as_deref().unwrap_or(&derived_ref.name);
+    if !derived_ref.column_aliases.is_empty() || derived_ref.has_no_merge_hint(&select.query_hints)
+    {
+        return None;
+    }
     let mut flat = inner.clone();
+    // Flattening removes the table reference. Retain the origin of each
+    // direct output for compiled execution, including explicitly aliased slots.
+    let publish = planner::derived_publishes_names(select.derived.as_ref()?);
+    let mut slots = Vec::new();
     flat.projection = select
         .projection
         .iter()
-        .map(|item| rewrite_select_item_for_derived(item, &alias_map, derived_qualifier))
+        .enumerate()
+        .map(|(index, item)| {
+            let SelectItem::Expr { expr, alias } = item else {
+                return None;
+            };
+            let rewritten = rewrite_expr_for_derived(expr, &alias_map, derived_qualifier)?;
+            let mut label = alias.clone();
+            if let Some(reference) =
+                derived_column_reference_name(expr, &alias_map, derived_qualifier)
+            {
+                let (_, name) = alias_map.get(&reference.to_ascii_lowercase())?;
+                label.get_or_insert_with(|| if publish { name.to_string() } else { reference });
+                if !inner.inlined_cte {
+                    slots.push((index, Arc::clone(name)));
+                }
+            }
+            Some(SelectItem::Expr {
+                expr: rewritten,
+                alias: label,
+            })
+        })
         .collect::<Option<Vec<_>>>()?;
+    if !slots.is_empty() {
+        flat.merged_output = Some(Arc::new(crate::parser::MergedOutput {
+            table: derived_qualifier.to_owned(),
+            publish,
+            slots,
+        }));
+    }
     flat.selection = combine_optional_filters(
         inner.selection.clone(),
         rewrite_optional_expr_for_derived(
@@ -4788,8 +4792,10 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
     Some(flat)
 }
 
-fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<String, Expr>> {
-    let mut map = HashMap::new();
+type DerivedAliases<'a> = HashMap<String, (&'a Expr, Arc<str>)>;
+
+fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<DerivedAliases<'_>> {
+    let mut map = DerivedAliases::new();
     for item in projection {
         let SelectItem::Expr { expr, alias } = item else {
             return None;
@@ -4798,9 +4804,9 @@ fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<Str
         let key = name.to_ascii_lowercase();
         match map.entry(key) {
             Entry::Vacant(slot) => {
-                slot.insert(expr.clone());
+                slot.insert((expr, Arc::from(name)));
             }
-            Entry::Occupied(existing) if expr_semantically_eq(existing.get(), expr) => {}
+            Entry::Occupied(existing) if expr_semantically_eq(existing.get().0, expr) => {}
             Entry::Occupied(_) => return None,
         }
     }
@@ -4811,27 +4817,9 @@ fn derived_projection_alias_map(projection: &[SelectItem]) -> Option<HashMap<Str
     }
 }
 
-fn rewrite_select_item_for_derived(
-    item: &SelectItem,
-    alias_map: &HashMap<String, Expr>,
-    derived_qualifier: &str,
-) -> Option<SelectItem> {
-    let SelectItem::Expr { expr, alias } = item else {
-        return None;
-    };
-    let rewritten = rewrite_expr_for_derived(expr, alias_map, derived_qualifier)?;
-    let alias = alias
-        .clone()
-        .or_else(|| derived_column_reference_name(expr, alias_map, derived_qualifier));
-    Some(SelectItem::Expr {
-        expr: rewritten,
-        alias,
-    })
-}
-
 fn derived_column_reference_name(
     expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<String> {
     match expr {
@@ -4866,7 +4854,7 @@ fn combine_optional_filters(left: Option<Expr>, right: Option<Expr>) -> Option<E
 
 fn rewrite_optional_expr_for_derived(
     expr: Option<&Expr>,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<Option<Expr>> {
     match expr {
@@ -4881,13 +4869,13 @@ fn rewrite_optional_expr_for_derived(
 
 fn rewrite_expr_for_derived(
     expr: &Expr,
-    alias_map: &HashMap<String, Expr>,
+    alias_map: &DerivedAliases<'_>,
     derived_qualifier: &str,
 ) -> Option<Expr> {
     crate::parser::visit::try_map_value_expr(expr, &mut |node| match node {
         Expr::Identifier(name) => alias_map
             .get(&name.to_ascii_lowercase())
-            .cloned()
+            .map(|(expr, _)| (*expr).clone())
             .map(Some)
             .ok_or(()),
         Expr::CompoundIdentifier(parts)
@@ -4895,7 +4883,7 @@ fn rewrite_expr_for_derived(
         {
             alias_map
                 .get(&parts[1].to_ascii_lowercase())
-                .cloned()
+                .map(|(expr, _)| (*expr).clone())
                 .map(Some)
                 .ok_or(())
         }
@@ -4947,8 +4935,8 @@ fn derived_inner_expr_unsafe(expr: &Expr) -> bool {
 /// assignment once per input row even though the outer aggregate does not
 /// consume the projected value.
 fn expr_has_observable_side_effect(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
+    crate::parser::visit::any_expr(expr, |expr| match expr {
+        Expr::Function { name, .. } => {
             crate::engine::http::is_function(name)
                 || crate::engine::expr::function_has_external_effect(name)
                 || matches!(
@@ -4965,83 +4953,17 @@ fn expr_has_observable_side_effect(expr: &Expr) -> bool {
                         | "RELEASE_ALL_LOCKS"
                         | "LOAD_FILE"
                 )
-                || args.iter().any(expr_has_observable_side_effect)
         }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_has_observable_side_effect(expr),
-        Expr::Binary { left, right, .. }
-        | Expr::Like {
-            expr: left,
-            pattern: right,
+        // Stop before entering another query block.
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedComparison {
+            right: QuantifiedComparisonRight::Subquery(_),
             ..
-        } => expr_has_observable_side_effect(left) || expr_has_observable_side_effect(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_observable_side_effect(expr)
-                || list.iter().any(expr_has_observable_side_effect)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_observable_side_effect(expr)
-                || expr_has_observable_side_effect(low)
-                || expr_has_observable_side_effect(high)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expr_has_observable_side_effect)
-                || conditions.iter().any(expr_has_observable_side_effect)
-                || results.iter().any(expr_has_observable_side_effect)
-                || else_result
-                    .as_deref()
-                    .is_some_and(expr_has_observable_side_effect)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_has_observable_side_effect),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_observable_side_effect(left)
-                || match right {
-                    QuantifiedComparisonRight::List(items) => {
-                        items.iter().any(expr_has_observable_side_effect)
-                    }
-                    QuantifiedComparisonRight::Subquery(_) => true,
-                }
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                frame,
-                ..
-            } = spec.as_ref();
-
-            args.iter()
-                .chain(partition_by)
-                .any(expr_has_observable_side_effect)
-                || order_by
-                    .iter()
-                    .any(|item| expr_has_observable_side_effect(&item.expr))
-                || frame.as_ref().is_some_and(|frame| {
-                    [&frame.start, &frame.end]
-                        .into_iter()
-                        .any(|bound| match bound {
-                            crate::parser::WindowFrameBound::Preceding(expr)
-                            | crate::parser::WindowFrameBound::Following(expr) => {
-                                expr_has_observable_side_effect(expr)
-                            }
-                            _ => false,
-                        })
-                })
-        }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        } => true,
         _ => false,
-    }
+    })
 }
 
 fn select_item_has_window(item: &SelectItem) -> bool {
@@ -5049,46 +4971,12 @@ fn select_item_has_window(item: &SelectItem) -> bool {
 }
 
 pub(super) fn expr_has_window(expr: &Expr) -> bool {
-    match expr {
-        Expr::WindowFunction { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_window(expr)
-        }
-        Expr::Binary { left, right, .. } => expr_has_window(left) || expr_has_window(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_window(expr) || list.iter().any(expr_has_window)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_window(left)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(subquery) => select_has_window(subquery),
-                    QuantifiedComparisonRight::List(list) => list.iter().any(expr_has_window),
-                }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_window(expr) || expr_has_window(low) || expr_has_window(high),
-        Expr::Function { args, .. } => args.iter().any(expr_has_window),
-        Expr::Like { expr, pattern, .. } => expr_has_window(expr) || expr_has_window(pattern),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|expr| expr_has_window(expr))
-                || conditions.iter().any(expr_has_window)
-                || results.iter().any(expr_has_window)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|expr| expr_has_window(expr))
-        }
-        Expr::InSubquery { expr, subquery, .. } => {
-            expr_has_window(expr) || select_has_window(subquery)
-        }
-        Expr::Subquery(subquery) | Expr::Exists { subquery, .. } => select_has_window(subquery),
-        _ => false,
-    }
+    crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| matches!(node, Expr::WindowFunction { .. }),
+        crate::parser::visit::scalar_query_operand_children,
+        select_has_window,
+    )
 }
 
 fn select_has_window(select: &Select) -> bool {
@@ -5730,6 +5618,17 @@ pub(crate) fn describe_select_columns(
     db: &Database,
     stmt: &Select,
 ) -> Result<Vec<Column>, QueryError> {
+    if planner::shared_alias::has_collision(stmt) {
+        let mut bound = stmt.clone();
+        let aliases = planner::shared_alias::bind(db, &mut bound)?;
+        let mut columns = describe_distinct_sources(db, &bound)?;
+        planner::shared_alias::publish(&mut columns, &aliases);
+        return Ok(columns);
+    }
+    describe_distinct_sources(db, stmt)
+}
+
+fn describe_distinct_sources(db: &Database, stmt: &Select) -> Result<Vec<Column>, QueryError> {
     // USING/NATURAL publish merged columns. Bind that projection before any
     // metadata-only shortcut concatenates the independent source fields.
     if planner::select_has_join_using_natural(stmt) {
@@ -5783,10 +5682,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
         let mut stubs = std::collections::HashMap::new();
         let mut describe_source = |table: &mut TableRef, subquery: &SubQuery| {
             let mut columns = describe_subquery_columns(db, subquery)?;
-            crate::planner::apply_derived_column_aliases(
-                table,
-                columns.iter_mut().map(|column| &mut column.name),
-            )?;
+            publish_derived_columns(table, subquery, &stmt.query_hints, &mut columns)?;
             let key = super::cte::next_inline_derived_name();
             table.alias.get_or_insert_with(|| table.name.clone());
             table.name = key.clone();
@@ -5837,10 +5733,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                     }
                 })?;
                 let mut columns = columns;
-                crate::planner::apply_derived_column_aliases(
-                    &join.table,
-                    columns.iter_mut().map(|c| &mut c.name),
-                )?;
+                publish_derived_columns(&join.table, &subquery, &stmt.query_hints, &mut columns)?;
                 let key = super::cte::next_inline_derived_name();
                 join.table
                     .alias
@@ -5874,10 +5767,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
             generate_series: None,
             graph_table: None,
         });
-        crate::planner::apply_derived_column_aliases(
-            &table_ref,
-            inner_columns.iter_mut().map(|column| &mut column.name),
-        )?;
+        publish_derived_columns(&table_ref, derived, &stmt.query_hints, &mut inner_columns)?;
         let plan = PhysicalPlan::CteScan {
             name: table_ref.name.clone(),
             alias: table_ref.alias.clone(),
@@ -6026,8 +5916,11 @@ fn describe_nested_join_columns(db: &Database, stmt: &Select) -> Result<Vec<Colu
                 },
             )?
         };
-        if derived.is_some() {
-            planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
+        if let Some(sub) = derived {
+            if table.name == "$nested_join_preserve" {
+                planner::shared_alias::restore_join_leaves(db, sub, &mut columns)?;
+            }
+            publish_derived_columns(table, sub, &[], &mut columns)?;
         }
         let bare_table = table.name.rsplit('.').next().unwrap_or(&table.name);
         let alias = table.alias.as_deref().unwrap_or(bare_table);
@@ -6926,15 +6819,34 @@ fn bridge_join_derived_to_ctes(
     mut stmt: Select,
     registry: &SessionRegistry,
 ) -> Result<QueryResponse, QueryError> {
+    // Materializing a child must not consume the outer block's cache key.
+    // Keep the collected view dependencies when resuming the parent.
+    let parent = crate::engine::cache::take_query_hint();
     let mut additional = std::collections::HashMap::new();
-    for join in stmt.joins.iter_mut() {
+    for (ordinal, join) in stmt.joins.iter_mut().enumerate() {
         let Some(derived) = join.derived.take() else {
             continue;
         };
-        let mut inner = crate::engine::executor::dispatch::execute_subquery_response(
-            db, txn, &derived, registry,
-        )?;
-        rename_derived_response(&join.table, &mut inner)?;
+        let execute = || {
+            crate::engine::executor::dispatch::execute_subquery_response(
+                db, txn, &derived, registry,
+            )
+        };
+        let simple = derived.as_select().is_some_and(|child| {
+            child.derived.is_none()
+                && child.joins.is_empty()
+                && child.from.len() == 1
+                && !crate::engine::executor::dispatch::select_has_window_functions(child)
+        });
+        let mut inner = if let Some(parent) = parent.as_ref().filter(|_| simple) {
+            let mut hint = parent.clone();
+            hint.normalized_sql =
+                Arc::from(format!("{}:join-derived:{ordinal}", parent.normalized_sql));
+            crate::engine::cache::with_resumed_query_hint(hint, execute)?
+        } else {
+            execute()?
+        };
+        rename_derived_response(&join.table, &derived, &stmt.query_hints, &mut inner)?;
         let alias = join
             .table
             .alias
@@ -6954,7 +6866,15 @@ fn bridge_join_derived_to_ctes(
     }
     // Extend (not replace) the active registry so an enclosing `WITH` stays
     // visible to the re-dispatched body and to sibling join sources.
-    super::cte::with_cte_registry_extended(additional, || execute_select(db, txn, stmt, registry))
+    let execute = || {
+        super::cte::with_cte_registry_extended(additional, || {
+            execute_select(db, txn, stmt, registry)
+        })
+    };
+    match parent {
+        Some(hint) => crate::engine::cache::with_resumed_query_hint(hint, execute),
+        None => execute(),
+    }
 }
 
 /// Materialise independent scalar derived sources concurrently, bounded by
@@ -7051,6 +6971,7 @@ fn try_bridge_scalar_derived_parallel(
     #[derive(Clone)]
     struct Job {
         index: usize,
+        table: Option<TableRef>,
         alias: String,
         derived: crate::parser::SubQuery,
     }
@@ -7068,6 +6989,7 @@ fn try_bridge_scalar_derived_parallel(
         }
         jobs.push(Job {
             index: jobs.len(),
+            table: stmt.from.first().cloned(),
             alias,
             derived,
         });
@@ -7085,6 +7007,7 @@ fn try_bridge_scalar_derived_parallel(
         join.table.alias = Some(alias.clone());
         jobs.push(Job {
             index: jobs.len(),
+            table: Some(join.table.clone()),
             alias,
             derived,
         });
@@ -7120,13 +7043,16 @@ fn try_bridge_scalar_derived_parallel(
                         return Ok(());
                     };
                     let result = context.run(&db, || {
-                        let response =
+                        let mut response =
                             crate::engine::executor::dispatch::execute_subquery_response(
                                 &db,
                                 txn,
                                 &job.derived,
                                 registry,
                             )?;
+                        if let Some(table) = &job.table {
+                            rename_derived_response(table, &job.derived, &[], &mut response)?;
+                        }
                         materialize_response_with_spill(response, db.data_dir().to_path_buf())
                     });
                     match result {
@@ -7273,8 +7199,30 @@ pub(super) fn extract_window_topk_filter(filter: &Expr) -> Option<(String, usize
     }
 }
 
-fn rename_derived_response(
+pub(in crate::engine::executor) fn publish_derived_columns(
     table: &TableRef,
+    query: &SubQuery,
+    hints: &[crate::parser::QueryHint],
+    columns: &mut [Column],
+) -> Result<(), QueryError> {
+    planner::apply_derived_column_aliases(table, columns.iter_mut().map(|c| &mut c.name))?;
+    if table.name == "$nested_join_preserve" || query.as_select().is_some_and(|s| s.inlined_cte) {
+        return Ok(());
+    }
+    let publish = planner::derived_publishes_names(query) && !table.has_no_merge_hint(hints);
+    let alias = table.alias.as_ref().unwrap_or(&table.name);
+    for column in columns {
+        column
+            .source
+            .publish_derived(alias, Arc::from(column.name.as_str()), publish);
+    }
+    Ok(())
+}
+
+pub(in crate::engine::executor) fn rename_derived_response(
+    table: &TableRef,
+    query: &SubQuery,
+    hints: &[crate::parser::QueryHint],
     response: &mut QueryResponse,
 ) -> Result<(), QueryError> {
     let columns = match response {
@@ -7286,10 +7234,7 @@ fn rename_derived_response(
                 .error("derived query did not return columns"))
         }
     };
-    crate::planner::apply_derived_column_aliases(
-        table,
-        columns.iter_mut().map(|column| &mut column.name),
-    )
+    publish_derived_columns(table, query, hints, columns)
 }
 
 fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
@@ -7312,10 +7257,10 @@ fn cte_lookup_cache_candidate(stmt: &Select) -> bool {
         })
 }
 
-/// Reuse only transparent CTE scans and complete primary-key lookup chains.
-/// Such a graph embeds no CTE values or runtime filters. Every execution
-/// compares the complete materialized descriptors and opens the current store;
-/// ordinary catalog dependencies validate all lookup tables independently.
+/// A transparent CTE scan opens the current store on every execution. Check
+/// the complete descriptor and cardinality before reusing a lookup chain or
+/// an equijoin against a materialized dimension. The other subtree is a
+/// catalog plan with its own normal dependency and access-cost validation.
 fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
     fn column(expr: &Expr) -> bool {
         matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
@@ -7342,7 +7287,32 @@ fn reusable_cte_lookup_pipeline(plan: &PhysicalPlan) -> bool {
         {
             reusable_cte_lookup_pipeline(input)
         }
-        PhysicalPlan::Sort {
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type: crate::parser::JoinType::Left,
+            left_keys,
+            right_keys,
+            residual: None,
+            ..
+        } if matches!(right.as_ref(), PhysicalPlan::CteScan { .. })
+            && left_keys.iter().chain(right_keys).all(column)
+            && !plan_contains_cte_scan(left) =>
+        {
+            reusable_cte_lookup_pipeline(right)
+        }
+        PhysicalPlan::Filter {
+            input, predicate, ..
+        } if !crate::parser::visit::value_expr_contains_subquery(predicate) => {
+            reusable_cte_lookup_pipeline(input)
+        }
+        PhysicalPlan::TopK {
+            input,
+            order_by,
+            dedup_projection: None,
+            ..
+        }
+        | PhysicalPlan::Sort {
             input, order_by, ..
         } if order_by.iter().all(|order| column(&order.expr)) => {
             reusable_cte_lookup_pipeline(input)
@@ -7449,7 +7419,7 @@ fn execute_derived_select(
         None => execute_inner(),
     }?;
     if let Some(table) = stmt.from.first() {
-        rename_derived_response(table, &mut inner_response)?;
+        rename_derived_response(table, &derived, &stmt.query_hints, &mut inner_response)?;
     }
     if let Some(spec) = derived_frequency_spec {
         let (columns, mut cursor) =
@@ -8195,53 +8165,20 @@ pub(crate) fn execute_const_select(
 /// `SELECT (SELECT SUM(x) FROM t)` is a plain scalar-subquery projection, not
 /// an implicit aggregate over the outer empty row.
 pub(super) fn expr_has_toplevel_aggregate(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, args, .. } => {
-            planner::is_aggregate_function(name) || args.iter().any(expr_has_toplevel_aggregate)
-        }
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_toplevel_aggregate(expr)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_has_toplevel_aggregate(left) || expr_has_toplevel_aggregate(right)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_has_toplevel_aggregate(expr) || list.iter().any(expr_has_toplevel_aggregate)
-        }
-        Expr::Tuple(items) => items.iter().any(expr_has_toplevel_aggregate),
-        // Only the left operand belongs to this block; the subquery does not.
-        Expr::Subquery(_) => planner::has_aggregate_expr(expr),
-        Expr::InSubquery { expr, .. } => expr_has_toplevel_aggregate(expr),
-        Expr::QuantifiedComparison { left, .. } => expr_has_toplevel_aggregate(left),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_toplevel_aggregate(expr)
-                || expr_has_toplevel_aggregate(low)
-                || expr_has_toplevel_aggregate(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_has_toplevel_aggregate(expr) || expr_has_toplevel_aggregate(pattern)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .is_some_and(|e| expr_has_toplevel_aggregate(e))
-                || conditions.iter().any(expr_has_toplevel_aggregate)
-                || results.iter().any(expr_has_toplevel_aggregate)
-                || else_result
-                    .as_ref()
-                    .is_some_and(|e| expr_has_toplevel_aggregate(e))
-        }
-        // Subquery / Exists and everything else: do not descend into nested
-        // query blocks.
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } => planner::is_aggregate_function(name),
+            Expr::Subquery(_) => planner::has_aggregate_expr(node),
+            // Only the left operand belongs to this aggregate search.
+            Expr::QuantifiedComparison { left, .. } => expr_has_toplevel_aggregate(left),
+            _ => false,
+        },
+        |node| {
+            crate::parser::visit::scalar_expr_children(node)
+                || matches!(node, Expr::Tuple(_) | Expr::InSubquery { .. })
+        },
+    )
 }
 
 /// Evaluate a FROM-less (or `FROM DUAL` / single-row-constant-derived-table)
@@ -8412,74 +8349,12 @@ fn execute_const_aggregate_select(
 }
 
 fn first_column_ref(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Identifier(name) => Some(name.clone()),
-        Expr::CompoundIdentifier(parts) => Some(parts.join(".")),
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            first_column_ref(expr)
-        }
-        Expr::Subquery(_) => None,
-        Expr::Binary { left, right, .. } => {
-            first_column_ref(left).or_else(|| first_column_ref(right))
-        }
-        Expr::InList { expr, list, .. } => {
-            first_column_ref(expr).or_else(|| list.iter().find_map(first_column_ref))
-        }
-        Expr::InSubquery { expr, .. } => first_column_ref(expr),
-        Expr::QuantifiedComparison { left, right, .. } => {
-            first_column_ref(left).or_else(|| match right {
-                QuantifiedComparisonRight::Subquery(_) => None,
-                QuantifiedComparisonRight::List(list) => list.iter().find_map(first_column_ref),
-            })
-        }
-        Expr::Exists { .. } => None,
-        Expr::Between {
-            expr, low, high, ..
-        } => first_column_ref(expr)
-            .or_else(|| first_column_ref(low))
-            .or_else(|| first_column_ref(high)),
-        Expr::Like { expr, pattern, .. } => {
-            first_column_ref(expr).or_else(|| first_column_ref(pattern))
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => operand
-            .as_deref()
-            .and_then(first_column_ref)
-            .or_else(|| conditions.iter().find_map(first_column_ref))
-            .or_else(|| results.iter().find_map(first_column_ref))
-            .or_else(|| else_result.as_deref().and_then(first_column_ref)),
-        Expr::Function { args, .. } => args.iter().find_map(first_column_ref),
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-            args.iter()
-                .find_map(first_column_ref)
-                .or_else(|| partition_by.iter().find_map(first_column_ref))
-                .or_else(|| {
-                    order_by
-                        .iter()
-                        .find_map(|order| first_column_ref(&order.expr))
-                })
-        }
-        Expr::Tuple(items) => items.iter().find_map(first_column_ref),
-        Expr::GroupKeyRef { expr, .. } => first_column_ref(expr),
-        Expr::Wildcard
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. }
-        | Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Grouping(_) => None,
-    }
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Identifier(name) => Err(name.clone()),
+        Expr::CompoundIdentifier(parts) => Err(parts.join(".")),
+        _ => Ok(true),
+    })
+    .err()
 }
 
 pub(super) fn execute_system_select(
@@ -8729,7 +8604,7 @@ pub(crate) fn system_rows_capacity_bytes(rows: &Vec<Vec<Value>>) -> usize {
     bytes
 }
 
-fn diagnostic_scan_request(
+pub(super) fn diagnostic_scan_request(
     filter: Option<&Expr>,
 ) -> crate::engine::information_schema::SystemScanRequest {
     let filter = filter
@@ -8741,6 +8616,7 @@ fn diagnostic_scan_request(
         table_schema: filter.table_schema,
         table_name: filter.table_name,
         column_name: filter.column_name,
+        column_candidates: filter.column_candidates,
         storage_id: filter.storage_id,
         equalities: filter.equalities,
     }
@@ -8752,6 +8628,7 @@ struct ZoneMapDiagnosticFilter {
     table_name: Option<String>,
     storage_id: Option<u64>,
     column_name: Option<String>,
+    column_candidates: Vec<String>,
     equalities: Vec<(String, Value)>,
 }
 
@@ -8816,6 +8693,33 @@ fn zone_map_diagnostic_filter(expr: &Expr) -> Option<ZoneMapDiagnosticFilter> {
                         }
                     }
                     _ => {}
+                }
+                true
+            }
+            // Only push a positive, bounded list of plain text constants.
+            // A numeric member can coerce every column name to a number.
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } if identifier(expr).is_some_and(|n| n.eq_ignore_ascii_case("column_name"))
+                && (1..=16).contains(&list.len()) =>
+            {
+                let names: Option<Vec<_>> = list
+                    .iter()
+                    .map(|e| {
+                        let value = literal(e)?;
+                        if !matches!(value, Value::String(_) | Value::SmallString(_)) {
+                            return None;
+                        }
+                        let name = crate::types::value_str(&value)?;
+                        (name.len() <= 64
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                        .then(|| name.to_owned())
+                    })
+                    .collect();
+                if let Some(names) = names {
+                    filter.column_candidates = names;
                 }
                 true
             }

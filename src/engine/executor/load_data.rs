@@ -8869,7 +8869,8 @@ mod tests {
             input.push_str(tail);
             let mut outputs = Vec::new();
             for degree in [1, 4] {
-                let table = format!("warn_{case}_{degree}");
+                // Compare full diagnostics, including the target table identity.
+                let table = format!("warn_{case}");
                 engine.execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY, n TINYINT NOT NULL, amount DECIMAL(8,2), note VARCHAR(8))")).unwrap();
                 let before = engine.db.load_shadow_perf_snapshot()[0];
                 let diagnostics = import_local_for_test(&engine, &table, degree, &input);
@@ -8885,7 +8886,13 @@ mod tests {
                 else {
                     panic!("expected rows")
                 };
+                if case == "range" {
+                    let details = diagnostics.1.iter().next().unwrap().details().unwrap();
+                    assert_eq!(details.table.as_deref(), Some(table.as_str()));
+                    assert_eq!(details.row_number, Some(5001));
+                }
                 outputs.push((rows.rows, diagnostics));
+                engine.execute(&format!("DROP TABLE {table}")).unwrap();
             }
             assert_eq!(outputs[0], outputs[1], "case={case}");
         }

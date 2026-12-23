@@ -134,18 +134,42 @@ pub(crate) fn rewrite_enum_set_numeric_semantics(db: &Database, select: &mut Sel
         }
     }
     if let Some(selection) = select.selection.as_mut() {
+        rewrite_truth_operand(selection, &columns);
         rewrite_enum_set_function_numeric_args(selection, &columns);
         rewrite_enum_set_comparisons(selection, &columns);
     }
     if let Some(having) = select.having.as_mut() {
+        rewrite_truth_operand(having, &columns);
         rewrite_enum_set_function_numeric_args(having, &columns);
         rewrite_enum_set_comparisons(having, &columns);
     }
     for join in &mut select.joins {
         if let Some(condition) = join.condition.as_mut() {
+            rewrite_truth_operand(condition, &columns);
             rewrite_enum_set_function_numeric_args(condition, &columns);
             rewrite_enum_set_comparisons(condition, &columns);
         }
+    }
+}
+
+// Storage exposes display strings. Resolve bare predicates while the
+// declaration is still available, including the empty SET and ENUM index 0.
+fn rewrite_truth_operand(expr: &mut Expr, columns: &EnumSetColumns) {
+    if let Some(entry) = columns.resolve(expr) {
+        // Testing zero needs neither a member lookup nor a copy of the
+        // declaration for every predicate. Keep the original value for NULL
+        // and for ENUM's distinction between error zero and a declared ''.
+        let name = if entry.is_set {
+            "__SET_TRUTH"
+        } else {
+            "__ENUM_TRUTH"
+        };
+        let source = std::mem::replace(expr, Expr::Literal(crate::parser::Literal::Null));
+        *expr = Expr::Function {
+            name: name.into(),
+            args: vec![source],
+            distinct: false,
+        };
     }
 }
 
@@ -192,6 +216,13 @@ pub(super) fn rewrite_enum_set_function_numeric_args(expr: &mut Expr, columns: &
                 }
             }
             if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "IF" | "__IS_TRUE" | "__IS_FALSE"
+            ) {
+                if let Some(first) = args.first_mut() {
+                    rewrite_truth_operand(first, columns);
+                }
+            } else if matches!(
                 name.to_ascii_uppercase().as_str(),
                 "ELT" | "MAKE_SET" | "EXPORT_SET"
             ) {
@@ -278,7 +309,9 @@ pub(super) fn rewrite_enum_set_function_numeric_args(expr: &mut Expr, columns: &
             }
         }
         Expr::Unary { expr, op } => {
-            if matches!(
+            if matches!(op, crate::parser::UnaryOp::Not) {
+                rewrite_truth_operand(expr, columns);
+            } else if matches!(
                 op,
                 crate::parser::UnaryOp::Neg | crate::parser::UnaryOp::BitNot
             ) {
@@ -292,7 +325,10 @@ pub(super) fn rewrite_enum_set_function_numeric_args(expr: &mut Expr, columns: &
             rewrite_enum_set_function_numeric_args(expr, columns)
         }
         Expr::Binary { left, op, right } => {
-            if matches!(
+            if matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Xor) {
+                rewrite_truth_operand(left, columns);
+                rewrite_truth_operand(right, columns);
+            } else if matches!(
                 op,
                 BinaryOp::Add
                     | BinaryOp::Sub
@@ -345,6 +381,10 @@ pub(super) fn rewrite_enum_set_function_numeric_args(expr: &mut Expr, columns: &
         } => {
             if let Some(operand) = operand {
                 rewrite_enum_set_function_numeric_args(operand, columns);
+            } else {
+                for condition in conditions.iter_mut() {
+                    rewrite_truth_operand(condition, columns);
+                }
             }
             for child in conditions.iter_mut().chain(results.iter_mut()) {
                 rewrite_enum_set_function_numeric_args(child, columns);
@@ -698,10 +738,12 @@ pub(crate) fn rewrite_enum_set_dml(db: &Database, statement: &mut crate::parser:
                 rewrite(&mut assignment.value);
             }
             if let Some(expr) = &mut stmt.selection {
+                rewrite_truth_operand(expr, &columns);
                 rewrite(expr);
             }
             for join in &mut stmt.joins {
                 if let Some(expr) = &mut join.condition {
+                    rewrite_truth_operand(expr, &columns);
                     rewrite(expr);
                 }
             }
@@ -714,10 +756,12 @@ pub(crate) fn rewrite_enum_set_dml(db: &Database, statement: &mut crate::parser:
                 }
             }
             if let Some(expr) = &mut stmt.selection {
+                rewrite_truth_operand(expr, &columns);
                 rewrite(expr);
             }
             for join in &mut stmt.joins {
                 if let Some(expr) = &mut join.condition {
+                    rewrite_truth_operand(expr, &columns);
                     rewrite(expr);
                 }
             }

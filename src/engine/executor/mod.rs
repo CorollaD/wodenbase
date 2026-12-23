@@ -3232,6 +3232,9 @@ impl StorageQueryEngine {
         {
             session.expression_registry = Some(Arc::downgrade(&self.registry));
         }
+        if session.expression_database.as_ptr() != Arc::as_ptr(&self.db) {
+            session.expression_database = Arc::downgrade(&self.db);
+        }
     }
 
     fn execute_with_operation(
@@ -4030,7 +4033,10 @@ impl QueryEngine for StorageQueryEngine {
         let Statement::Select(select) = statement else {
             return true;
         };
-        if select.derived.is_some() || !select.joins.is_empty() || select.from.len() > 1 {
+        if !select.joins.is_empty() {
+            return select::extremum_join::endpoint_table(&self.db, session, select).is_none();
+        }
+        if select.derived.is_some() || select.from.len() > 1 {
             return true;
         }
         select.from.first().is_some_and(|table| {
@@ -4995,6 +5001,22 @@ impl QueryEngine for StorageQueryEngine {
                         })
                     });
                 (result, QueryLogMetadata::default())
+            }
+            Statement::Select(select)
+                if tx::can_use_read_only_select(session, select)
+                    && select::extremum_join::candidate(select) =>
+            {
+                // Keep exact COM_QUERY literals. A contended retry can reparse
+                // the source instead of copying a wide projection twice.
+                let (result, waits) = self.execute_statement_with_lock_wait_reparse(
+                    session,
+                    (*statement).clone(),
+                    sql,
+                );
+                (
+                    result,
+                    QueryLogMetadata::default().with_lock_wait_stats(waits),
+                )
             }
             _ => self.execute_with_log_metadata_parsed(session, sql, (*statement).clone()),
         };
@@ -7405,7 +7427,12 @@ impl StorageQueryEngine {
             };
             let mut statement = match self.parse_cached_statement(session, child_sql) {
                 Ok(statement) => (*statement).clone(),
-                Err(error) => return (Err(error), metadata),
+                Err(error) => {
+                    return (
+                        Err(error.rebase_sql_position(sql, base + range.start)),
+                        metadata,
+                    )
+                }
             };
             if let Err(err) = validate_text_bind_markers(child_sql, &statement) {
                 return (Err(err), metadata);
@@ -8393,25 +8420,7 @@ fn process_state_for_sql(sql: &str) -> crate::engine::session_registry::ProcessS
 }
 
 fn parse_error_to_query_error(err: crate::parser::ParseError) -> QueryError {
-    if err.spec == crate::error::catalog::ER_WRONG_ARGUMENTS
-        || err.spec == crate::error::catalog::ER_INVALID_GROUP_FUNC_USE
-        || err.spec == crate::error::catalog::ER_PK_INDEX_CANT_BE_INVISIBLE
-        || err.spec == crate::error::catalog::ER_STACK_OVERRUN_NEED_MORE
-        || err.spec == crate::error::catalog::ER_TOO_HIGH_LEVEL_OF_NESTING_FOR_SELECT
-        || err.message.starts_with("invalid vector WITH ")
-        || err.message.starts_with("duplicate vector WITH ")
-    {
-        // This semantic validation and these resource bounds are detected
-        // while parsing, but have canonical standalone messages rather than
-        // syntax location/expectation details.
-        err.spec.error(err.message)
-    } else {
-        err.spec.error(if err.expected.is_empty() {
-            err.to_string()
-        } else {
-            format!("{}; expected {:?}", err, err.expected)
-        })
-    }
+    err.into_query_error()
 }
 
 fn is_lock_wait_pending(err: &QueryError) -> bool {

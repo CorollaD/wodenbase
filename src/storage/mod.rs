@@ -69,6 +69,7 @@ pub(crate) use core::set_update_delta_enabled_for_test;
 #[cfg(test)]
 pub(crate) use core::source_audit_vector_file;
 pub(crate) use core::DeferredCommit;
+pub(crate) use core::DeleteRecheck;
 pub(crate) use core::DmlIgnoreCoercionGuard;
 pub(crate) use core::ExactIndexVisibility;
 #[cfg(test)]

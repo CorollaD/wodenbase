@@ -3388,6 +3388,7 @@ fn integer_text_producers_keep_null_skip_full_bits_unicode_and_boundaries() {
         "FIND_IN_SET('a',x)",
         "FIND_IN_SET('',x)",
         "FIND_IN_SET('É',x)",
+        "FIND_IN_SET(12,x)",
     ] {
         checked_legacy_column(
             sql,
@@ -3396,6 +3397,7 @@ fn integer_text_producers_keep_null_skip_full_bits_unicode_and_boundaries() {
                 Value::Null,
                 Value::String("".into()),
                 Value::String(",a,A,,é,É".into()),
+                Value::String("1,12,2".into()),
                 Value::String("a文🙂ÀRobert Ashcraft".into()),
             ])],
         );
@@ -3565,6 +3567,23 @@ fn deep_numeric_contract_binding_remains_linear_when_unsigned_kernels_decline() 
         let _ = program.has_column_contract(&schema);
         let visits = CONTRACT_BIND_VISITS.with(std::cell::Cell::get);
         assert!(visits < 256, "{seed}: {visits} binding visits");
+    }
+}
+
+#[test]
+fn dense_integer_conditionals_match_scalar_across_batch_boundaries() {
+    let (_, schema) = compile("x", ColumnType::LongLong);
+    let values = (-4097..=4097).map(Value::Int).collect::<Vec<_>>();
+    for sql in [
+        "IF(x, x, 1)",
+        "IF(x<0, x, 0)",
+        "CASE WHEN x>0 THEN 9 ELSE x END",
+    ] {
+        checked_legacy_column(
+            sql,
+            schema.clone(),
+            vec![ColumnVector::from_values(values.clone())],
+        );
     }
 }
 

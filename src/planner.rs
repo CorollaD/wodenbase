@@ -1,5 +1,7 @@
 mod column_validation;
+pub(crate) mod date_filter;
 mod rrf;
+pub(crate) mod shared_alias;
 use column_validation::{
     validate_expr_columns, validate_window_frame_columns, validate_window_operand_aliases,
     validate_window_output_aliases,
@@ -1477,6 +1479,9 @@ pub struct PlanTable {
     pub sample: Option<Box<crate::parser::TableSampleSpec>>,
     /// Statement-local permission for runtime zone pruning.
     pub zone_map_hint: Option<bool>,
+    /// Table-reference restrictions still apply when a join replaces a scan
+    /// with a dependent lookup, including after the inputs are reordered.
+    join_index_hints: Option<Arc<[IndexHint]>>,
     /// Lazily-populated shared ColMeta handle for every schema
     /// column (indexed by schema column index). Shared across `PlanTable`
     /// clones via the inner `Arc`, so the cache populates once per
@@ -1520,6 +1525,7 @@ impl PlanTable {
             system_time: None,
             sample: None,
             zone_map_hint: None,
+            join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
@@ -1586,6 +1592,7 @@ impl PlanTable {
             system_time: None,
             sample: None,
             zone_map_hint: None,
+            join_index_hints: None,
             column_metas: Arc::new(OnceLock::new()),
             index_batch_layout: Arc::new(OnceLock::new()),
             row_schema: Arc::new(OnceLock::new()),
@@ -4593,16 +4600,13 @@ impl MetadataNamePolicy {
     }
 
     fn from_columns(columns: &[crate::types::Column]) -> Self {
-        if !columns
-            .iter()
-            .any(|column| column.source.canonical_metadata_name)
-        {
+        if !columns.iter().any(|column| column.source.publishes_name()) {
             return Self::QuerySpelling;
         }
         Self::from_flags(
             columns
                 .iter()
-                .map(|column| column.source.canonical_metadata_name)
+                .map(|column| column.source.publishes_name())
                 .collect(),
         )
     }
@@ -4692,6 +4696,63 @@ fn canonical_scope_expr(expr: &Expr, scope: &ColumnScope<'_>) -> Expr {
         !matches!(expr, Expr::GroupKeyRef { .. })
     });
     canonical
+}
+
+/// Window keys are materialized after grouping. Use the same scoped
+/// identifier comparison as GROUPING and ORDER BY so a qualified reference
+/// can reuse an unqualified group key only when it binds to the same source.
+pub(crate) fn bind_window_group_keys(
+    db: &Database,
+    select: &Select,
+    windows: &mut [(String, Expr)],
+) -> Result<(), QueryError> {
+    let complex = |key: &Expr| {
+        !matches!(
+            key,
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Literal(_)
+        )
+    };
+    if !select.group_by.iter().any(complex) {
+        return Ok(());
+    }
+    let mut bindings = None;
+    for (_, window) in windows {
+        let Expr::WindowFunction { spec, .. } = window else {
+            continue;
+        };
+        let crate::parser::WindowSpec {
+            partition_by,
+            order_by,
+            ..
+        } = spec.as_mut();
+        for key in partition_by
+            .iter_mut()
+            .chain(order_by.iter_mut().map(|o| &mut o.expr))
+        {
+            if !complex(key) || select.group_by.contains(key) {
+                continue;
+            }
+            if bindings.is_none() {
+                let scope = build_column_scope(db, select, None)?;
+                let groups: Vec<_> = select
+                    .group_by
+                    .iter()
+                    .filter(|key| complex(key))
+                    .map(|key| (key, canonical_scope_expr(key, &scope)))
+                    .collect();
+                bindings = Some((scope, groups));
+            }
+            let (scope, groups) = bindings.as_ref().expect("initialized above");
+            let canonical = canonical_scope_expr(key, scope);
+            if let Some((group, _)) = groups
+                .iter()
+                .find(|(_, bound)| expr_semantically_eq(&canonical, bound))
+            {
+                *key = (*group).clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_select_column_references(
@@ -5491,8 +5552,7 @@ fn validate_having_visible_columns(
         };
         if scope.column_matches(qualifier, name, true) == 0 {
             if scope.outer.is_none() {
-                return Err(crate::error::catalog::ER_BAD_FIELD_ERROR
-                    .error(format!("Unknown column '{name}' in 'having clause'")));
+                return Err(crate::error::messages::bad_field(name, "having clause"));
             }
             return Ok(false);
         }
@@ -5522,8 +5582,7 @@ fn validate_having_visible_columns(
                     .is_some_and(|selected| selected.eq_ignore_ascii_case(name)),
             });
         if !visible {
-            return Err(crate::error::catalog::ER_BAD_FIELD_ERROR
-                .error(format!("Unknown column '{name}' in 'having clause'")));
+            return Err(crate::error::messages::bad_field(name, "having clause"));
         }
         Ok(false)
     })
@@ -5540,13 +5599,13 @@ fn validate_select_in_column_scope(
             SelectItem::Wildcard => {}
             SelectItem::QualifiedWildcard(qualifier) => scope.resolve_qualifier(qualifier)?,
             SelectItem::Expr { expr, .. } => {
-                validate_expr_columns(db, expr, &scope, None, true)?;
+                validate_expr_columns(db, expr, &scope, None, true, "field list")?;
                 validate_window_output_aliases(expr, scope, &aliases)?;
             }
         }
     }
     if let Some(selection) = &select.selection {
-        validate_expr_columns(db, selection, &scope, None, false)?;
+        validate_expr_columns(db, selection, &scope, None, false, "where clause")?;
     }
     let source_width =
         |reference: &TableRef, derived: Option<&SubQuery>| -> Result<usize, QueryError> {
@@ -5575,16 +5634,14 @@ fn validate_select_in_column_scope(
             .extend_from_slice(&scope.tables[visible..end]);
         visible = end;
         if let Some(condition) = &join.condition {
-            validate_expr_columns(db, condition, &on_scope, None, false).map_err(|err| {
-                err.map_message(|message| message.replace("field list", "on clause"))
-            })?;
+            validate_expr_columns(db, condition, &on_scope, None, false, "on clause")?;
         }
     }
     for expr in &select.group_by {
         if let Expr::Identifier(name) = expr {
             if scope.column_matches(None, name, true) > 1 {
                 if let Some(target) = group_by_selected_column(&select.projection, scope, name) {
-                    validate_expr_columns(db, &target, scope, None, true)?;
+                    validate_expr_columns(db, &target, scope, None, true, "group statement")?;
                     continue;
                 }
             }
@@ -5596,11 +5653,11 @@ fn validate_select_in_column_scope(
         // at this early validation boundary; the executable/planner-owned
         // SELECT still runs `resolve_group_by_refs`, which enforces MySQL's
         // FROM-column-before-alias precedence and emits ambiguity warnings.
-        validate_expr_columns(db, expr, &scope, Some(&aliases), true)?;
+        validate_expr_columns(db, expr, &scope, Some(&aliases), true, "group statement")?;
     }
     if let Some(having) = &select.having {
         validate_having_visible_columns(select, having, &aliases, scope)?;
-        validate_expr_columns(db, having, &scope, Some(&aliases), true)?;
+        validate_expr_columns(db, having, &scope, Some(&aliases), true, "having clause")?;
     }
     // MySQL permits hidden sort keys when ONLY_FULL_GROUP_BY is disabled.
     // Name resolution remains mandatory in either mode, including nested scopes.
@@ -5647,7 +5704,14 @@ fn validate_select_in_column_scope(
         } else {
             &aliases
         };
-        validate_expr_columns(db, &order_by.expr, scope, Some(visible_aliases), true)?;
+        validate_expr_columns(
+            db,
+            &order_by.expr,
+            scope,
+            Some(visible_aliases),
+            true,
+            "order clause",
+        )?;
         if check_distinct_order && !distinct_order_is_selected(db, &order_by.expr, select, scope) {
             return Err(error(
                 crate::error::catalog::ER_FIELD_IN_ORDER_NOT_SELECT,
@@ -5660,11 +5724,11 @@ fn validate_select_in_column_scope(
     }
     for window in &select.named_windows {
         for expr in &window.partition_by {
-            validate_expr_columns(db, expr, &scope, None, true)?;
+            validate_expr_columns(db, expr, &scope, None, true, "window partition by")?;
             validate_window_operand_aliases(expr, scope, &aliases)?;
         }
         for order_by in &window.order_by {
-            validate_expr_columns(db, &order_by.expr, &scope, None, true)?;
+            validate_expr_columns(db, &order_by.expr, &scope, None, true, "window order by")?;
             validate_window_operand_aliases(&order_by.expr, scope, &aliases)?;
         }
         if let Some(frame) = &window.frame {
@@ -5835,6 +5899,28 @@ fn validate_set_branch_scope(
     Ok(())
 }
 
+/// MySQL retains inner spelling for a mergeable derived block, even when
+/// our executor chooses to spool it. LIMIT, grouping and set operations
+/// instead expose a materialized field named by the outer reference.
+pub(crate) fn derived_publishes_names(query: &SubQuery) -> bool {
+    let inner = match query {
+        SubQuery::WithCte(with) => return derived_publishes_names(&with.body),
+        SubQuery::Select(inner) => inner,
+        _ => return false,
+    };
+    !inner.inlined_cte
+        && !inner.from.is_empty()
+        && !inner.distinct
+        && inner.limit.is_none()
+        && inner.offset.is_none()
+        && inner.group_by.is_empty()
+        && inner.grouping_sets.is_empty()
+        && inner.having.is_none()
+        && !has_aggregate_select_items(&inner.projection)
+        && !inner.projection.iter().any(|item| matches!(item, SelectItem::Expr {expr,..}
+            if crate::parser::visit::any_expr(expr, |node| matches!(node, Expr::WindowFunction { .. }))))
+}
+
 fn scope_table_for_ref(
     db: &Database,
     table: &TableRef,
@@ -5924,7 +6010,13 @@ fn scope_table_for_ref(
         apply_derived_column_aliases(table, columns.iter_mut())?;
         return Ok(ScopeTable {
             base_schema: None,
-            canonical_metadata_names: inner_scope.projected_metadata_names(inner),
+            canonical_metadata_names: if table.name != "$nested_join_preserve"
+                && derived_publishes_names(derived)
+            {
+                MetadataNamePolicy::PublishedSpelling
+            } else {
+                inner_scope.projected_metadata_names(inner)
+            },
             name: table.name.clone(),
             alias: table.alias.clone(),
             wildcard_columns: columns.clone(),
@@ -5957,7 +6049,7 @@ fn scope_table_for_ref(
             .into_iter()
             .chain(spec.step.iter())
         {
-            validate_expr_columns(db, expr, &argument_scope, None, false)?;
+            validate_expr_columns(db, expr, &argument_scope, None, false, "field list")?;
             if expr_has_aggregate(expr) || expr_has_window_function(expr) {
                 return Err(error(
                     crate::error::catalog::ER_NOT_SUPPORTED_YET,
@@ -6288,23 +6380,21 @@ impl ColumnScope<'_> {
         qualifier: Option<&str>,
         column: &str,
         output_only: bool,
+        clause: &'static str,
     ) -> Result<(), QueryError> {
         let matches = self.column_matches(qualifier, column, output_only);
         if matches == 1 {
             return Ok(());
         }
         if matches > 1 {
-            return Err(error(
-                crate::error::catalog::ER_NON_UNIQ_ERROR,
-                format!("column '{column}' is ambiguous"),
-            ));
+            return Err(crate::error::messages::ambiguous_field(column, clause));
         }
         if let Some(outer) = self.outer {
-            return outer.resolve_column(qualifier, column, output_only);
+            return outer.resolve_column(qualifier, column, output_only, clause);
         }
         Err(crate::error::messages::bad_field(
             &qualifier.map_or_else(|| column.to_string(), |q| format!("{q}.{column}")),
-            "field list",
+            clause,
         ))
     }
 
@@ -6817,10 +6907,21 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
     let mut tables = Vec::new();
     let mut source_refs = Vec::new();
     source_refs.push(base.clone());
-    tables.push(plan_table(db, base)?);
+    // Preserve local index constraints through join reordering. A decorrelated
+    // semi/anti input keeps its subquery hints on the original scan. They do
+    // not constrain the new lookup introduced for the correlation predicate.
+    let bind_source = |source: &TableRef, local: bool| -> Result<PlanTable, QueryError> {
+        let mut table = plan_table(db, source)?;
+        if local && !source.index_hints.is_empty() {
+            table.join_index_hints = Some(Arc::from(source.index_hints.as_slice()));
+        }
+        Ok(table)
+    };
+    tables.push(bind_source(base, !select.joins.is_empty())?);
     for join in &select.joins {
         source_refs.push(join.table.clone());
-        tables.push(plan_table(db, &join.table)?);
+        let local = !matches!(join.join_type, JoinType::Semi | JoinType::Anti);
+        tables.push(bind_source(&join.table, local)?);
     }
     if let Some(rewritten) = rewrite_unused_left_join_as_anti(select, &tables) {
         return build_physical_plan(db, &rewritten);
@@ -6899,6 +7000,13 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
         );
     }
 
+    date_filter::prefilter(
+        db,
+        select,
+        &tables,
+        &residual_predicates,
+        &mut base_predicates,
+    );
     for ((table, predicate), reference) in tables
         .iter()
         .zip(base_predicates.iter_mut())
@@ -7329,8 +7437,8 @@ fn build_physical_plan_checked(db: &Database, select: &Select) -> Result<Physica
 }
 
 /// Enumerate an order-preserving lookup-join alternative for a bounded
-/// result. The LIMIT remains above every join and residual: a leaf row goal
-/// affects cost/prefetch only, never truncates candidates before matches.
+/// result. Keep LIMIT above the joins. A physical TopK below them additionally
+/// requires a proof that no driver row can be removed or multiplied.
 #[allow(clippy::too_many_arguments)]
 fn try_plan_ordered_limit_join(
     db: &Database,
@@ -7415,8 +7523,58 @@ fn try_plan_ordered_limit_join(
         };
         let mut candidate =
             choose_scan_for_source(db, reference, table, predicates[driver].clone(), &hints)?;
-        if !plan_satisfies_order_by(&candidate, &select.order_by) {
-            continue;
+        let push_topk = !plan_satisfies_order_by(&candidate, &select.order_by);
+        if push_topk {
+            // Only a chain of unique LEFT lookups can preserve every driver
+            // row here. Verify the actual access paths below before accepting
+            // this candidate. Keep the ordinary plan in the cost competition.
+            let rows = estimated_rows(&candidate);
+            if all_inner
+                || goal == 0
+                || goal > topk_max_heap_from_env()
+                || rows <= goal as f64
+                || select.distinct
+                || select.sql_calc_found_rows
+                || select.for_update
+                || select.lock_clause.is_some()
+                || !residuals.is_empty()
+                || predicates.iter().skip(1).any(Option::is_some)
+                || tables
+                    .iter()
+                    .any(|t| t.sample.is_some() || t.system_time.is_some())
+                || select.joins.iter().any(|j| {
+                    j.join_type != JoinType::Left
+                        || j.lateral
+                        || j.natural
+                        || !j.using_columns.is_empty()
+                })
+                || select.order_by.iter().any(|o| !expr_is_column(&o.expr))
+                || !conditions.iter().all(|condition| {
+                    condition
+                        .as_ref()
+                        .is_some_and(|expr| topk_lookup_condition(db, sources, expr))
+                })
+            {
+                continue;
+            }
+            let cost = crate::engine::cbo::operator_cost::top_k_with_keys(
+                ctx,
+                &plan_cost(&candidate),
+                rows,
+                goal as f64,
+                plan_output_width(&candidate),
+                sort_keys_in_plan(&candidate, &select.order_by),
+            );
+            candidate = PhysicalPlan::TopK {
+                input: Box::new(candidate),
+                order_by: select.order_by.clone(),
+                dedup_projection: None,
+                k: goal,
+                offset: limit_usize(select.offset.as_ref()).unwrap_or(0),
+                binding: limit_binding_of(select),
+                estimated_rows: goal as f64,
+                cost,
+            };
         }
         let mut pending = if all_inner {
             conditions
@@ -7479,7 +7637,15 @@ fn try_plan_ordered_limit_join(
                     right_index,
                     eq_prefix_len,
                     ..
-                } => join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len),
+                } => {
+                    join_preserves_left_row_uniqueness(*join_type, right_index, *eq_prefix_len)
+                        && (!push_topk
+                            || (*join_type == JoinType::Left
+                                && right_index.predicate.is_none()
+                                && !right_index.has_prefix_columns()
+                                && !right_index.has_expression_parts()
+                                && !right_index.has_multi_valued_parts()))
+                }
                 _ => false,
             };
             if !bounded {
@@ -7505,6 +7671,29 @@ fn try_plan_ordered_limit_join(
         }
     }
     Ok(best)
+}
+
+/// A storage key proves uniqueness for ordinary equality in its own domain.
+/// Null-safe equality can match several NULLs, and a coercion can both merge
+/// distinct keys and raise diagnostics on rows that TopK would discard.
+fn topk_lookup_condition(db: &Database, sources: &[TableRef], expr: &Expr) -> bool {
+    use crate::planner_decorrelate::column_comparison_domain;
+    crate::parser::visit::try_inspect_value_expr(expr, |node| match node {
+        Expr::Binary {
+            op: BinaryOp::And, ..
+        } => Ok(true),
+        Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } if column_comparison_domain(db, sources, left)
+            .is_some_and(|domain| Some(domain) == column_comparison_domain(db, sources, right)) =>
+        {
+            Ok(false)
+        }
+        _ => Err(()),
+    })
+    .is_ok()
 }
 
 /// Moving a predicate across a join can change how often it runs. Keep
@@ -10931,49 +11120,12 @@ fn index_order_covers_order_by(
     if let Some(filter) = filter {
         collect_index_constraints(table, filter, &mut eq_columns, &mut ranges);
     }
-    eq_columns
-        .retain(|column, value| index_bounds::equality_fixes_order_value(table, column, value));
-    let mut index_pos = 0usize;
-    while index_pos < index.columns.len()
-        && eq_columns.contains_key(&normalize_expr_column(&index.columns[index_pos]))
-    {
-        index_pos += 1;
-    }
-    for item in order_by {
-        let Some(column) = expr_column_name(&item.expr) else {
-            return false;
-        };
-        let column = normalize_expr_column(column);
-        if eq_columns.contains_key(&column) {
-            continue;
-        }
-        let mut matched = false;
-        while index_pos < index.columns.len() {
-            let index_column = normalize_expr_column(&index.columns[index_pos]);
-            if index_column == column {
-                if index.column_prefix_len(index_pos).is_some() {
-                    return false;
-                }
-                index_pos += 1;
-                matched = true;
-                break;
-            }
-            if eq_columns.contains_key(&index_column) {
-                index_pos += 1;
-                continue;
-            }
-            return false;
-        }
-        if !matched
-            || table
-                .columns
-                .iter()
-                .all(|schema_col| !schema_col.name.eq_ignore_ascii_case(&column))
-        {
-            return false;
-        }
-    }
-    true
+    index_bounds::covers_order_by(
+        table,
+        index,
+        eq_columns,
+        order_by.iter().map(|item| expr_column_name(&item.expr)),
+    )
 }
 
 fn validate_table_index_hints(table: &TableRef, schema: &TableSchema) -> Result<(), QueryError> {
@@ -12732,8 +12884,9 @@ fn try_knn_vector_scan(
                 index.vector_meta().default_ef_search.map(u64::from),
                 k,
             ) as f64;
-            let fanout = index.vector_meta().m as f64 + total_rows.max(2.0).ln();
-            ef * fanout * lane_cost
+            let population = filtered_vector::vector_index_population(table, index, total_rows);
+            let fanout = index.vector_meta().m as f64 + population.max(2.0).ln();
+            (ef * fanout).min(population) * lane_cost
         }
         crate::storage::schema::VectorAlgo::Ivf => {
             let nlist = estimate_ivf_lists(db, table, index, total_rows);
@@ -23320,6 +23473,9 @@ fn dependent_range_join_index(
         .filter(|index| {
             !index.has_prefix_columns()
                 && !index.has_multi_valued_parts()
+                && table.join_index_hints.as_deref().is_none_or(|hints| {
+                    index_allowed_by_hints(&index.name, hints, IndexHintScope::Join)
+                })
                 && (use_index_hints.is_empty()
                     || use_index_hints
                         .iter()
@@ -23897,106 +24053,60 @@ fn check_expr_table_sides(
     needs_left: &mut bool,
     needs_right: &mut bool,
 ) {
-    match expr {
-        Expr::Identifier(name) => {
-            if left_tables.iter().any(|t| {
-                t.schema
-                    .columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(name))
-            }) {
-                *needs_left = true;
-            }
-            if right_tables.iter().any(|t| {
-                t.schema
-                    .columns
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(name))
-            }) {
-                *needs_right = true;
-            }
-        }
-        Expr::CompoundIdentifier(parts) => {
-            if let Some(column) = parts.last() {
-                let qualifier = if parts.len() >= 2 {
-                    Some(parts[parts.len() - 2].as_str())
-                } else {
-                    None
-                };
-                let matches_set = |tables: &[PlanTable]| {
-                    tables.iter().any(|t| {
-                        qualifier
-                            .is_none_or(|q| matches_table(q, &t.schema.name, t.alias.as_deref()))
-                            && t.schema
-                                .columns
-                                .iter()
-                                .any(|c| c.name.eq_ignore_ascii_case(column))
-                    })
-                };
-                if matches_set(left_tables) {
-                    *needs_left = true;
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            match expr {
+                Expr::Identifier(name) => {
+                    if left_tables.iter().any(|t| {
+                        t.schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name))
+                    }) {
+                        *needs_left = true;
+                    }
+                    if right_tables.iter().any(|t| {
+                        t.schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name))
+                    }) {
+                        *needs_right = true;
+                    }
                 }
-                if matches_set(right_tables) {
-                    *needs_right = true;
+                Expr::CompoundIdentifier(parts) => {
+                    if let Some(column) = parts.last() {
+                        let qualifier = if parts.len() >= 2 {
+                            Some(parts[parts.len() - 2].as_str())
+                        } else {
+                            None
+                        };
+                        let matches_set = |tables: &[PlanTable]| {
+                            tables.iter().any(|t| {
+                                qualifier.is_none_or(|q| {
+                                    matches_table(q, &t.schema.name, t.alias.as_deref())
+                                }) && t
+                                    .schema
+                                    .columns
+                                    .iter()
+                                    .any(|c| c.name.eq_ignore_ascii_case(column))
+                            })
+                        };
+                        if matches_set(left_tables) {
+                            *needs_left = true;
+                        }
+                        if matches_set(right_tables) {
+                            *needs_right = true;
+                        }
+                    }
                 }
+                _ => {}
             }
-        }
-        Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Placeholder(_)
-        | Expr::Wildcard
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. } => {}
-        Expr::Unary { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-            check_expr_table_sides(inner, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::Binary { left, right, .. } => {
-            check_expr_table_sides(left, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(right, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::InList { expr, list, .. } => {
-            check_expr_table_sides(expr, left_tables, right_tables, needs_left, needs_right);
-            for item in list {
-                check_expr_table_sides(item, left_tables, right_tables, needs_left, needs_right);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            check_expr_table_sides(expr, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(low, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(high, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            for arg in args {
-                check_expr_table_sides(arg, left_tables, right_tables, needs_left, needs_right);
-            }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            check_expr_table_sides(expr, left_tables, right_tables, needs_left, needs_right);
-            check_expr_table_sides(pattern, left_tables, right_tables, needs_left, needs_right);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(e) = operand {
-                check_expr_table_sides(e, left_tables, right_tables, needs_left, needs_right);
-            }
-            for c in conditions {
-                check_expr_table_sides(c, left_tables, right_tables, needs_left, needs_right);
-            }
-            for r in results {
-                check_expr_table_sides(r, left_tables, right_tables, needs_left, needs_right);
-            }
-            if let Some(e) = else_result {
-                check_expr_table_sides(e, left_tables, right_tables, needs_left, needs_right);
-            }
-        }
-        _ => {}
-    }
+            crate::parser::visit::scalar_expr_children(expr) || matches!(expr, Expr::Tuple(_))
+        },
+        |_| {},
+    );
 }
 
 /// Whether *every* concrete column referenced by `expr` resolves to some table
@@ -25940,130 +26050,39 @@ fn factor_one_top_level_or(conj: Expr) -> Expr {
 }
 
 fn expr_can_resolve_in_table(db: &Database, expr: &Expr, table: &PlanTable) -> bool {
-    match expr {
-        Expr::Identifier(name) => table
-            .schema
-            .columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name)),
-        Expr::CompoundIdentifier(parts) => {
-            let Some(column) = parts.last() else {
-                return false;
+    // A correlated predicate may only be attached to this scan if all of
+    // its outer references resolve here. Check the left operand first.
+    !crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| {
+            let column = match node {
+                Expr::Identifier(name) => name,
+                Expr::CompoundIdentifier(parts) => {
+                    let Some(column) = parts.last() else {
+                        return true;
+                    };
+                    if parts.len() >= 2
+                        && !matches_table(
+                            &parts[parts.len() - 2],
+                            &table.schema.name,
+                            table.alias.as_deref(),
+                        )
+                    {
+                        return true;
+                    }
+                    column
+                }
+                _ => return false,
             };
-            let qualifier = if parts.len() >= 2 {
-                Some(parts[parts.len() - 2].as_str())
-            } else {
-                None
-            };
-            qualifier.is_none_or(|qualifier| {
-                matches_table(qualifier, &table.schema.name, table.alias.as_deref())
-            }) && table
+            !table
                 .schema
                 .columns
                 .iter()
-                .any(|schema_col| schema_col.name.eq_ignore_ascii_case(column))
-        }
-        Expr::Literal(_)
-        | Expr::BoundValue(_)
-        | Expr::Default(_)
-        | Expr::DefaultQualified(_)
-        | Expr::Placeholder(_)
-        | Expr::Wildcard
-        | Expr::Grouping(_)
-        | Expr::UserVariable(_)
-        | Expr::SystemVariable { .. } => true,
-        Expr::Tuple(items) => items
-            .iter()
-            .all(|item| expr_can_resolve_in_table(db, item, table)),
-        Expr::GroupKeyRef { expr, .. } => expr_can_resolve_in_table(db, expr, table),
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_can_resolve_in_table(db, expr, table)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_can_resolve_in_table(db, left, table)
-                && expr_can_resolve_in_table(db, right, table)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && list
-                    .iter()
-                    .all(|item| expr_can_resolve_in_table(db, item, table))
-        }
-        // A subquery can only be safely pushed down to `table`'s scan
-        // when its body has no correlated references to *other* tables.
-        // Returning `true` unconditionally lets a predicate like
-        //   `EXISTS (SELECT * FROM lineitem l2 WHERE l2.x = l1.y)`
-        // (where l1 is a *different* table in the outer FROM) get
-        // attached as a filter on the wrong scan, which then evaluates
-        // the subquery against rows that don't carry l1's columns and
-        // silently returns no matches.
-        Expr::InSubquery { expr, subquery, .. } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && subquery_correlation_only_uses_table(db, subquery, table)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_can_resolve_in_table(db, left, table)
-                && match right {
-                    QuantifiedComparisonRight::Subquery(subquery) => {
-                        subquery_correlation_only_uses_table(db, subquery, table)
-                    }
-                    QuantifiedComparisonRight::List(list) => list
-                        .iter()
-                        .all(|item| expr_can_resolve_in_table(db, item, table)),
-                }
-        }
-        Expr::Subquery(subquery) | Expr::Exists { subquery, .. } => {
-            subquery_correlation_only_uses_table(db, subquery, table)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && expr_can_resolve_in_table(db, low, table)
-                && expr_can_resolve_in_table(db, high, table)
-        }
-        Expr::Function { args, .. } => args
-            .iter()
-            .all(|arg| expr_can_resolve_in_table(db, arg, table)),
-        Expr::Like { expr, pattern, .. } => {
-            expr_can_resolve_in_table(db, expr, table)
-                && expr_can_resolve_in_table(db, pattern, table)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_ref()
-                .map_or(true, |e| expr_can_resolve_in_table(db, e, table))
-                && conditions
-                    .iter()
-                    .all(|c| expr_can_resolve_in_table(db, c, table))
-                && results
-                    .iter()
-                    .all(|r| expr_can_resolve_in_table(db, r, table))
-                && else_result
-                    .as_ref()
-                    .map_or(true, |e| expr_can_resolve_in_table(db, e, table))
-        }
-        Expr::WindowFunction { args, spec, .. } => {
-            let crate::parser::WindowSpec {
-                partition_by,
-                order_by,
-                ..
-            } = spec.as_ref();
-
-            args.iter().all(|a| expr_can_resolve_in_table(db, a, table))
-                && partition_by
-                    .iter()
-                    .all(|e| expr_can_resolve_in_table(db, e, table))
-                && order_by
-                    .iter()
-                    .all(|o| expr_can_resolve_in_table(db, &o.expr, table))
-        }
-    }
+                .any(|c| c.name.eq_ignore_ascii_case(column))
+        },
+        |_| true,
+        |select| !subquery_correlation_only_uses_table(db, select, table),
+    )
 }
 
 /// True when every correlated reference in `subquery` is to a column on
@@ -27046,7 +27065,14 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
     // Diagnose an unknown grouping key before reporting unrelated SELECT
     // columns as not functionally dependent on that nonexistent key.
     for group in &select.group_by {
-        validate_expr_columns(db, group, &outer_scope, Some(&order_having_aliases), true)?;
+        validate_expr_columns(
+            db,
+            group,
+            &outer_scope,
+            Some(&order_having_aliases),
+            true,
+            "group statement",
+        )?;
     }
     let is_grouped_expr = |expr: &Expr| {
         select.group_by.iter().any(|group| {
@@ -27352,101 +27378,51 @@ fn push_hidden_column(expr: &Expr, seen_keys: &mut HashSet<u64>, out: &mut Vec<E
 type AggregateCallSet = HashMap<u64, smallvec::SmallVec<[usize; 1]>>;
 
 fn walk_collect_aggregates(expr: &Expr, seen: &mut AggregateCallSet, out: &mut Vec<Expr>) {
-    if let Expr::Function { name, .. } = expr {
-        if is_aggregate_function(name) {
-            let key = crate::engine::executor::select::aggregate::aggregate_key(expr);
-            let positions = seen.entry(key).or_default();
-            if !positions
-                .iter()
-                .any(|&index| expr_semantically_eq(&out[index], expr))
-            {
-                positions.push(out.len());
-                out.push(expr.clone());
-            }
-            return;
-        }
-    }
-    match expr {
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            walk_collect_aggregates(expr, seen, out)
-        }
-        Expr::Binary { left, right, .. } => {
-            walk_collect_aggregates(left, seen, out);
-            walk_collect_aggregates(right, seen, out);
-        }
-        Expr::InSubquery { expr, .. } => walk_collect_aggregates(expr, seen, out),
-        Expr::InList { expr, list, .. } => {
-            walk_collect_aggregates(expr, seen, out);
-            for item in list {
-                walk_collect_aggregates(item, seen, out);
-            }
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            walk_collect_aggregates(left, seen, out);
-            if let QuantifiedComparisonRight::List(list) = right {
-                for item in list {
-                    walk_collect_aggregates(item, seen, out);
+    crate::parser::visit::inspect_value_expr(
+        expr,
+        |expr| {
+            if let Expr::Function { name, .. } = expr {
+                if is_aggregate_function(name) {
+                    let key = crate::engine::executor::select::aggregate::aggregate_key(expr);
+                    let positions = seen.entry(key).or_default();
+                    if !positions
+                        .iter()
+                        .any(|&index| expr_semantically_eq(&out[index], expr))
+                    {
+                        positions.push(out.len());
+                        out.push(expr.clone());
+                    }
+                    return false;
                 }
             }
-        }
-        Expr::Like { expr, pattern, .. } => {
-            walk_collect_aggregates(expr, seen, out);
-            walk_collect_aggregates(pattern, seen, out);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            walk_collect_aggregates(expr, seen, out);
-            walk_collect_aggregates(low, seen, out);
-            walk_collect_aggregates(high, seen, out);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(operand) = operand {
-                walk_collect_aggregates(operand, seen, out);
-            }
-            for c in conditions {
-                walk_collect_aggregates(c, seen, out);
-            }
-            for r in results {
-                walk_collect_aggregates(r, seen, out);
-            }
-            if let Some(else_result) = else_result {
-                walk_collect_aggregates(else_result, seen, out);
-            }
-        }
-        Expr::Function { args, .. } => {
-            for a in args {
-                walk_collect_aggregates(a, seen, out);
-            }
-        }
-        Expr::Tuple(items) => {
-            for item in items {
-                walk_collect_aggregates(item, seen, out);
-            }
-        }
-        Expr::Subquery(subquery)
-            if subquery.table.is_none()
-                && subquery.from.is_empty()
-                && subquery.derived.is_none()
-                && subquery.joins.is_empty()
-                && subquery.selection.is_none()
-                && subquery.group_by.is_empty()
-                && subquery.having.is_none()
-                && subquery.projection.len() == 1 =>
-        {
-            if let SelectItem::Expr { expr: inner, .. } = &subquery.projection[0] {
-                for aggregate in source_free_outer_aggregates(inner) {
+
+            if let Expr::Subquery(select) = expr {
+                for aggregate in outer_aggregates_in_subquery(select) {
                     walk_collect_aggregates(&aggregate, seen, out);
                 }
             }
+            !matches!(expr, Expr::WindowFunction { .. } | Expr::GroupKeyRef { .. })
+        },
+        |_| {},
+    );
+}
+
+/// Only a source-free scalar projection can borrow its outer aggregate scope.
+pub(crate) fn outer_aggregates_in_subquery(subquery: &Select) -> Vec<Expr> {
+    if subquery.table.is_none()
+        && subquery.from.is_empty()
+        && subquery.derived.is_none()
+        && subquery.joins.is_empty()
+        && subquery.selection.is_none()
+        && subquery.group_by.is_empty()
+        && subquery.having.is_none()
+        && subquery.projection.len() == 1
+    {
+        if let SelectItem::Expr { expr: inner, .. } = &subquery.projection[0] {
+            return source_free_outer_aggregates(inner);
         }
-        _ => {}
     }
+    Vec::new()
 }
 
 /// Aggregates owned by an enclosing group inside a source-free expression.
@@ -27462,49 +27438,14 @@ pub(crate) fn source_free_outer_aggregates(expr: &Expr) -> Vec<Expr> {
 }
 
 fn expr_references_any_named_column(expr: &Expr) -> bool {
-    match expr {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-        Expr::Unary { expr, .. }
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::GroupKeyRef { expr, .. } => expr_references_any_named_column(expr),
-        Expr::Binary { left, right, .. } => {
-            expr_references_any_named_column(left) || expr_references_any_named_column(right)
-        }
-        Expr::Function { args, .. } | Expr::Tuple(args) => {
-            args.iter().any(expr_references_any_named_column)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_references_any_named_column(expr)
-                || list.iter().any(expr_references_any_named_column)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_references_any_named_column(expr)
-                || expr_references_any_named_column(low)
-                || expr_references_any_named_column(high)
-        }
-        Expr::Like { expr, pattern, .. } => {
-            expr_references_any_named_column(expr) || expr_references_any_named_column(pattern)
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand
-                .as_deref()
-                .is_some_and(expr_references_any_named_column)
-                || conditions.iter().any(expr_references_any_named_column)
-                || results.iter().any(expr_references_any_named_column)
-                || else_result
-                    .as_deref()
-                    .is_some_and(expr_references_any_named_column)
-        }
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| matches!(node, Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+        |node| {
+            crate::parser::visit::scalar_expr_children(node)
+                || matches!(node, Expr::Tuple(_) | Expr::GroupKeyRef { .. })
+        },
+    )
 }
 
 fn has_aggregate_select_items(items: &[SelectItem]) -> bool {

@@ -52,14 +52,15 @@ fn validate<E: QueryEngine>(
             }
             continue;
         }
-        let parsed = parse_item(item, ctx)?;
-        if matches!(
+        let explain_only = matches!(
             output.format,
             OutputFormat::Structured {
                 explain_only: true,
                 ..
             }
-        ) {
+        );
+        let parsed = parse_item(item, explain_only, ctx)?;
+        if explain_only {
             use crate::parser::Statement as S;
             if !matches!(&parsed.0, S::Explain { analyze: false, target, .. }
                 if matches!(target.as_ref(), S::Select(_) | S::WithCte(_) | S::SetOperation(_)
@@ -202,7 +203,7 @@ pub(super) async fn run<E: QueryEngine>(
                 let (statement, params) = if index == 0 || atomic {
                     batch.initial[index].clone()
                 } else {
-                    parse_item(&stage_items[index], ctx)?
+                    parse_item(&stage_items[index], false, ctx)?
                 };
                 if temporary && temporary_forbidden(&statement) {
                     return Err(Failure::bad(

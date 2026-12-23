@@ -127,9 +127,18 @@ fn materialize_window_sources(
         let _rollup_topk_guard = derived_hint.map(|hint| {
             crate::engine::executor::select::plan::set_rollup_window_topk_hint(Some(hint))
         });
-        let inner = crate::engine::executor::cte::with_cte_materialization_active(true, || {
-            execute_subquery_response(db, txn, &derived, registry)
-        })?;
+        let mut inner =
+            crate::engine::executor::cte::with_cte_materialization_active(true, || {
+                execute_subquery_response(db, txn, &derived, registry)
+            })?;
+        if let Some(table) = stmt.from.first() {
+            crate::engine::executor::select::rename_derived_response(
+                table,
+                &derived,
+                &stmt.query_hints,
+                &mut inner,
+            )?;
+        }
         let alias = stmt
             .from
             .first()
@@ -152,10 +161,16 @@ fn materialize_window_sources(
     // JOIN-clause derived tables.
     for join in &mut stmt.joins {
         if let Some(derived) = join.derived.take() {
-            let inner =
+            let mut inner =
                 crate::engine::executor::cte::with_cte_materialization_active(true, || {
                     execute_subquery_response(db, txn, &derived, registry)
                 })?;
+            crate::engine::executor::select::rename_derived_response(
+                &join.table,
+                &derived,
+                &stmt.query_hints,
+                &mut inner,
+            )?;
             let alias = join
                 .table
                 .alias
@@ -633,8 +648,8 @@ fn prepare_window_execution(
     }
     // Bind ordinary aliases before the inner projection gets private names.
     // Window aliases have already been rejected above.
+    crate::planner::resolve_group_by_refs(db, &mut stmt);
     if stmt.having.is_some() {
-        crate::planner::resolve_group_by_refs(db, &mut stmt);
         crate::planner::resolve_having_aliases(&mut stmt);
     }
     struct WindowAliases<'a>(&'a std::collections::HashMap<String, Expr>);
@@ -657,7 +672,7 @@ fn prepare_window_execution(
     }
     // Input columns take precedence over SELECT aliases in window keys.
     let input_names: std::collections::HashSet<String> =
-        if aliases.iter().any(|(_, e)| !expr_has_window(e)) {
+        if stmt.group_by.is_empty() && aliases.iter().any(|(_, e)| !expr_has_window(e)) {
             let mut source_select = stmt.clone();
             source_select.projection = vec![SelectItem::Wildcard];
             source_select.order_by.clear();
@@ -672,7 +687,11 @@ fn prepare_window_execution(
         };
     let window_aliases = aliases
         .iter()
-        .filter(|(a, e)| !expr_has_window(e) && !input_names.contains(&a.to_ascii_lowercase()))
+        .filter(|(a, e)| {
+            stmt.group_by.is_empty()
+                && !expr_has_window(e)
+                && !input_names.contains(&a.to_ascii_lowercase())
+        })
         .map(|(a, e)| (a.to_ascii_lowercase(), e.clone()))
         .collect();
     for item in &mut stmt.projection {
@@ -904,9 +923,11 @@ fn prepare_window_execution(
             }
         }
     }
+    crate::planner::bind_window_group_keys(db, &inner_stmt, &mut window_specs)?;
     // Materialize each dependency with a unique identity; never collapse a.x
     // and b.x to their common display name at the window boundary.
     struct WindowDeps<'a> {
+        groups: &'a [Expr],
         projection: &'a mut Vec<SelectItem>,
         bindings: Vec<(Expr, String)>,
         window_outputs: Vec<String>,
@@ -926,7 +947,12 @@ fn prepare_window_execution(
                         ..
                     }
             );
-            if !subquery && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            // Project grouped expressions as a whole. Lifting just the
+            // identifiers inside a group key would require ungrouped columns.
+            if !subquery
+                && !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !self.groups.contains(expr)
+            {
                 return;
             }
             if let Some((_, alias)) = self.bindings.iter().find(|(key, _)| key == expr) {
@@ -955,6 +981,7 @@ fn prepare_window_execution(
         }
     }
     let mut deps = WindowDeps {
+        groups: &inner_stmt.group_by,
         // Direct projections already materialize these exact input columns.
         // Reuse their unique output identities for window dependencies rather
         // than retaining a second copy of every partition/order/argument lane.
@@ -963,9 +990,13 @@ fn prepare_window_execution(
             .iter()
             .filter_map(|item| match item {
                 SelectItem::Expr {
-                    expr: expr @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+                    expr,
                     alias: Some(alias),
-                } => Some((expr.clone(), alias.clone())),
+                } if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                    || inner_stmt.group_by.contains(expr) =>
+                {
+                    Some((expr.clone(), alias.clone()))
+                }
                 _ => None,
             })
             .collect(),
@@ -1190,6 +1221,7 @@ pub(in crate::engine::executor) fn execute_windowed_select(
                     .error("cannot establish row provenance for locking window query")
             });
     }
+    let shared_aliases = crate::planner::shared_alias::bind(db, &mut stmt)?;
     let mut ctes = materialize_window_sources(db, txn, &mut stmt, registry)?;
     // A FROM-less window query still has one logical input row in MySQL.
     // Feed that row through the same CTE-scan/window pipeline as every other
@@ -1243,13 +1275,24 @@ pub(in crate::engine::executor) fn execute_windowed_select(
             final_options,
         )
     };
-    crate::engine::executor::select::with_session_registry(registry.clone(), || {
-        if ctes.is_empty() {
-            run()
-        } else {
-            crate::engine::executor::cte::with_cte_registry_extended(ctes, run)
-        }
-    })
+    let mut response =
+        crate::engine::executor::select::with_session_registry(registry.clone(), || {
+            if ctes.is_empty() {
+                run()
+            } else {
+                crate::engine::executor::cte::with_cte_registry_extended(ctes, run)
+            }
+        })?;
+    if !shared_aliases.is_empty() {
+        let columns = match &mut response {
+            QueryResponse::ResultSet(r) => r.columns.as_mut_slice(),
+            QueryResponse::SharedResultSet(r) => Arc::make_mut(&mut r.columns),
+            QueryResponse::StreamingResultSet(r) => r.columns.as_mut_slice(),
+            _ => return Ok(response),
+        };
+        crate::planner::shared_alias::publish(columns, &shared_aliases);
+    }
+    Ok(response)
 }
 
 pub(in crate::engine::executor) fn execute_windowed_select_for_analyze(

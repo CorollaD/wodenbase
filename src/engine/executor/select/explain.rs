@@ -676,7 +676,41 @@ fn execute_explain_inner(
             "EXPLAIN currently supports SELECT, WITH, INSERT, UPDATE, DELETE",
         ));
     };
+    // The speculative operator can decline a high-fanout prefix. Only
+    // describe it as executed after it actually produced the result.
+    if analyze
+        && matches!(format, ExplainFormat::Tree | ExplainFormat::Json)
+        && select.joins.iter().any(|j| j.derived.is_some())
+        && super::super::tx::can_use_read_only_select(session, &select)
+    {
+        let (txn, _guard) = read_view_for_analyze(db, session)?;
+        let started = std::time::Instant::now();
+        if let Some(response) = extremum_join::execute(db, txn, &select, &mut None)? {
+            let rows = count_response_rows(response)?;
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let text = if format == ExplainFormat::Tree {
+                format!("-> Bounded index extremum join (actual time={ms:.3}..{ms:.3} rows={rows} loops=1)")
+            } else {
+                serde_json::json!({"query_block":{
+                    "select_id":1,"message":"Bounded index extremum join",
+                    "execution":{"rows_total":rows,"wall_time_ms":ms}
+                }})
+                .to_string()
+            };
+            return Ok(QueryResponse::ResultSet(ResultSet::new(
+                vec![Column {
+                    source: Default::default(),
+                    name: "EXPLAIN".into(),
+                    column_type: ColumnType::VarString,
+                }],
+                vec![vec![Value::String(text)]],
+            )));
+        }
+    }
     prepare_select_for_planning(db, &mut select)?;
+    if session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted {
+        crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select);
+    }
     if analyze
         && select.joins.iter().any(|j| j.lateral)
         && select.joins.iter().filter(|j| j.lateral).all(|j| {
@@ -2797,15 +2831,56 @@ fn explain_select_node(
     Ok(rows)
 }
 
-/// EXPLAIN rows for a SELECT whose FROM joins derived tables / CTE references
-/// the planner can't fold into one physical plan. Each derived source is
-/// recursively explained as a `DERIVED` sub-plan; each top-level reference
-/// becomes a coarse scan row (mirroring MySQL's `<derivedN>` materialise-then
-/// -scan shape). Embedded WHERE/HAVING subqueries are appended as usual.
+/// Expose the access paths of the outer join separately from each
+/// derived producer. Dependent blocks still require structural descriptions.
 fn explain_multi_source_select(
     db: &Arc<Database>,
     select: &Select,
 ) -> Result<Vec<planner::ExplainRow>, QueryError> {
+    // Use the same physical join and access paths as TREE/JSON. Only
+    // dependent and unaliased nested joins need the structural description.
+    if !lateral::in_select(select)
+        && (select.derived.is_some() || super::cte::select_has_join_derived(select))
+        && !select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|j| &j.table))
+            .any(|t| t.name == "$nested_join_preserve")
+    {
+        return super::cte::with_cte_registry_extended(Default::default(), || {
+            let mut rewritten = select.clone();
+            let mut plans = std::collections::HashMap::new();
+            let mut inputs = Vec::new();
+            let mut warnings = Vec::new();
+            let body = plan_select_with_inline_derived_for_explain(
+                db,
+                &mut rewritten,
+                &mut plans,
+                &mut warnings,
+                &mut inputs,
+                &mut false,
+            )?;
+            let mut rows = planner::explain_rows(&body);
+            for row in &mut rows {
+                if row.select_type == "SIMPLE" {
+                    row.select_type = "PRIMARY".into();
+                }
+            }
+            append_select_subquery_explain_rows(db, &rewritten, &mut rows)?;
+            for (key, input) in inputs.iter().rev() {
+                let mut inner = planner::explain_rows(&plans[key]);
+                for row in &mut inner {
+                    if matches!(row.select_type.as_str(), "SIMPLE" | "PRIMARY") {
+                        row.select_type = "DERIVED".into();
+                    }
+                }
+                rows.extend(inner);
+                append_select_subquery_explain_rows(db, &input.select, &mut rows)?;
+            }
+            attach_hint_warnings(&mut rows, &warnings);
+            Ok(rows)
+        });
+    }
     // Validate once in the complete scope before emitting dependent blocks.
     // Standalone planning of a LATERAL body cannot resolve outer columns.
     if lateral::in_select(select) {
@@ -3253,9 +3328,10 @@ fn subquery_is_uncacheable(query: &SubQuery) -> bool {
 /// volatile functions or any user-variable reference (`@x`). Intentionally
 /// conservative — shared by execution memoization and EXPLAIN.
 fn expr_is_nondeterministic(expr: &Expr) -> bool {
-    fn walk(expr: &Expr) -> bool {
-        match expr {
-            Expr::Function { name, args, .. } => {
+    crate::parser::visit::any_expr_or_subquery(
+        expr,
+        |node| match node {
+            Expr::Function { name, .. } => {
                 let n = name.to_ascii_uppercase();
                 let volatile = matches!(
                     n.as_str(),
@@ -3274,57 +3350,13 @@ fn expr_is_nondeterministic(expr: &Expr) -> bool {
                     || crate::engine::expr_type::builtin_spec(name).is_some_and(|spec| {
                         spec.volatility == crate::engine::expr_type::Volatility::Volatile
                     })
-                    || args.iter().any(walk)
             }
             Expr::UserVariable(_) => true,
-            Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => walk(expr),
-            Expr::Binary { left, right, .. } => walk(left) || walk(right),
-            Expr::Like { expr, pattern, .. } => walk(expr) || walk(pattern),
-            Expr::Between {
-                expr, low, high, ..
-            } => walk(expr) || walk(low) || walk(high),
-            Expr::InList { expr, list, .. } => walk(expr) || list.iter().any(walk),
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                operand.as_deref().map(walk).unwrap_or(false)
-                    || conditions.iter().any(walk)
-                    || results.iter().any(walk)
-                    || else_result.as_deref().map(walk).unwrap_or(false)
-            }
-            Expr::Subquery(s) | Expr::Exists { subquery: s, .. } => select_is_uncacheable(s),
-            Expr::InSubquery { expr, subquery, .. } => {
-                walk(expr) || select_is_uncacheable(subquery)
-            }
-            Expr::QuantifiedComparison { left, right, .. } => {
-                walk(left)
-                    || match right {
-                        crate::parser::QuantifiedComparisonRight::Subquery(s) => {
-                            select_is_uncacheable(s)
-                        }
-                        crate::parser::QuantifiedComparisonRight::List(items) => {
-                            items.iter().any(walk)
-                        }
-                    }
-            }
-            Expr::Tuple(items) => items.iter().any(walk),
-            Expr::GroupKeyRef { expr, .. } => walk(expr),
-            Expr::WindowFunction { args, spec, .. } => {
-                let crate::parser::WindowSpec {
-                    partition_by,
-                    order_by,
-                    ..
-                } = spec.as_ref();
-
-                args.iter().chain(partition_by).any(walk) || order_by.iter().any(|o| walk(&o.expr))
-            }
             _ => false,
-        }
-    }
-    walk(expr)
+        },
+        |_| true,
+        select_is_uncacheable,
+    )
 }
 
 pub(super) fn append_subquery_explain_rows(
@@ -3347,6 +3379,16 @@ pub(super) fn append_subquery_explain_rows(
         // placeholder row instead.
         dependent = true;
         correlated_subquery_placeholder(subquery)
+    } else if super::cte::select_has_join_derived(subquery) {
+        // A scalar block can itself join a derived producer. Bind its
+        // private CTE descriptors before planning the consumer.
+        let mut nested = explain_multi_source_select(db, subquery)?;
+        for row in &mut nested {
+            if row.select_type == "PRIMARY" {
+                row.select_type = "SIMPLE".into();
+            }
+        }
+        nested
     } else {
         refresh_stale_stats_for_select(db, subquery)?;
         match planner::plan_select(db, subquery) {
@@ -4743,6 +4785,15 @@ fn format_plan_tree_nodes(
             } else if let Some(index) = index {
                 let (algo, effort_key) = vector_access_labels(index);
                 details.push(("vector index", index.name.clone()));
+                if let Some(access) = IndexAccess::from_plan(scalar_access) {
+                    details.push(("scalar index", access.index.name.clone()));
+                } else {
+                    details.push(("scalar access", "scan".to_owned()));
+                }
+                details.push((
+                    "scalar rows",
+                    planner::estimated_rows(scalar_access).to_string(),
+                ));
                 details.push(("algorithm", algo.to_owned()));
                 details.push((effort_key, ef_search.to_string()));
                 details.push(("max_scan_tuples", vector_row_budget(index).to_string()));

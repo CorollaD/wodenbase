@@ -53,6 +53,12 @@ pub(super) fn eligible_select(statement: &Statement) -> Option<std::borrow::Cow<
     let Statement::Select(select) = statement else {
         return None;
     };
+    // An inline JOIN source has no catalog identity. Its producer must
+    // run first, so preparation of the unmaterialized statement would
+    // repeat binding and costing only to decline the physical template.
+    if select.joins.iter().any(|j| j.derived.is_some()) {
+        return None;
+    }
     // Historical reads need statement preflight and retained snapshot guards.
     if super::temporal::select_has_system_time(select) {
         return None;

@@ -1,14 +1,20 @@
 # wodenbase vs MySQL 8.0.46 Feature and Compatibility Comparison
 
-This document uses MySQL Community Server **8.0.46** as the fixed comparison
-baseline and systematically describes the coverage and differences of the
-wodenbase across the classic protocol, SQL, data types,
-transactions, replication, metadata, and operations. See the
-[MySQL 8.0 Reference Manual](https://dev.mysql.com/doc/refman/8.0/en/) and
-[MySQL 8.0.46 Release Notes](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-46.html)
-for the official manual and release notes. A non-comparative capability map of
-wodenbase itself is available in [`feature-overview.md`](feature-overview.md).
+wodenbase supports the MySQL classic protocol, common SQL and ROW/FULL binlog
+integration. This reference compares observable behavior against **MySQL
+Community Server 8.0.46**.
 
+| For your application | Start here |
+| --- | --- |
+| Reuse a driver or connection pool | [Client examples](../examples/README.md) · [Protocol and authentication](#1-client-protocol-and-connections) |
+| Bring a schema and existing queries | [Table DDL](#table-ddl) · [Data types](#data-types) · [DML](#3-data-manipulation-language-dml) · [SELECT](#select-capabilities) |
+| Check concurrent writes | [Transaction isolation](#isolation-levels-and-transactions) · [Locking reads](mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) |
+| Replicate changes and switch applications | [Replication](#10-replication) · [Migration guide](mysql-migration.md) |
+| Explore additional SQL features | [Feature overview](feature-overview.md) · [Practical extensions](../README.md#practical-extensions-beyond-mysql) |
+
+The comparison baseline is documented in the
+[MySQL 8.0 Reference Manual](https://dev.mysql.com/doc/refman/8.0/en/) and
+[MySQL 8.0.46 Release Notes](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-46.html).
 
 ## Conventions in This Document
 
@@ -44,10 +50,10 @@ and differences from InnoDB and the MySQL ecosystem.
 | --- | --- | --- |
 | Classic protocol, TLS, authentication | ✅/◑ | Common MySQL CLI/JDBC paths work; no X Protocol |
 | Common DDL/DML/SELECT | ✅/◑ | Common paths work; composite ALTER, view DML, and locking reads have shape restrictions |
-| Data types, functions, character sets | ✅/◑ | Mainstream types and functions work; GIS and edge-case coercion still have documented gaps |
+| Data types, functions, character sets | ✅/◑ | Mainstream types and functions are supported. Check [spatial operations](function/spatial/README.md) and [conversion rules](data-types.md) for specific cases |
 | InnoDB physical/locking semantics | ◑ | Native ACID engine, incompatible with the InnoDB file format; RR is snapshot isolation |
 | Optimizer and executor | ➕/◑ | CBO, parallelism, vectorization, and spilling implemented; coverage depends on operators and expressions, and plans are not guaranteed to match MySQL |
-| System schemas and SHOW | ◑ | Common surfaces with real producers work; some registered tables return empty with documented reasons |
+| System schemas and SHOW | ◑ | [System schemas](system-metadata-coverage.md) expose live diagnostics, catalog data and compatibility-only tables |
 | MySQL replication | ◑ | ROW/FULL source-replica pipeline works; optional parallel row apply, no SBR/MIXED or MINIMAL |
 | MySQL operations ecosystem | ◑/❌ | Common configuration/logging/privilege surfaces work; no Group Replication, Router, Shell/X, or plugin ABI |
 | wodenbase extensions | ➕ | VECTOR/HNSW/IVF, Zone Map, time travel, sequences, DML RETURNING, physical replication, and more |
@@ -141,7 +147,7 @@ results or affected-row counts with MySQL:
 - **Query attributes**: text/binary command parsing carries typed statement-level attributes readable via `MYSQL_QUERY_ATTRIBUTE_STRING(name)`; each new command clears the previous attributes.
 - **Session tracking**: schema, configured system variables, and the state-change channel have real notifications; `session_track_gtids` / `session_track_transaction_info` accept only `OFF` and provide no GTID or transaction state/characteristics notifications.
 - **Multi-statement responses**: with `CLIENT_MULTI_STATEMENTS` (including dynamic enablement via `COM_SET_OPTION`), statements execute one by one and return results with consecutive packet sequence numbers, and intermediate results set `SERVER_MORE_RESULTS_EXISTS`; affected rows, insert ID, warnings, and transaction state are preserved statement by statement. Syntax or execution errors keep the responses of already-succeeded statements and stop subsequent ones; mixes of DML, SELECT, CALL, and LOCAL INFILE are supported, and semicolon splitting respects quotes, comments, stored-program statement bodies, and the session `sql_mode`.
-- **Utility commands**: `COM_RESET_CONNECTION`, `COM_STATISTICS`, `COM_PROCESS_INFO`, `COM_REFRESH`, `COM_DEBUG`, and strict `COM_SET_OPTION` are wired up; unsupported refresh bits return 1235.
+- **Utility commands**: `COM_RESET_CONNECTION`, `COM_STATISTICS`, `COM_PROCESS_INFO`, `COM_REFRESH`, `COM_DEBUG`, and strict `COM_SET_OPTION` are supported; unsupported refresh bits return 1235.
 - **COM_BINLOG_DUMP / GTID**: supported (as a binlog source).
 - **Connection management**: `WB_MAX_CONNECTIONS` (default 1000), `WB_LISTEN_BACKLOG`, `WB_HANDSHAKE_TIMEOUT`, `WB_MAX_ALLOWED_PACKET` (64 MiB, capped at 1 GiB), `WB_WAIT_TIMEOUT` / `NET_WRITE_TIMEOUT`; startup tries to raise `nofile` and clamps the effective connection count when the kernel hard cap is too low.
 - **Large input**: LOCAL INFILE stages in governor-managed memory within 1 MiB, then migrates to a streaming spill file governed by the unified temporary-disk quota.
@@ -397,10 +403,17 @@ UTF-8 bytes. Equality, LIKE and full-text term keys retain their own contracts.
 - ➕ The parser also accepts standalone `OFFSET`, optional derived-table aliases,
   `VALUES` rows without `ROW`, leading empty statements, and plural `EXTRACT`
   units. These forms have defined semantics and are retained as extensions.
+- A direct reference to a derived column reports the derived alias in the
+  MySQL `table` field. Mergeable projections retain the inner label spelling.
+  For materialized blocks such as `DISTINCT`, grouped queries and inner
+  `LIMIT`, the outer reference supplies the label. An explicit outer alias
+  takes precedence. The protocol reports the derived output as `org_name`
+  while catalog type inference retains the underlying column.
 - Derived output names may repeat. Positional results and unambiguous
   projections remain usable; referencing an ambiguous derived column returns
   error 1052 instead of rejecting the whole derived table with 1060.
-- Quoted literals preserve raw client-charset octets for binary destinations;
+- Quoted literals preserve raw client-charset octets in INSERT, UPDATE and
+  comparisons against binary columns;
   invalid text units produce warning 1300, and strict text-column assignment
   rejects invalid data. Invalid identifiers and explicit invalid hexadecimal
   charset introducers remain errors. Inert comments do not require valid
@@ -528,6 +541,7 @@ Closing the loop on MySQL 8.0 semantics:
 | JOIN (INNER / LEFT / RIGHT / CROSS / USING / NATURAL) | ✅ |
 | `FULL [OUTER] JOIN` | ➕ MySQL 8.0 lacks this syntax; NULL padding for unmatched rows on both sides is supported, combinable with Hash Join and CTEs |
 | `JOIN LATERAL (SELECT ...)` | ✅/◑; correlated derived tables, per-group TopN, and set-operation sources are supported; supported shapes have explicit restrictions |
+| Shared table aliases | A base table and a derived table can share a qualifier. References bind by column name within the visible join scope. Ambiguous references return 1052. Duplicate aliases within the same schema or between derived tables return 1066. |
 | Subqueries + decorrelation | ✅ |
 | `UNION` / `INTERSECT` / `EXCEPT` [ALL] | ✅ |
 | `MINUS` [ALL] | ➕ set-difference extension, synonymous with `EXCEPT` |
@@ -966,6 +980,11 @@ Row-based binlog uses `MYSQL_TYPE_JSON` binary JSON, and the replica receiver
 supports `PARTIAL_JSON` JSON_DIFF.
 See [JSON Functions](function/json/README.md) for supported arguments and limitations.
 
+JSON_TYPE returns utf8mb4_bin text. A SQL string compared to a JSON column
+is a JSON string scalar, including when the comparison supplies a join key.
+JSON temporal scalars convert to zero with warning 3156 in DOUBLE arithmetic.
+Strict writes reject that conversion. Unary minus uses the same conversion.
+
 JSON numeric strings use their numeric prefix for CAST to DOUBLE/DECIMAL and
 arithmetic; a discarded suffix reports 3156 and is rejected in strict DML.
 DECIMAL casts preserve the prefix's exact digits. JSON_VALUE RETURNING remains
@@ -1272,7 +1291,7 @@ synchronization state, filtered by SELECT/UPDATE privileges on each sequence.
 
 ## 10. Replication
 
-wodenbase ships **two fully independent** replication stacks, distinguished in the SQL surface by the `WB` keyword.
+wodenbase supports two replication paths. Use MySQL binlogs for logical changes across compatible servers and native WAL for a physical wodenbase standby. The `WB` keyword identifies native replication commands.
 
 ### MySQL → wodenbase (as a Replica Receiver)
 
@@ -1604,7 +1623,7 @@ degenerate into no-ops.
 
 ## 14. Version and Runtime
 
-- **Product version** `1.1.2`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
+- **Product version** `1.1.4`. The MySQL handshake and SQL version string use the `8.0.46` compatibility baseline followed by the product version and build date.
 - **Default port**: 8738; **pre-created database**: `test` (`DATABASE()` is NULL when the connection specifies no database, and unqualified table names report 1046); **default data directory**: `./data`.
 - **Default account**: `'root'@'localhost'` / `root` (bootstrap only; changeable via `WB_ROOT_PASSWORD`);
   the local TCP loopback matches localhost, and no remote root account is created by default.
@@ -1617,7 +1636,7 @@ degenerate into no-ops.
 # Build the current source checkout (see the project README)
 # cargo build --release --locked
 # Add target/release to PATH, or invoke target/release/wodenbase directly
-wodenbase --host 127.0.0.1 --port 3307
+wodenbase --port 3307
 
 # Or build and run a local Docker image; see docs/docker.md
 # docker build -t wodenbase:local .
@@ -1706,6 +1725,15 @@ The following expression differences are retained:
 - `ANY`/`ALL` subqueries may contain `ORDER BY` and `LIMIT`; these clauses are evaluated inside the subquery before the quantified comparison.
 - `ENUM`/`SET` `MIN`/`MAX` use string ordering consistently across indexed and unindexed execution. They do not reproduce MySQL's plan-dependent ordinal shortcut. SET/string equality also keeps string comparison semantics across access paths; it does not reorder a comparison string such as `b,a` into the stored canonical `a,b`.
 - Wide exact decimal multiplication retains intermediate digits before rounding the result to at most 30 fractional digits. Some large products therefore differ from MySQL's less precise intermediate arithmetic.
+- String user variables retain their assignment collation across subsequent
+  SET NAMES changes. STRCMP uses the resolved argument collation, including
+  the connection collation for ordinary string literals.
+- For DATE and DATETIME comparisons, a non-calendar string such as `'apple'`
+  in a multi-item IN list produces a conversion warning and cannot match.
+  In BETWEEN it sorts below valid dates. SQL NULL still propagates according
+  to three-valued logic. Single literal equality and single-item IN retain
+  error 1525. These rules avoid losing matches when a list includes a bad
+  parameter. MySQL 8.0.46 can return NULL on the prepared path.
 - Prepared statements use each execution's bound value types instead of retaining MySQL's type-freezing behavior across mixed-type executions. Temporal comparison parameters retain their declared comparison conversion; internal parameters used for correlated columns do not change column semantics.
 - SQL and binary `PREPARE` reject missing ordinary tables and invalid SELECT/UPDATE/DELETE column references during preparation. Some grouping and execution-dependent validation remains deferred until `EXECUTE`, where invalid statements return explicit errors. Numeric-string LIMIT/OFFSET parameters are applied; negative limits return 1690 and floating-point bindings return 1210.
 - `PAD_CHAR_TO_FULL_LENGTH` is unsupported and returns 1235 when assigned through `sql_mode`.

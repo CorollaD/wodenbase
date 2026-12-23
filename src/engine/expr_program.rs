@@ -3757,6 +3757,7 @@ enum IntegerKernel {
 
 #[derive(Debug, Clone, Default)]
 struct BinarySemantics {
+    string_operands: [bool; 2],
     temporal_fsp: [u8; 2],
     left_boolean: bool,
     right_boolean: bool,
@@ -5368,7 +5369,19 @@ fn compile_string_node(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Co
     if matches!(&node, ExprNode::Column(index) if schema.stored_decimal_columns.contains(index)) {
         return Ok(node);
     }
-    match input_expr_type(expr, schema).kind {
+    let descriptor = input_expr_type(expr, schema);
+    match descriptor.kind {
+        crate::engine::expr_type::ExprTypeKind::String { .. }
+            if descriptor.temporal_string_fsp.is_some() =>
+        {
+            Ok(ExprNode::Function {
+                kernel: FunctionKernel::TemporalString(descriptor.temporal_string_fsp.unwrap()),
+                args: vec![node],
+                collation_id: None,
+                suppress_string_truncation: false,
+                result_coercion: None,
+            })
+        }
         crate::engine::expr_type::ExprTypeKind::Decimal { scale, .. } => Ok(ExprNode::Function {
             kernel: FunctionKernel::DecimalString(scale),
             args: vec![node],
@@ -6607,6 +6620,12 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
                 op: *op,
                 right: Box::new(rnode),
                 semantics: BinarySemantics {
+                    string_operands: [left.as_ref(), right.as_ref()].map(|operand| {
+                        matches!(
+                            input_expr_type(operand, schema).kind,
+                            crate::engine::expr_type::ExprTypeKind::String { .. }
+                        )
+                    }),
                     temporal_fsp: [left.as_ref(), right.as_ref()].map(|operand| {
                         match input_expr_type(operand, schema).kind {
                             crate::engine::expr_type::ExprTypeKind::Temporal { fsp, .. } => fsp,
@@ -6951,6 +6970,17 @@ fn compile_node_inner(expr: &Expr, schema: &InputSchema) -> Result<ExprNode, Com
             args,
             distinct,
         } => {
+            // The introducer and source octets are syntax, not runtime values.
+            // A delegated kernel would turn TRUE into BoundValue(Int(1)) and
+            // silently use the ordinary CONVERT ... USING failure policy.
+            if name.eq_ignore_ascii_case("CONVERT_USING")
+                && matches!(args.get(2), Some(Expr::Literal(Literal::Bool(true))))
+                && args.iter().all(|arg| matches!(arg, Expr::Literal(_)))
+            {
+                return crate::engine::expr::eval_const(expr)
+                    .map(ExprNode::Const)
+                    .map_err(|_| CompileError::Unsupported);
+            }
             if name.eq_ignore_ascii_case("__TYPED_CONST") {
                 if crate::engine::expr_type::typed_constant_descriptor(args).is_none() {
                     return Err(CompileError::Unsupported);
@@ -8569,14 +8599,18 @@ fn eval_binary_node(
             match op {
                 BinaryOp::Xor => crate::engine::expr::eval_logical_xor(l.as_value(), r.as_value()),
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    let left_temporal = crate::engine::expr::temporal_arithmetic_operand(
-                        l.as_value(),
-                        semantics.temporal_fsp[0],
-                    );
-                    let right_temporal = crate::engine::expr::temporal_arithmetic_operand(
-                        r.as_value(),
-                        semantics.temporal_fsp[1],
-                    );
+                    let temporal = |value: &Value, index: usize| {
+                        if semantics.string_operands[index] {
+                            crate::engine::expr::temporal_string_arithmetic_operand(value)
+                        } else {
+                            crate::engine::expr::temporal_arithmetic_operand(
+                                value,
+                                semantics.temporal_fsp[index],
+                            )
+                        }
+                    };
+                    let left_temporal = temporal(l.as_value(), 0);
+                    let right_temporal = temporal(r.as_value(), 1);
                     let left_value = left_temporal.as_ref().unwrap_or(l.as_value());
                     let right_value = right_temporal.as_ref().unwrap_or(r.as_value());
                     let field_operand = |node: &ExprNode, value: &Value| {
@@ -9015,6 +9049,23 @@ impl FunctionKernel {
                 }
                 Ok(Value::String(output))
             }
+            FunctionKernel::EnumTruth | FunctionKernel::SetTruth => {
+                let is_enum = matches!(self, FunctionKernel::EnumTruth);
+                expect_len(
+                    if is_enum {
+                        "__ENUM_TRUTH"
+                    } else {
+                        "__SET_TRUTH"
+                    },
+                    args,
+                    1,
+                )?;
+                let value = args[0].eval_ref(row, scratch)?;
+                Ok(crate::engine::expr::enum_set_truth(
+                    value.as_value(),
+                    is_enum,
+                ))
+            }
             FunctionKernel::IsTrue | FunctionKernel::IsFalse => {
                 expect_len(
                     if matches!(self, FunctionKernel::IsTrue) {
@@ -9328,6 +9379,12 @@ impl FunctionKernel {
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
                 }))
+            }
+            FunctionKernel::JsonComparisonKey => {
+                expect_len("__JSON_COMPARISON_KEY", args, 1)?;
+                Ok(crate::engine::expr::json_comparison_key(
+                    args[0].eval(row, scratch)?,
+                ))
             }
             FunctionKernel::TemporalComparisonKey => {
                 expect_len("__TEMPORAL_COMPARISON_KEY", args, 1)?;
@@ -10157,6 +10214,32 @@ fn eval_legacy_by_name(
     scratch: &mut EvalScratch,
     source_collation: Option<u16>,
 ) -> Result<Value, QueryError> {
+    // A constant or parameter and a direct text field have no argument
+    // side effects. Borrow their bytes and use the already bound collation.
+    // Binary inputs and non-text coercions retain the scalar implementation.
+    if name == "FIND_IN_SET" && source_collation.is_none() {
+        if let [needle @ (ExprNode::Const(_) | ExprNode::Placeholder(_)), list @ ExprNode::Column(_)] =
+            args
+        {
+            let needle = needle.eval_ref(row, scratch)?;
+            let list = list.eval_ref(row, scratch)?;
+            if let Some(text) = crate::types::value_str(list.as_value()) {
+                let mut buffer = itoa::Buffer::new();
+                let needle = match needle.as_value() {
+                    Value::Int(n) => Some(buffer.format(*n) as &str),
+                    Value::UInt(n) => Some(buffer.format(*n) as &str),
+                    value => crate::types::value_str(value),
+                };
+                if let Some(needle) = needle {
+                    return Ok(Value::Int(crate::engine::expr::find_in_set_text(
+                        needle,
+                        text,
+                        crate::engine::expr::current_compare_collation_id(),
+                    ) as i64));
+                }
+            }
+        }
+    }
     // These kernels consume a single value and never inspect argument syntax.
     // Keep arity errors and collation wrappers on the original path.
     if let ([arg], None) = (args, source_collation) {

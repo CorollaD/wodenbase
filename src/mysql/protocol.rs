@@ -1347,6 +1347,7 @@ pub(crate) fn vector_text_result_columns(
                 table: column.source.table.clone(),
                 org_table: column.source.org_table.clone(),
                 org_name: column.source.org_name.clone(),
+                derived_origin: column.source.derived_origin.clone(),
                 flags: column.source.flags & NOT_NULL_FLAG,
                 length: Some(u32::MAX),
                 ..Default::default()
@@ -1962,16 +1963,13 @@ pub enum StmtParamValue {
         kind: u8,
         text: String,
     },
-    /// Pre-parsed `DECIMAL` parameter. JDBC sends `setBigDecimal` as
-    /// `MYSQL_TYPE_NEWDECIMAL`, which arrives on the wire as ASCII.
-    /// Parsing it once here (rather than once per arithmetic / codec
-    /// touch downstream) lets the engine treat the value as a
-    /// `Value::DecimalCompact` end-to-end. Falls back to
-    /// `StmtParamValue::Bytes` if the input doesn't parse cleanly.
+    /// Common DECIMAL coefficients stay inline without allocating.
     Decimal {
         magnitude: i64,
         scale: u8,
     },
+    /// Preserve numeric semantics when the coefficient exceeds i64.
+    WideDecimal(Box<crate::util::decimal::ExactDecimal>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2196,17 +2194,7 @@ match $ty {
             MYSQL_TYPE_NULL => StmtParamValue::Null,
             MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => {
                 let bytes = $cursor.read_lenenc_bytes()?;
-                // JDBC's `setBigDecimal` sends NEWDECIMAL as
-                // length-encoded ASCII (e.g. "100.50"). Pre-parse it
-                // into the `(magnitude, scale)` shape the executor's
-                // arithmetic and codec fast paths consume, so the
-                // string-to-i64 conversion happens once per execute
-                // rather than on every operator touch.
-                if let Some((magnitude, scale)) = parse_param_decimal(bytes) {
-                    StmtParamValue::Decimal { magnitude, scale }
-                } else {
-                    StmtParamValue::Bytes(bytes.to_vec())
-                }
+                parse_param_decimal(bytes).unwrap_or_else(|| StmtParamValue::Bytes(bytes.to_vec()))
             }
             MYSQL_TYPE_VARCHAR
             | MYSQL_TYPE_VAR_STRING
@@ -2424,6 +2412,8 @@ pub(super) fn parse_stmt_execute_with_long_data(
                     | MYSQL_TYPE_VECTOR
             ) {
                 StmtParamValue::Binary(bytes)
+            } else if matches!(ty, MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL) {
+                parse_param_decimal(&bytes).unwrap_or(StmtParamValue::Bytes(bytes))
             } else {
                 StmtParamValue::Bytes(bytes)
             };
@@ -2468,67 +2458,37 @@ pub(super) fn parse_stmt_execute_with_long_data(
     })
 }
 
-/// Parse an ASCII decimal parameter (e.g. `b"100.50"`) into
-/// `(magnitude, scale)` so the engine can route it as a binary
-/// `Value::DecimalCompact`. Returns `None` for input that doesn't
-/// parse cleanly or whose magnitude wouldn't fit in `i64` — callers
-/// fall back to passing the raw bytes through as a string.
-fn parse_param_decimal(bytes: &[u8]) -> Option<(i64, u8)> {
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return None;
-    }
-    let mut negative = false;
-    match bytes[i] {
-        b'-' => {
-            negative = true;
-            i += 1;
-        }
-        b'+' => i += 1,
-        _ => {}
-    }
-    let mut magnitude: u128 = 0;
-    let mut any_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        any_digit = true;
-        magnitude = magnitude.checked_mul(10)?;
-        magnitude = magnitude.checked_add((bytes[i] - b'0') as u128)?;
-        i += 1;
-    }
-    let mut scale = 0u8;
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            if scale >= 30 {
-                return None;
-            }
-            {
-                magnitude = magnitude.checked_mul(10)?;
-                magnitude = magnitude.checked_add((bytes[i] - b'0') as u128)?;
-                scale += 1;
-                any_digit = true;
-            }
-            i += 1;
-        }
-    }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if !any_digit || i != bytes.len() {
-        return None;
-    }
-    if magnitude > i64::MAX as u128 {
-        return None;
-    }
-    let signed = if negative {
-        -(magnitude as i64)
-    } else {
-        magnitude as i64
+/// Both DECIMAL wire types carry plain ASCII digits. Keep malformed or
+/// out-of-domain parameters on the existing byte-string fallback.
+fn parse_param_decimal(bytes: &[u8]) -> Option<StmtParamValue> {
+    use crate::util::decimal::{
+        parse_exact_decimal_big, parse_exact_decimal_str, ExactDecimal, MAX_DECIMAL_PRECISION,
+        MAX_DECIMAL_SCALE,
     };
-    Some((signed, scale))
+
+    let bytes = bytes.trim_ascii();
+    if !bytes.is_ascii() || bytes.iter().any(|b| matches!(b, b'e' | b'E')) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let decimal = if let Some((number, scale)) = parse_exact_decimal_str(text) {
+        ExactDecimal::from_i128(number, scale)
+    } else {
+        // Bound the coefficient before allocating a BigInt.
+        let digits = bytes.iter().filter(|b| b.is_ascii_digit()).count();
+        if digits > usize::from(MAX_DECIMAL_PRECISION) {
+            return None;
+        }
+        let (number, scale) = parse_exact_decimal_big(text)?;
+        ExactDecimal::from_big(number, scale)
+    };
+    if decimal.scale() > MAX_DECIMAL_SCALE {
+        return None;
+    }
+    Some(match decimal {
+        ExactDecimal::I64(magnitude, scale) => StmtParamValue::Decimal { magnitude, scale },
+        wide => StmtParamValue::WideDecimal(Box::new(wide)),
+    })
 }
 
 /// Append `d` to `out` as a zero-padded ASCII number of width `width`.
@@ -2711,6 +2671,7 @@ pub fn stmt_param_to_sql(value: &StmtParamValue, no_backslash_escapes: bool) -> 
         StmtParamValue::String(value) => quote_sql_string(value, no_backslash_escapes),
         // SQL literal-rewriting path only used for unrecognised
         // statements (rare). Emit the canonical decimal form.
+        StmtParamValue::WideDecimal(number) => number.format(),
         StmtParamValue::Decimal { magnitude, scale } => {
             let v = crate::types::Value::DecimalCompact(*magnitude, *scale);
             v.to_display_string()
@@ -3102,13 +3063,8 @@ pub fn column_definition_packet_full_into_with_fallback(
         .filter(|info| !matches!(info.charset, "utf8mb4" | "binary"))
         .and_then(|info| crate::charset::resolve_charset(info.charset).ok());
     let name = crate::charset::prefix_with_encoded_byte_limit(metadata_charset, name, 256);
-    for text in [
-        &*source.schema,
-        &*source.table,
-        &*source.org_table,
-        name,
-        &*source.org_name,
-    ] {
+    let (org_table, org_name) = source.wire_origin();
+    for text in [&*source.schema, &*source.table, org_table, name, org_name] {
         if let Some(charset) = metadata_charset {
             write_lenenc_string(
                 payload,
@@ -4359,6 +4315,36 @@ mod tests {
     }
 
     #[test]
+    fn stmt_execute_wide_decimal_keeps_numeric_type_and_scale() {
+        for ty in [MYSQL_TYPE_DECIMAL, MYSQL_TYPE_NEWDECIMAL] {
+            for text in [
+                "0.999999999999999999999999999999",
+                "12345678901234567890123456789012345.123456789012345678901234567890",
+            ] {
+                let mut payload = vec![7, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, ty, 0];
+                let long_data = [Some(text.as_bytes().to_vec())];
+                let long =
+                    parse_stmt_execute_params(&payload, 1, None, Some(&long_data), false).unwrap();
+                payload.push(text.len() as u8);
+                payload.extend_from_slice(text.as_bytes());
+                let parsed = parse_stmt_execute_params(&payload, 1, None, None, false).unwrap();
+                assert_eq!(parsed.params, long.params);
+                let param = &parsed.params[0];
+                let value = crate::mysql::session::stmt_param_to_value_for_test(param);
+                assert_eq!(value.exact_decimal().unwrap().format(), text);
+                assert_eq!(stmt_param_to_sql(param, false), text);
+            }
+        }
+        for invalid in [
+            "1.2x",
+            "1e9",
+            "123456789012345678901234567890123456789012345678901234567890123456",
+        ] {
+            assert!(parse_param_decimal(invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
     fn stmt_execute_preserves_text_and_binary_parameter_types() {
         for (types, binary) in [
             (
@@ -5428,7 +5414,13 @@ mod release1202_tests {
                 "{bad:?}"
             );
         }
-        assert_eq!(parse_param_decimal(b"12.50"), Some((1250, 2)));
+        assert_eq!(
+            parse_param_decimal(b"12.50"),
+            Some(StmtParamValue::Decimal {
+                magnitude: 1250,
+                scale: 2
+            })
+        );
         assert!(parse_param_decimal(b"0.0000000000000000000000000000009").is_none());
     }
     #[test]

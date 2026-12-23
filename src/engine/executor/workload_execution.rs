@@ -107,6 +107,10 @@ pub(crate) struct PrepareMemo {
 }
 
 impl PreparedExecution {
+    pub(crate) fn costed_single_table(&self) -> bool {
+        self.cost.is_some() && self.deps.len() == 1
+    }
+
     pub(super) fn take_text_probe(&self, sql: &str) -> Option<crate::vector::VectorValue> {
         let probe = self.text_probe.as_ref()?;
         if self.sql != sql {
@@ -318,6 +322,50 @@ impl StorageQueryEngine {
         self.cached_text_statement(session, sql)
     }
 
+    // A joined derived source cannot produce a compiled SELECT memo until
+    // the producer is bound. The residual cost estimator also declines these
+    // joins. Cost a proven single endpoint as a point read. Otherwise
+    // preserve the conservative admission class and deadline without
+    // cloning, auto-parameterizing and fingerprinting the whole query twice.
+    // This ticket carries syntax only. Dispatch still has to acquire MDL,
+    // authorize and bind the live tables after admission.
+    fn derived_text_admission(
+        &self,
+        session: &mut SessionContext,
+        sql: &str,
+        source: &Arc<Statement>,
+    ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
+        let Statement::Select(select) = source.as_ref() else {
+            return Ok(None);
+        };
+        if !select.joins.iter().any(|j| j.derived.is_some())
+            || !tx::can_use_read_only_select(session, select)
+            || transaction_progress(session)
+            || crate::engine::ai::sql::statement_has_ai(source)
+            || crate::engine::http::statement_has_http(source)
+            || self.sql_may_call_http(sql)
+        {
+            return Ok(None);
+        }
+        let endpoint = select::extremum_join::endpoint_table(&self.db, session, select);
+        let cost = endpoint
+            .as_ref()
+            .map(|table| estimate_locking_point_cost(&self.db, table));
+        let mut prepared = self.workload_envelope(session, sql, cost, None, None)?;
+        let execution = Arc::get_mut(&mut prepared).unwrap();
+        if let Some(table) = endpoint {
+            let dep = table_plan_dep(&table);
+            execution._deps_charge = Some(mem_budget::ControlledMemoryCharge::try_new(
+                mem_budget::ControlledMemoryCategory::ProtocolTransient,
+                std::mem::size_of_val(&dep),
+            )?);
+            execution.deps = vec![dep];
+        }
+        execution.timeout_ms = dispatch::query_deadline_ms(source, session);
+        *execution.original_source.get_mut() = Some(Arc::clone(source));
+        Ok(Some(prepared))
+    }
+
     pub(super) fn try_prepare_workload_execution(
         &self,
         session: &mut SessionContext,
@@ -374,6 +422,25 @@ impl StorageQueryEngine {
                 Arc::get_mut(&mut prepared).unwrap().timeout_ms =
                     Some(session.sysvars.max_execution_time_ms);
                 return Ok(Some(prepared));
+            }
+        }
+        if parsed.is_none()
+            && params.is_empty()
+            && select_keyword_prefix(sql)
+            && sql.len() <= TEXT_DML_SHAPE_MAX_BYTES
+            && memchr::memchr_iter(b'(', sql.as_bytes())
+                .any(|i| select_keyword_prefix(&sql[i + 1..]))
+        {
+            let key = crate::engine::cache::ParsedStatementKey::new(sql, mode);
+            let source = self.statement_cache.get(&key).or_else(|| {
+                let rebound = session.derived_text.as_ref()?.bind(sql, mode)?;
+                Some(self.statement_cache.insert(key, Arc::new(rebound)))
+            });
+            if let Some(source) = source {
+                if let Some(execution) = self.derived_text_admission(session, sql, &source)? {
+                    self.db.record_select_parse_cache_hit();
+                    return Ok(Some(execution));
+                }
             }
         }
         if let Some((memo, probe)) = self.reusable_workload_select(session, sql, parsed, params) {
@@ -677,6 +744,13 @@ impl StorageQueryEngine {
                 }
             }
         };
+        if parsed.is_none() && params.is_empty() && owned_params.is_none() {
+            if let Some(execution) = self.derived_text_admission(session, sql, &source)? {
+                let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
+                session.derived_text = DerivedText::compile(sql, &source, bits);
+                return Ok(Some(execution));
+            }
+        }
         let mut bound = params;
         let _deadline = dispatch::query_deadline_ms(source.as_ref(), session)
             .filter(|ms| *ms > 0)
@@ -1345,6 +1419,129 @@ impl ExecutionGuard {
     }
 }
 
+/// Bound simple COLUMNS identity probes without treating arbitrary
+/// information_schema queries as cheap. The source still checks visibility
+/// and the SQL engine rechecks every predicate.
+fn columns_probe_cost(db: &Database, select: &Select) -> Option<f64> {
+    let [source] = select.from.as_slice() else {
+        return None;
+    };
+    if !source
+        .name
+        .eq_ignore_ascii_case("information_schema.columns")
+        || source.generate_series.is_some()
+        || source.graph_table.is_some()
+        || source.system_time.is_some()
+        || source.sample.is_some()
+        || select.derived.is_some()
+        || !select.joins.is_empty()
+        || select.distinct
+        || select.lock_clause.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.sql_calc_found_rows
+        || !select.named_windows.is_empty()
+        || !(1..=5).contains(&select.projection.len())
+    {
+        return None;
+    }
+    fn identity(expr: &Expr) -> bool {
+        let Expr::Identifier(name) = expr else {
+            return false;
+        };
+        [
+            "table_schema",
+            "table_name",
+            "column_name",
+            "ordinal_position",
+        ]
+        .iter()
+        .any(|k| name.eq_ignore_ascii_case(k))
+    }
+    if !select
+        .projection
+        .iter()
+        .all(|item| matches!(item, SelectItem::Expr { expr, .. } if identity(expr)))
+    {
+        return None;
+    }
+    fn text(e: &Expr) -> bool {
+        match e {
+            Expr::Literal(Literal::String(s)) => s.len() <= 64,
+            Expr::BoundValue(v) => crate::types::value_str(v).is_some_and(|s| s.len() <= 64),
+            Expr::Placeholder(i) => crate::engine::params::current_param(*i)
+                .as_ref()
+                .and_then(crate::types::value_str)
+                .is_some_and(|s| s.len() <= 64),
+            _ => false,
+        }
+    }
+    fn narrow(e: &Expr, depth: usize) -> bool {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } if depth < 2 => narrow(left, depth + 1) && narrow(right, depth + 1),
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => identity(left) && text(right),
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+            } => {
+                matches!(&**expr, Expr::Identifier(name) if name.eq_ignore_ascii_case("column_name"))
+                    && (1..=16).contains(&list.len())
+                    && list.iter().all(text)
+            }
+            _ => false,
+        }
+    }
+    let filter = select.selection.as_ref()?;
+    if !narrow(filter, 0) {
+        return None;
+    }
+    let request = select::diagnostic_scan_request(Some(filter));
+    let schema = request.table_schema.as_deref()?;
+    if let Some(name) = request.table_name.as_deref() {
+        // Only immutable system definitions have a known width at admission.
+        let def = crate::engine::information_schema::find_system_table(schema, name)?;
+        return Some(def.columns.len() as f64 + 1.0);
+    }
+    if !schema.eq_ignore_ascii_case("mysql")
+        || (request.column_name.is_none() && request.column_candidates.is_empty())
+    {
+        return None;
+    }
+    // The mysql schema may also contain user-defined tables and views.
+    // Only price the static inventory when that really bounds the work.
+    // Account for scanning the header snapshot, without loading descriptors.
+    let catalog = db.catalog_read().ok()?;
+    let headers = catalog.tables.len().saturating_add(catalog.views.len());
+    if headers > 4096
+        || catalog
+            .tables
+            .values()
+            .any(|t| t.database.eq_ignore_ascii_case(schema))
+        || catalog
+            .views
+            .values()
+            .any(|v| v.database.eq_ignore_ascii_case(schema))
+    {
+        return None;
+    }
+    drop(catalog);
+    let width: usize = crate::engine::mysql_schema::MYSQL_DEFS
+        .iter()
+        .map(|t| t.columns.len())
+        .sum();
+    Some((headers + width * request.column_candidates.len().max(1)) as f64)
+}
+
 /// Cost direct-storage statements that do not use a SELECT PhysicalPlan.
 pub(super) fn estimate_statement_cost(
     db: &Arc<Database>,
@@ -1429,8 +1626,10 @@ pub(super) fn estimate_statement_cost(
             crate::parser::visit::visit_statement(&mut cost, statement);
             (cost.selects <= 1).then_some(1.0 + cost.calls)
         }
+        Statement::Select(select) => columns_probe_cost(db, select),
         Statement::ShowStatus { .. }
         | Statement::ShowEngineWbStatus
+        | Statement::ShowWbMemory
         | Statement::ShowEngines
         | Statement::ShowVariables { .. }
         | Statement::Describe { .. }
@@ -1551,6 +1750,30 @@ struct ScheduledCursor {
     cursor: Box<dyn crate::engine::api::ResultCursor>,
     ticket: Arc<Ticket>,
     _execution: Option<Arc<PreparedExecution>>,
+    remaining: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ended: bool,
+}
+
+impl ScheduledCursor {
+    fn end(&mut self, cancelled: bool) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        let last = self
+            .remaining
+            .as_ref()
+            .is_none_or(|n| n.fetch_sub(1, AtomicOrdering::AcqRel) == 1);
+        if cancelled || last {
+            self.ticket.finish(cancelled);
+        }
+    }
+}
+
+impl Drop for ScheduledCursor {
+    fn drop(&mut self) {
+        // The session may retain the ticket for reuse after the cursor dies.
+        self.end(true);
+    }
 }
 
 impl crate::engine::api::ResultCursor for ScheduledCursor {
@@ -1574,7 +1797,7 @@ impl crate::engine::api::ResultCursor for ScheduledCursor {
         let _scope = workload::enter(Some(Arc::clone(&self.ticket)));
         let result = self.cursor.next_row();
         if !matches!(result, Ok(Some(_))) {
-            self.ticket.finish(result.is_err());
+            self.end(result.is_err());
         }
         result
     }
@@ -1585,7 +1808,7 @@ impl crate::engine::api::ResultCursor for ScheduledCursor {
         let _scope = workload::enter(Some(Arc::clone(&self.ticket)));
         let result = self.cursor.next_chunk();
         if !matches!(result, Ok(Some(_))) {
-            self.ticket.finish(result.is_err());
+            self.end(result.is_err());
         }
         result
     }
@@ -1594,24 +1817,219 @@ impl crate::engine::api::ResultCursor for ScheduledCursor {
     }
 }
 
+/// Parsed COM_QUERY and prepared fallback routes can return a cursor without
+/// passing through ExecutionGuard::finish. Attach its owner without retaining the
+/// execution permit. An already scheduled result must not be wrapped twice.
 pub(crate) fn wrap_response(response: &mut QueryResponse, ticket: &Arc<Ticket>) {
-    match response {
-        QueryResponse::StreamingResultSet(result) => {
-            let cursor = std::mem::replace(
-                &mut result.cursor,
-                Box::new(crate::engine::api::VecResultCursor::new(Vec::new())),
-            );
-            result.cursor = Box::new(ScheduledCursor {
-                cursor,
-                ticket: Arc::clone(ticket),
-                _execution: PREPARED.with(|slot| slot.borrow().clone()),
-            });
+    fn count(response: &QueryResponse) -> usize {
+        match response {
+            QueryResponse::StreamingResultSet(_) => 1,
+            QueryResponse::MultiResult(parts) => parts.iter().map(count).sum(),
+            _ => 0,
         }
-        QueryResponse::MultiResult(results) => {
-            for result in results {
-                wrap_response(result, ticket);
+    }
+    fn attach(
+        response: &mut QueryResponse,
+        ticket: &Arc<Ticket>,
+        remaining: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+    ) {
+        match response {
+            QueryResponse::StreamingResultSet(result) => {
+                if result
+                    .cursor
+                    .workload_ticket()
+                    .is_some_and(|owner| Arc::ptr_eq(&owner, ticket))
+                {
+                    return;
+                }
+                let cursor = std::mem::replace(
+                    &mut result.cursor,
+                    Box::new(crate::engine::api::VecResultCursor::new(Vec::new())),
+                );
+                result.cursor = Box::new(ScheduledCursor {
+                    cursor,
+                    ticket: Arc::clone(ticket),
+                    _execution: PREPARED.with(|slot| slot.borrow().clone()),
+                    remaining: remaining.cloned(),
+                    ended: false,
+                });
+            }
+            QueryResponse::MultiResult(results) => {
+                for result in results {
+                    attach(result, ticket, remaining);
+                }
+            }
+            _ => {}
+        }
+    }
+    match count(response) {
+        0 => ticket.finish(false),
+        1 => attach(response, ticket, None),
+        n => attach(
+            response,
+            ticket,
+            Some(&Arc::new(std::sync::atomic::AtomicUsize::new(n))),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use crate::engine::api::{StreamingResultSet, VecResultCursor};
+
+    fn stream() -> QueryResponse {
+        QueryResponse::StreamingResultSet(StreamingResultSet {
+            columns: vec![],
+            found_rows: None,
+            cursor: Box::new(VecResultCursor::new(vec![vec![Value::Int(1)]])),
+        })
+    }
+
+    #[test]
+    fn multi_result_waits_for_every_stream_even_after_materialized_parts() {
+        let before = workload::global().status(Priority::Low);
+        let ticket = Ticket::new(Priority::Low, false);
+        let mut response = QueryResponse::MultiResult(vec![QueryResponse::Ok, stream(), stream()]);
+        wrap_response(&mut response, &ticket);
+        wrap_response(&mut response, &ticket);
+        let QueryResponse::MultiResult(mut results) = response else {
+            unreachable!()
+        };
+        results.pop().unwrap().materialize().unwrap();
+        assert_eq!(
+            workload::global().status(Priority::Low).completed,
+            before.completed
+        );
+        results.pop().unwrap().materialize().unwrap();
+        drop(ticket);
+        let after = workload::global().status(Priority::Low);
+        assert_eq!(after.completed, before.completed + 1);
+        assert_eq!(after.cancelled, before.cancelled);
+        assert_eq!(after.active, before.active);
+    }
+
+    #[test]
+    fn unfinished_stream_cancels_once_while_ticket_is_still_retained() {
+        let before = workload::global().status(Priority::Low);
+        let ticket = Ticket::new(Priority::Low, false);
+        let mut response = stream();
+        wrap_response(&mut response, &ticket);
+        drop(response);
+        assert_eq!(
+            workload::global().status(Priority::Low).cancelled,
+            before.cancelled + 1
+        );
+        drop(ticket);
+        assert_eq!(
+            workload::global().status(Priority::Low).cancelled,
+            before.cancelled + 1
+        );
+    }
+}
+
+// Keep the parser's exact tree for a literal SELECT shape. Only equal-width
+// ASCII string payloads of simple equality predicates may vary. This keeps
+// source offsets, literal domains and every non-payload byte identical.
+#[derive(Debug)]
+pub(crate) struct DerivedText {
+    mode: u16,
+    sql: Arc<str>,
+    slots: Vec<std::ops::Range<usize>>,
+    template: Statement,
+    _charge: mem_budget::ControlledMemoryCharge,
+}
+
+impl DerivedText {
+    fn compile(sql: &str, source: &Statement, mode: u16) -> Option<Arc<Self>> {
+        if sql.len() > TEXT_DML_SHAPE_MAX_BYTES
+            || !sql.is_ascii()
+            || sql.contains(['?', '\\', '"', '`', '#', '/', ';'])
+            || sql.contains("--")
+            || source_syntax_warning_scan_required(sql, mode)
+            || !matches!(source,Statement::Select(s) if select::extremum_join::candidate(s))
+        {
+            return None;
+        }
+        let mut positions = sql.match_indices('\'').map(|(i, _)| i);
+        let mut text = String::new();
+        let mut slots = Vec::new();
+        let mut last = 0;
+        while let Some(start) = positions.next() {
+            let end = positions.next()?;
+            if !sql[last..start].trim_end().ends_with('=') || slots.len() >= 16 {
+                return None;
+            }
+            slots.push(start + 1..end);
+            text.push_str(&sql[last..start]);
+            text.push('?');
+            last = end + 1;
+        }
+        if slots.is_empty() {
+            return None;
+        }
+        text.push_str(&sql[last..]);
+        let template = parse_statement(&text).ok()?;
+        let bytes = std::mem::size_of::<Self>()
+            + format!("{template:?}").capacity()
+            + sql.len()
+            + slots.capacity() * std::mem::size_of::<std::ops::Range<usize>>();
+        let _charge = mem_budget::ControlledMemoryCharge::try_new_optional(
+            mem_budget::ControlledMemoryCategory::DerivedCache,
+            bytes,
+        )?;
+        let memo = Arc::new(Self {
+            mode,
+            sql: Arc::from(sql),
+            slots,
+            template,
+            _charge,
+        });
+        (memo.bind(sql, mode)? == *source).then_some(memo)
+    }
+
+    fn bind(&self, sql: &str, mode: u16) -> Option<Statement> {
+        if self.mode != mode || self.sql.len() != sql.len() || !sql.is_ascii() {
+            return None;
+        }
+        let mut last = 0;
+        for slot in &self.slots {
+            if self.sql[last..slot.start] != sql[last..slot.start]
+                || !sql[slot.clone()]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                return None;
+            }
+            last = slot.end;
+        }
+        if self.sql[last..] != sql[last..] {
+            return None;
+        }
+        struct Bind<'a> {
+            sql: &'a str,
+            slots: &'a [std::ops::Range<usize>],
+            seen: u32,
+        }
+        impl crate::parser::visit::AstVisitorMut for Bind<'_> {
+            fn enter_expr(&mut self, e: &mut Expr) {
+                if let Expr::Placeholder(i) = e {
+                    if let Some(slot) = self.slots.get(*i) {
+                        self.seen |= 1 << *i;
+                        *e = Expr::Literal(crate::parser::Literal::String(
+                            self.sql[slot.clone()].to_owned(),
+                        ));
+                    }
+                }
             }
         }
-        _ => ticket.finish(false),
+        let mut bound = self.template.clone();
+        let mut bind = Bind {
+            sql,
+            slots: &self.slots,
+            seen: 0,
+        };
+        crate::parser::visit::visit_statement_mut(&mut bind, &mut bound);
+        (bind.seen == (1 << self.slots.len()) - 1).then_some(bound)
     }
 }

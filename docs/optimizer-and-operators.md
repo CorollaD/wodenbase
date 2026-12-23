@@ -151,6 +151,15 @@ private aliases to conflicting inputs. The optimizer keeps the subquery boundary
 cannot prove the binding or when moving the predicate could change
 warnings, errors, or volatile evaluation. Use `EXPLAIN ANALYZE` to distinguish a join from `Apply`.
 
+An integer comparison on `DATEDIFF` between a DATE or DATETIME column
+and a statement clock such as `NOW()` or `CURDATE()` can reduce a join
+input early. The optimizer first checks which inputs can be filtered
+without changing outer join semantics. The clock is bound on execution
+and respects the session time zone. The original condition remains above
+the join. Zero and calendar-invalid dates pass the early check so that
+diagnostics are produced at the original evaluation point. Real-time
+functions such as `SYSDATE()` are ineligible.
+
 ### Join Algorithm Selection
 
 | Operator | Applicable shape | Execution characteristics |
@@ -166,6 +175,14 @@ SEMI/ANTI without a residual can use a key-only set that carries no right-side
 payload. At runtime, a Bloom filter, an exact integer set, or a key set can be
 injected into the probe scan; the parent join always remains the final
 correctness check.
+
+For repeated batches of exact unique-index probes, an index can retain
+up to four sorted runs of positive key-to-row-ID mappings within a
+256 KiB budget charged to the derived cache. Reuse requires matching
+keys and an unchanged index generation with no active writer. The
+executor still reads the visible heap version and evaluates residual
+predicates. Older snapshots, pending index repairs and transactions
+with their own changes use the ordinary visibility checks.
 
 When memory is insufficient, Hash Join uses Grace partition spill. A hot
 partition that remains too large can be recursively repartitioned, protected by
@@ -224,6 +241,24 @@ their query boundary. A scalar `COUNT(*)` can consume distinct rows directly,
 including the NULL representative, without restoring their original order
 after a spill. Consumers that depend on order retain the stable path.
 
+An autocommit read can fuse a join to a derived `MIN` or `MAX` over
+the same table when both inputs have the same equality-constrained index
+prefix. The join must match every group key and the signed integer
+extremum. The operator keeps all ties and excludes NULL equality keys.
+It can also evaluate a second scalar extremum over the first set of ties
+and probe a unique right-hand table for an optional left join. A unique
+two-column index can supply a single visible endpoint directly.
+
+The executor checks the prefix against the current read view. Unsupported
+expressions, oversized candidate sets and insufficient working memory
+use the general derived-table plan. A session can reuse column descriptors
+across reads of the same schema and projection. Within one snapshot a
+session can also reuse the location of a unique endpoint for the same
+key and direction. The executor reads the visible row again, verifies
+the key, and repeats the index lookup if validation fails. No row
+payload is cached. Static EXPLAIN describes the general plan. TREE and JSON
+EXPLAIN ANALYZE report `Bounded index extremum join` when fusion succeeds.
+
 ### Sorting and LIMIT
 
 | Operator | Selection condition | Complexity/characteristics |
@@ -235,6 +270,34 @@ after a spill. Consumers that depend on order retain the stable path.
 | `Limit` | Ordinary LIMIT/OFFSET | Stops early on streaming input; a parameterized limit is rebound at execution time |
 | `ParallelSort` | Large sorts that can run in parallel | Workers sort locally; the coordinator performs a k-way merge |
 | `ParallelTopK` | Small k over parallel input | O(k) per worker; at most `degree × k` rows are merged at the end |
+
+For a bounded `ORDER BY` on columns of the preserved table, the optimizer
+can compare the ordinary join plan with a plan that places `TopK` below
+a chain of `LEFT JOIN` lookups. Each lookup must use ordinary equality in
+matching comparison domains and cover a complete unique key. The driver
+must apply all filters before ranking. A filter above the joins, ordering
+by a right-side column, or a lookup that can multiply rows prevents this
+pushdown. The inner heap retains up to `offset + limit` rows. The final
+`Limit` applies the offset once, above the joins.
+
+For a small page from a wide, nonpartitioned heap, a vectorized `TopK`
+can scan just the filter and ordering columns along with row addresses.
+It fetches the projected columns of the winning rows in order using the
+same statement snapshot. This also works without a primary key.
+`EXPLAIN ANALYZE` reports the number of rows fetched this way as
+`deferred_sort_rows` on the `TopK` node. Dirty reads, sampling, historical
+table references and runtime filters use the ordinary scan path.
+
+For a small unordered page over a materialized derived table followed by
+`LEFT JOIN`s, the optimizer can push a filter on the preserved side into
+the derived table, trim unused columns and cap its output at `offset + limit`.
+Each qualifying driver row produces at least one result. The final limit
+and offset stay above the joins to handle multiple matches. An unused
+right input can be removed when ordinary equality covers a complete
+unique key or a full set of grouping columns with compatible comparison
+semantics. Later join conditions count as uses. Ordering, distinct output,
+window functions, locking reads and filters on the nullable side prevent
+this rewrite. Without `ORDER BY`, the selected rows can vary across plans.
 
 If a B-tree, a KNN scan, or an existing Sort already provides the full
 required order, the planner eliminates the redundant Sort. When only a partial
@@ -250,8 +313,8 @@ batch exceeds the run limit but its keys and row positions fit, the operator
 can write it as one run before requesting the next batch. The query budget
 still covers the input. The sort run peak excludes transient producer
 buffers. Sparse selections, oversized keys, row-ordered evaluation, payload
-tie breakers and bounded heaps can use ordinary row admission. In
-`EXPLAIN ANALYZE`, `deferred_sort_rows` counts rows admitted by reference,
+tie breakers and bounded heaps can use ordinary row admission. For a full sort,
+`EXPLAIN ANALYZE` reports rows admitted by reference as `deferred_sort_rows`,
 including rows subsequently written to runs. It does not count saved bytes.
 
 The optimizer estimates resident state separately from bytes written over
@@ -349,6 +412,11 @@ changes invalidate a cache entry or prevent a hit:
   character set/collation, and `optimizer_switch`;
 - An incompatible plan signature of prepared parameters or LIMIT magnitude
   bucket.
+
+A simple derived input on the right of a left equijoin can have a
+separate producer plan and consumer plan. Execution materializes the
+current input each time. Reuse of a consumer containing a transparent
+CTE scan requires matching column descriptors and cardinality.
 
 Parameters are still bound lazily at execution time. Parameters inside index
 keys, LIMIT/OFFSET, and vector query expressions are re-resolved in the
@@ -471,7 +539,10 @@ SELECT * FROM orders WHERE customer_id = 42;
 ```
 
 - TRADITIONAL is suited to quickly confirming access type, possible keys,
-  chosen key, rows, filtered, and Extra.
+  chosen key, rows, filtered, and Extra. For independent inline derived
+  joins, it shows the planned base-table access and lists the derived
+  producer separately. Use `EXPLAIN ANALYZE FORMAT=TREE` for actual
+  operator statistics on these joins.
 - TREE is suited to confirming operator parent-child relationships, join
   build/probe sides, and sort/aggregation/parallelism boundaries.
 - JSON is suited to inspecting structured costs, estimate sources, memory/

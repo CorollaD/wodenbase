@@ -332,50 +332,12 @@ pub(in crate::engine::executor) fn index_order_covers_order_by(
     let mut eq_values = HashMap::new();
     let mut ranges = HashMap::new();
     collect_index_constraints(table, filter, &mut eq_values, &mut ranges);
-    eq_values.retain(|column, value| {
-        crate::planner::index_bounds::equality_fixes_order_value(table, column, value)
-    });
-    let mut index_pos = 0usize;
-    while index_pos < index.columns.len()
-        && eq_values.contains_key(&normalize_expr_column(&index.columns[index_pos]))
-    {
-        index_pos += 1;
-    }
-    for item in order_by {
-        let Some(column) = expr_column_name(&item.expr) else {
-            return false;
-        };
-        let column = normalize_expr_column(column);
-        if eq_values.contains_key(&column) {
-            continue;
-        }
-        let mut matched = false;
-        while index_pos < index.columns.len() {
-            let index_column = normalize_expr_column(&index.columns[index_pos]);
-            if index_column == column {
-                if index.column_prefix_len(index_pos).is_some() {
-                    return false;
-                }
-                index_pos += 1;
-                matched = true;
-                break;
-            }
-            if eq_values.contains_key(&index_column) {
-                index_pos += 1;
-                continue;
-            }
-            return false;
-        }
-        if !matched
-            || table
-                .columns
-                .iter()
-                .all(|schema_col| !schema_col.name.eq_ignore_ascii_case(&column))
-        {
-            return false;
-        }
-    }
-    true
+    crate::planner::index_bounds::covers_order_by(
+        table,
+        index,
+        eq_values,
+        order_by.iter().map(|item| expr_column_name(&item.expr)),
+    )
 }
 
 pub(crate) fn projected_lookup_shape_supported(stmt: &Select) -> bool {
@@ -603,7 +565,7 @@ fn execute_fused_single_table_from_source(
             collect_single_table_rows(&mut memory, db, txn, &table.schema, ids, filter.as_ref())?
         };
 
-    let mut rows = rows
+    let rows = rows
         .into_iter()
         .map(|values| {
             // Order keys evaluate against the intact source row, then
@@ -623,7 +585,17 @@ fn execute_fused_single_table_from_source(
         })
         .collect::<Result<Vec<_>, QueryError>>()?;
 
-    let distinct_columns = &columns;
+    let rows = finish_single_table_rows(stmt, &table.schema, &columns, &memory, rows)?;
+    Ok(Some(ResultSet::new(columns, rows)))
+}
+
+fn finish_single_table_rows(
+    stmt: &Select,
+    schema: &TableSchema,
+    distinct_columns: &[Column],
+    memory: &ScopedCharge,
+    mut rows: Vec<(Vec<Value>, Vec<Value>)>,
+) -> Result<Vec<Vec<Value>>, QueryError> {
     let dedup_after_sort = can_dedup_distinct_after_sort(stmt);
     if stmt.distinct && !dedup_after_sort {
         let mut seen = ah_hash_set();
@@ -654,7 +626,7 @@ fn execute_fused_single_table_from_source(
     }
 
     if !stmt.order_by.is_empty() {
-        let sort_fields = sort_fields_with_schema(&stmt.order_by, &table.schema);
+        let sort_fields = sort_fields_with_schema(&stmt.order_by, schema);
         // This fused shape never handles ORDER BY with LIMIT/OFFSET, so SQL
         // does not expose a tie-selection boundary.  The input row order is
         // deterministic and Rust's in-place unstable sort is deterministic
@@ -676,18 +648,8 @@ fn execute_fused_single_table_from_source(
         Some(limit) => offset.saturating_add(limit).min(rows.len()),
         None => rows.len(),
     };
-    // Move out of the intermediate Vec rather than cloning every row.
-    // The previous `iter().map(|(v,_)| v.clone())` cloned every
-    // `Vec<Value>` (and every `Value::String` inside it) into a fresh
-    // allocation just to drop the order-key half of the tuple. For a
-    // sysbench range scan that's ~25 Vec clones × ~50 String clones per
-    // query and shows up clearly as `_xzm_free` self time in
-    // `execute_fused_single_table_operator`. Truncating, then draining
-    // the kept range, transfers each row by ownership in one step.
     rows.truncate(end);
-    let rows: Vec<Vec<Value>> = rows.drain(offset..).map(|(values, _)| values).collect();
-
-    Ok(Some(ResultSet::new(columns, rows)))
+    Ok(rows.drain(offset..).map(|(values, _)| values).collect())
 }
 
 #[derive(Clone, Copy)]
@@ -1473,59 +1435,7 @@ fn collect_single_table_rows_projected_direct(
     } else {
         Vec::new()
     };
-    let dedup_after_sort = can_dedup_distinct_after_sort(stmt);
-    if stmt.distinct && !dedup_after_sort {
-        let mut seen = ah_hash_set();
-        let mut keys = memory.sibling();
-        let mut unique = 0;
-        for i in 0..rows.len() {
-            let values = &rows[i].0;
-            let key = values
-                .iter()
-                .zip(distinct_columns.iter())
-                .map(|(value, column)| {
-                    crate::engine::expr::ValueKey::from_with_collation(
-                        value,
-                        column.source.collation_id,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let bytes = key.allocated_bytes().saturating_add(128);
-            keys.add_force(bytes)?;
-            if seen.insert(key) {
-                rows.swap(unique, i);
-                unique += 1;
-            } else {
-                keys.release_bytes(bytes);
-            }
-        }
-        rows.truncate(unique);
-    }
-
-    if !stmt.order_by.is_empty() {
-        let sort_fields = sort_fields_with_schema(&stmt.order_by, &projected_schema);
-        // See the fused caller above: this path also rejects an ordered
-        // LIMIT/OFFSET, so equal-key stability is not semantically observable.
-        rows.sort_unstable_by(|left, right| {
-            crate::engine::executor::sort::compare_sort_keys(&sort_fields, &left.1, &right.1)
-        });
-        if dedup_after_sort {
-            rows.dedup_by(|left, right| {
-                crate::engine::executor::sort::compare_sort_keys(&sort_fields, &left.1, &right.1)
-                    == std::cmp::Ordering::Equal
-            });
-        }
-    }
-
-    let offset = select_offset(stmt)?.min(rows.len());
-    let end = match select_limit(stmt)? {
-        Some(limit) => offset.saturating_add(limit).min(rows.len()),
-        None => rows.len(),
-    };
-    rows.truncate(end);
-    Ok(Some(
-        rows.drain(offset..).map(|(values, _)| values).collect(),
-    ))
+    finish_single_table_rows(stmt, &projected_schema, &distinct_columns, memory, rows).map(Some)
 }
 
 /// Fused full-scan path for unordered `LIMIT [OFFSET]`.
@@ -2412,46 +2322,22 @@ pub(in crate::engine::executor) fn select_item_has_subquery(item: &SelectItem) -
 }
 
 pub(in crate::engine::executor) fn expr_has_subquery(expr: &Expr) -> bool {
-    match expr {
-        Expr::Subquery(_)
-        | Expr::InSubquery { .. }
-        | Expr::QuantifiedComparison {
-            right: QuantifiedComparisonRight::Subquery(_),
-            ..
-        }
-        | Expr::Exists { .. } => true,
-        Expr::Unary { expr, .. } | Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            expr_has_subquery(expr)
-        }
-        Expr::Binary { left, right, .. } => expr_has_subquery(left) || expr_has_subquery(right),
-        Expr::InList { expr, list, .. } => {
-            expr_has_subquery(expr) || list.iter().any(expr_has_subquery)
-        }
-        Expr::QuantifiedComparison { left, right, .. } => {
-            expr_has_subquery(left)
-                || match right {
-                    QuantifiedComparisonRight::Subquery(_) => true,
-                    QuantifiedComparisonRight::List(list) => list.iter().any(expr_has_subquery),
-                }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_subquery(expr) || expr_has_subquery(low) || expr_has_subquery(high),
-        Expr::Function { args, .. } => args.iter().any(expr_has_subquery),
-        Expr::Like { expr, pattern, .. } => expr_has_subquery(expr) || expr_has_subquery(pattern),
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_ref().is_some_and(|e| expr_has_subquery(e))
-                || conditions.iter().any(expr_has_subquery)
-                || results.iter().any(expr_has_subquery)
-                || else_result.as_ref().is_some_and(|e| expr_has_subquery(e))
-        }
-        _ => false,
-    }
+    crate::parser::visit::any_expr_matching(
+        expr,
+        |node| {
+            matches!(
+                node,
+                Expr::Subquery(_)
+                    | Expr::InSubquery { .. }
+                    | Expr::Exists { .. }
+                    | Expr::QuantifiedComparison {
+                        right: QuantifiedComparisonRight::Subquery(_),
+                        ..
+                    }
+            )
+        },
+        crate::parser::visit::scalar_query_operand_children,
+    )
 }
 
 pub(super) fn simple_scan_source(

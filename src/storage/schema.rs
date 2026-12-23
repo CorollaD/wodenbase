@@ -5044,6 +5044,8 @@ impl TableSchema {
                 crate::error::catalog::ER_BAD_FIELD_ERROR,
                 format!("unknown column '{name}'"),
             )
+            .with_column(name)
+            .with_table(&self.database, &self.name)
         })
     }
 
@@ -5395,6 +5397,7 @@ impl TableSchema {
             collation_coercibility: Some(2),
             dynamic_parameter: false,
             round_decimal_result: false,
+            derived_origin: None,
             canonical_metadata_name: false,
             wire_type,
             schema: self.database.clone(),

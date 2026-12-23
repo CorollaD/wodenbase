@@ -1016,6 +1016,35 @@ pub(crate) fn execute_compiled_select(
     stmt: &Select,
     compiled: &crate::engine::cache::CompiledSelectPlan,
 ) -> Result<QueryResponse, QueryError> {
+    let response = execute_compiled_select_inner(db, txn, stmt, compiled)?;
+    Ok(apply_merged_output(stmt, response))
+}
+
+pub(super) fn apply_merged_output(stmt: &Select, mut response: QueryResponse) -> QueryResponse {
+    if let Some(output) = &stmt.merged_output {
+        let columns = match &mut response {
+            QueryResponse::ResultSet(result) => result.columns.as_mut_slice(),
+            QueryResponse::SharedResultSet(result) => Arc::make_mut(&mut result.columns),
+            QueryResponse::StreamingResultSet(result) => result.columns.as_mut_slice(),
+            _ => return response,
+        };
+        for (index, name) in &output.slots {
+            if let Some(column) = columns.get_mut(*index) {
+                column
+                    .source
+                    .publish_derived(&output.table, Arc::clone(name), output.publish);
+            }
+        }
+    }
+    response
+}
+
+fn execute_compiled_select_inner(
+    db: &Arc<Database>,
+    txn: TxnView,
+    stmt: &Select,
+    compiled: &crate::engine::cache::CompiledSelectPlan,
+) -> Result<QueryResponse, QueryError> {
     if !compiled.planning_warnings.is_empty() {
         let current = crate::engine::api::statement_warnings_snapshot();
         for (index, warning) in compiled.planning_warnings.iter().enumerate() {
@@ -3042,7 +3071,9 @@ pub(super) fn execute_plan_rows_inner(
                         high.clone(),
                         *reverse,
                         filter,
+                        None,
                         projection,
+                        true,
                     )
                 })
             }
@@ -5272,7 +5303,7 @@ fn execute_plan_stream_limited(
                     )
                 })?
             } else if *covering {
-                read_plan_table_entries_chunked_limited(
+                read_plan_table_entries_chunked(
                     db,
                     txn,
                     table,
@@ -5282,11 +5313,11 @@ fn execute_plan_stream_limited(
                     *reverse,
                     filter,
                     projection,
-                    max_rows,
+                    Some(max_rows),
                 )?
             } else {
                 super::analyze_stats::with_range_scan_plan(plan, || {
-                    read_plan_table_ids_range_chunked_limited(
+                    read_plan_table_ids_range_chunked(
                         db,
                         txn,
                         table,
@@ -5295,7 +5326,7 @@ fn execute_plan_stream_limited(
                         high.clone(),
                         *reverse,
                         filter,
-                        max_rows,
+                        Some(max_rows),
                         projection,
                         true,
                     )
@@ -5324,7 +5355,7 @@ fn execute_plan_stream_limited(
         } => {
             let start = super::analyze_stats::is_recording().then(std::time::Instant::now);
             let io_start = start.map(|_| db.buffer_stats_counts());
-            let rows = read_plan_table_entries_chunked_limited(
+            let rows = read_plan_table_entries_chunked(
                 db,
                 txn,
                 table,
@@ -5334,7 +5365,7 @@ fn execute_plan_stream_limited(
                 *reverse,
                 filter,
                 projected_columns.as_deref().map(|v| v.as_slice()),
-                max_rows,
+                Some(max_rows),
             )?;
             if let Some(start) = start {
                 super::analyze_stats::record_with_io_snapshot(

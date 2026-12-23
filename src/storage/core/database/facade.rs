@@ -475,7 +475,8 @@ impl Database {
                 "a WAL-protected source cannot open in memory durability mode",
             ));
         }
-        if let Some(retention) = capture.protected_history_retention_ms()? {
+        let protected_retention = capture.protected_history_retention_ms()?;
+        if let Some(retention) = protected_retention {
             if config.undo_retention != Duration::from_millis(retention) {
                 log_message(format_args!("wodenbase: restoring protected temporal history retention {retention}ms before WAL recovery"));
             }
@@ -538,6 +539,23 @@ impl Database {
                 LogManager::scan_replay_with_mode(&data_dir, context.wal_read_mode())?
             }
         };
+        // WAL replay can restore the persisted system file. Resolve the policy
+        // from that recovered image before filtering undo, checkpointing or
+        // touching the baseline. The SQL registry reuses this exact snapshot.
+        let persisted_variables = std::sync::OnceLock::new();
+        if context.mode == DatabaseOpenMode::ReadWrite
+            && !snapshot_read_only
+            && protected_retention.is_none()
+        {
+            let store = persisted_variables.get_or_init(|| {
+                crate::engine::sysvar::PersistedVariables::open_or_default(
+                    &crate::storage::naming::system_dir(&data_dir),
+                )
+            });
+            if let Some(ms) = store.undo_retention_ms() {
+                config.undo_retention = Duration::from_millis(ms);
+            }
+        }
         let physical_replica = crate::repl::role::physical_replica_on_disk(&data_dir);
         let mut primary_publications = HashSet::new();
         let mut commit_hlc_wal = 0;
@@ -598,7 +616,7 @@ impl Database {
         })
         .saturating_sub(config.undo_retention.as_millis().min(u128::from(u64::MAX)) as u64)
         .saturating_mul(1_000);
-        retained_undo_txns.extend(temporal_history.txn_ids_committed_since(retain_since_us));
+        temporal_history.extend_retained_txns(retain_since_us, &mut retained_undo_txns);
         let mut runtime_config = RuntimeStorageConfig::from_storage_config(&config);
         if context.mode == DatabaseOpenMode::AdminRecovery {
             let settings = crate::admin::context::load(&data_dir)?;
@@ -902,7 +920,7 @@ impl Database {
             vector_purge_drain_gate: parking_lot::Mutex::new(()),
             vector_purge_recovery_charge: parking_lot::Mutex::new(None),
             vector_purges_pending: AtomicUsize::new(0),
-            persisted_variables: std::sync::OnceLock::new(),
+            persisted_variables,
             log,
             log_state_atomics,
             group_commit: GroupCommitCoordinator::default(),
@@ -965,6 +983,7 @@ impl Database {
             index_repair_epochs,
             retained_index_deletes,
             retained_index_purge_frontier: AtomicU64::new(0),
+            temporal_admission: parking_lot::RwLock::new(()),
             undo_purge_serial: parking_lot::Mutex::new(()),
             deferred_index_purge_rows: AtomicU64::new(0),
             deferred_index_purge_us: AtomicU64::new(0),
@@ -1307,6 +1326,9 @@ impl Database {
         }
         db.cleanup_unpublished_index_generations()?;
         db.restore_fulltext_live_row_counts()?;
+        if db.config.durability != DurabilityMode::Memory {
+            db.validate_release_expressions()?;
+        }
         recovery.wal_recovery_us = wal_recovery_us;
         db.last_recovery = recovery;
         // Arm the time-based checkpoint trigger. The atomic starts at 0

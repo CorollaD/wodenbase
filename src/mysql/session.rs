@@ -4279,7 +4279,9 @@ where
             more: true,
             failed: false,
         });
-        let result = self.handle_query_parts(&batch.0, batch.1, mode_bits).await;
+        let result = self
+            .handle_query_parts(&sql, &batch.0, batch.1, mode_bits)
+            .await;
         let flush = if result.is_ok() {
             self.flush_text_batch_packets().await
         } else {
@@ -4400,11 +4402,13 @@ where
     async fn handle_query_parts(
         &mut self,
         sql: &str,
+        effective_sql: &str,
         ranges: Vec<std::ops::Range<usize>>,
         mut mode_bits: u16,
     ) -> io::Result<()> {
         let mut remaining = ranges;
-        let mut effective = std::borrow::Cow::Borrowed(sql);
+        let mut effective = std::borrow::Cow::Borrowed(effective_sql);
+        let mut base = 0;
         let mut index = 0;
         let mut executed = 0;
         while index < remaining.len() {
@@ -4425,7 +4429,8 @@ where
             }
             self.context.refresh_cancel_generations();
             self.mark_busy("Query", Some(child.clone()));
-            self.handle_single_query(child).await?;
+            self.handle_single_query_at(child, Some((sql, base + range.start)))
+                .await?;
             executed += 1;
             if self.text_batch.as_ref().unwrap().failed
                 || self.context.close_after_response
@@ -4438,7 +4443,11 @@ where
                 crate::engine::api::parse_temporal_sql_mode_bits(&self.context.sql_mode);
             if next_mode != mode_bits && index < remaining.len() {
                 // A preceding SET sql_mode controls how the remaining source is split.
-                let tail = &effective[range.end + 1..];
+                base += range.end;
+                if sql.as_bytes().get(base) == Some(&b';') {
+                    base += 1;
+                }
+                let tail = &sql[base..];
                 let (next_sql, next_ranges) =
                     crate::parser::split_query_statements(tail, next_mode);
                 effective = std::borrow::Cow::Owned(next_sql.into_owned());
@@ -4451,6 +4460,14 @@ where
     }
 
     async fn handle_single_query(&mut self, sql: String) -> io::Result<()> {
+        self.handle_single_query_at(sql, None).await
+    }
+
+    async fn handle_single_query_at(
+        &mut self,
+        sql: String,
+        source: Option<(&str, usize)>,
+    ) -> io::Result<()> {
         let parser_mode_bits =
             crate::engine::api::parse_temporal_sql_mode_bits(&self.context.sql_mode);
         if let Some(cache) = self.text_shape_memos.as_mut() {
@@ -4526,7 +4543,7 @@ where
                     Err(err) => Err(err),
                 }
             };
-            return self.write_query_response(result).await;
+            return self.write_text_query_response(result, source).await;
         }
         if let Err(error) = self.admit_workload(&sql, None, &[], None).await {
             return self.write_query_response(Err(error)).await;
@@ -4556,7 +4573,7 @@ where
             if self.kill_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
-            return self.write_query_response(result).await;
+            return self.write_text_query_response(result, source).await;
         }
         // A replica advertises semi-sync capability by issuing
         // `SET @rpl_semi_sync_slave=1` (8.0.26+: `@rpl_semi_sync_replica`)
@@ -4605,7 +4622,7 @@ where
                 self.acquire_txn_admission().await;
             }
             let result = self.execute_engine_on_worker(sql, http).await;
-            return self.write_query_response(result).await;
+            return self.write_text_query_response(result, source).await;
         }
 
         // A plain session-variable SET evaluates no subquery or function.
@@ -4617,7 +4634,7 @@ where
             if self.kill_flag.load(Ordering::Acquire) {
                 return Ok(());
             }
-            return self.write_query_response(result).await;
+            return self.write_text_query_response(result, source).await;
         }
 
         // Row-lock eligibility and catalog admission are separate. An inline
@@ -4660,6 +4677,35 @@ where
             if exact.is_some() {
                 self.engine.record_select_parse_cache_hit();
             }
+            // For a joined derived source, admission intentionally keeps
+            // the exact AST. It has no compiled placeholder template. Reuse
+            // that syntax without scanning the literals a second time.
+            let exact = exact.or_else(|| {
+                self.parsed_statement_l0
+                    .as_ref()
+                    .filter(|memo| {
+                        memo.parser_mode_bits == parser_mode_bits
+                            && memo.sql.as_ref() == sql.as_str()
+                            && matches!(memo.statement.as_ref(), Statement::Select(select)
+                            if select.joins.iter().any(|j| j.derived.is_some()))
+                    })
+                    .map(|memo| (Arc::clone(&memo.statement), memo.execution_class, None))
+            });
+            let exact = exact.or_else(|| {
+                let execution = self.context.workload.as_ref().filter(|w| w.sql == sql)?;
+                let admitted = execution.original_source.lock();
+                let source = admitted.as_ref()?;
+                let Statement::Select(select) = source.as_ref() else {
+                    return None;
+                };
+                if !select.joins.iter().any(|j| j.derived.is_some()) {
+                    return None;
+                }
+                let class = Some(crate::engine::cache::SelectExecutionClass::from_select(
+                    select,
+                ));
+                Some((Arc::clone(source), class, None))
+            });
             let shaped = exact.or_else(|| {
                 self.engine
                     .cached_text_statement(&self.context, sql.as_str())
@@ -4721,10 +4767,22 @@ where
                     }),
             };
             if let Ok((parsed, execution_class, params)) = parsed_and_class {
-                if execution_class
+                let lock_safe = read_avoids_txn_admission(&self.context, parsed.as_ref());
+                // A dynamic point estimate alone is insufficient. Require
+                // both an admitted single-table dependency and the engine's
+                // current unique endpoint proof in read_requires_worker.
+                let endpoint = params.is_none()
+                    && self
+                        .context
+                        .workload
+                        .as_ref()
+                        .is_some_and(|w| w.costed_single_table())
+                    && matches!(parsed.as_ref(), Statement::Select(select) if select.joins.len()==1 && select.joins[0].derived.is_some());
+                if (execution_class
                     == Some(crate::engine::cache::SelectExecutionClass::ReadOnlyNonBlocking)
-                    && statement_is_lock_safe_read(parsed.as_ref())
-                    && context_allows_inline_lock_safe_read(&self.context)
+                    || endpoint)
+                    && lock_safe
+                    && workload_allows_inline(&self.context)
                     && !self
                         .engine
                         .read_requires_worker(&self.context, parsed.as_ref())
@@ -4800,7 +4858,7 @@ where
                                         Some((params, shape_sql)),
                                     )
                                     .await;
-                                return self.write_query_response(result).await;
+                                return self.write_text_query_response(result, source).await;
                             }
                             match compiled {
                                 Some(result) => result,
@@ -4835,14 +4893,13 @@ where
                     } else {
                         result
                     };
-                    return self.write_query_response(result).await;
+                    return self.write_text_query_response(result, source).await;
                 }
                 // A parsed SELECT that cannot use the non-blocking route may
                 // acquire row locks (FOR UPDATE / FOR SHARE). Gate it before
                 // it consumes a blocking-pool worker, just like a prepared
                 // locking read.
-                needs_txn_admission = !statement_is_lock_safe_read(parsed.as_ref())
-                    || !context_allows_inline_lock_safe_read(&self.context);
+                needs_txn_admission = !lock_safe;
                 parsed_for_blocking = Some((parsed, params));
             }
         }
@@ -4918,7 +4975,7 @@ where
                 if self.kill_flag.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                return self.write_query_response(result).await;
+                return self.write_text_query_response(result, source).await;
             }
         }
 
@@ -4990,7 +5047,7 @@ where
         if self.kill_flag.load(Ordering::Acquire) && !self.context.close_after_response {
             return Ok(());
         }
-        self.write_query_response(result).await
+        self.write_text_query_response(result, source).await
     }
 
     async fn flush_text_batch_packets(&mut self) -> io::Result<()> {
@@ -5004,12 +5061,32 @@ where
         writer.finish().await
     }
 
+    async fn write_text_query_response(
+        &mut self,
+        result: Result<QueryResponse, QueryError>,
+        source: Option<(&str, usize)>,
+    ) -> io::Result<()> {
+        let result = match (result, source) {
+            (Err(error), Some((source, offset)))
+                if error
+                    .details()
+                    .is_some_and(|details| details.position.is_some()) =>
+            {
+                let rebased = error.clone().rebase_sql_position(source, offset);
+                self.context.warnings.replace_error(&error, &rebased);
+                Err(rebased)
+            }
+            (result, _) => result,
+        };
+        self.write_query_response(result).await
+    }
+
     async fn write_query_response(
         &mut self,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
-        let result = result.and_then(|response| response.retain_for_delivery(&self.context));
-        self.release_workload(&result);
+        let mut result = result.and_then(|response| response.retain_for_delivery(&self.context));
+        self.release_workload(&mut result);
         let original = self.command_response_sequence;
         if let Some(sequence) = self.routine_response_sequence.take() {
             self.command_response_sequence = sequence;
@@ -5504,6 +5581,26 @@ where
         self.write_query_response_at(result, response_seq).await
     }
 
+    async fn write_prepare_error(&mut self, error: QueryError) -> io::Result<()> {
+        if !self.context.warnings.iter().any(|condition| {
+            condition.level() == crate::error::ConditionLevel::Error
+                && condition.code() == error.code()
+                && condition.message() == error.message()
+        }) {
+            self.context
+                .warnings
+                .push(crate::error::SqlCondition::from_error(
+                    crate::error::ConditionLevel::Error,
+                    &error,
+                ));
+            self.context
+                .warnings
+                .set_limit(self.context.sysvars.max_error_count as usize);
+        }
+        self.write_error_packet(self.command_response_sequence, &error)
+            .await
+    }
+
     async fn handle_stmt_prepare(&mut self, sql_bytes: &[u8]) -> io::Result<()> {
         let prepare_started = std::time::Instant::now();
         self.context.clear_warnings();
@@ -5536,14 +5633,8 @@ where
             {
                 Ok(prepared) => prepared,
                 Err(err) => {
-                    let packet = command_err_packet_for_spec(
-                        crate::mysql::errors::ER_PARSE_ERROR,
-                        format!("{} at position {}", err.message, err.offset),
-                    );
-                    self.codec
-                        .write_packet(&mut self.stream, self.command_response_sequence, &packet)
-                        .await?;
-                    return Ok(());
+                    let error = crate::parser::ParseError::from_lex(&sql, err).into_query_error();
+                    return self.write_prepare_error(error).await;
                 }
             };
         if crate::sql_lex::effective_is_empty(
@@ -5573,10 +5664,8 @@ where
         let param_count = match count_placeholders(&effective_sql, lex_mode) {
             Ok(count) => count,
             Err(err) => {
-                let err = error(crate::error::catalog::ER_PARSE_ERROR, err.to_string());
-                self.write_error_packet(self.command_response_sequence, &err)
-                    .await?;
-                return Ok(());
+                let error = crate::parser::ParseError::from_lex(&sql, err).into_query_error();
+                return self.write_prepare_error(error).await;
             }
         };
         if param_count > u16::MAX as usize {
@@ -5623,9 +5712,9 @@ where
         let (parsed, columns) = match preparation {
             Ok((parsed, columns)) => (Some(parsed), columns),
             Err(err) => {
-                self.write_error_packet(self.command_response_sequence, &err)
-                    .await?;
-                return Ok(());
+                let error = err.clone().rebase_sql_position(&sql, 0);
+                self.context.warnings.replace_error(&err, &error);
+                return self.write_prepare_error(error).await;
             }
         };
         if columns.len() > u16::MAX as usize {
@@ -6808,7 +6897,7 @@ where
                 prepared.warnings_from_cursor = prepared.counters.observe(response, None);
             }
         }
-        self.release_workload(&result);
+        self.release_workload(&mut result);
         let original = self.command_response_sequence;
         if let Some(sequence) = self.routine_response_sequence.take() {
             self.command_response_sequence = sequence;
@@ -7821,7 +7910,8 @@ where
         statement_id: u32,
         result: Result<QueryResponse, QueryError>,
     ) -> io::Result<()> {
-        let result = result.and_then(|response| response.retain_for_delivery(&self.context));
+        let mut result = result.and_then(|response| response.retain_for_delivery(&self.context));
+        self.release_workload(&mut result);
         if let Some(handle) = &self.handle {
             handle.set_base_state(ProcessState::QueryEnd);
         }
@@ -8737,24 +8827,21 @@ where
         query_join_error(err)
     }
 
-    /// Acquire a transaction-admission permit for this session's current
-    /// transaction, unless the feature is disabled (`WB_TXN_ADMISSION=0`)
-    /// or we already hold one. Awaited on the session's async task — it never
-    /// occupies a blocking-pool/worker thread and holds no lock while waiting,
-    /// so a session parked here cannot block an already-admitted transaction.
-    fn release_workload(&mut self, result: &Result<QueryResponse, QueryError>) {
+    /// Return the statement lease before sending rows. A stream keeps the
+    /// ticket for subsequent pulls and owns the terminal accounting event.
+    fn release_workload(&mut self, result: &mut Result<QueryResponse, QueryError>) {
         self.workload_permit.take();
         if let Some(execution) = self.context.workload.take() {
-            if !matches!(
-                result,
-                Ok(QueryResponse::StreamingResultSet(_) | QueryResponse::MultiResult(_))
-            ) {
-                execution.ticket.finish(
-                    result
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| matches!(error.code(), 1317 | 3024)),
-                );
+            match result {
+                Ok(
+                    response @ (QueryResponse::StreamingResultSet(_)
+                    | QueryResponse::MultiResult(_)),
+                ) => crate::engine::executor::workload_execution::wrap_response(
+                    response,
+                    &execution.ticket,
+                ),
+                Ok(_) => execution.ticket.finish(false),
+                Err(error) => execution.ticket.finish(matches!(error.code(), 1317 | 3024)),
             }
             self.context.workload_spare = Some(execution);
         }
@@ -8908,6 +8995,11 @@ where
         }
     }
 
+    /// Acquire a transaction-admission permit for this session's current
+    /// transaction, unless the feature is disabled (`WB_TXN_ADMISSION=0`)
+    /// or we already hold one. Awaited on the session's async task — it never
+    /// occupies a blocking-pool/worker thread and holds no lock while waiting,
+    /// so a session parked here cannot block an already-admitted transaction.
     async fn acquire_txn_admission(&mut self) {
         if self.txn_admission.is_some() {
             return;
@@ -9638,12 +9730,13 @@ where
         // catalog read permit through it would deadlock its write admission;
         // planning and ANALYZE also belong on a blocking worker.
         let ai = crate::engine::ai::sql::statement_has_ai(statement.as_ref());
+        let lock_safe = read_avoids_txn_admission(&self.context, statement.as_ref());
         if !http
             && !ai
             && !matches!(statement.as_ref(), Statement::Explain { .. })
-            && statement_is_lock_safe_read(statement.as_ref())
+            && lock_safe
             && !statement_has_computed_ordering(statement.as_ref())
-            && context_allows_inline_lock_safe_read(&self.context)
+            && workload_allows_inline(&self.context)
             && !self
                 .engine
                 .read_requires_worker(&self.context, statement.as_ref())
@@ -9693,12 +9786,7 @@ where
         // gate. Match the text HTTP route; retain any already-owned permit.
         // Transaction control can finish an already-open transaction. Never
         // queue its completion behind admission for new lock-taking statements.
-        if !http
-            && !graph_read
-            && !is_transaction_control(statement.as_ref())
-            && (!statement_is_lock_safe_read(statement.as_ref())
-                || !context_allows_inline_lock_safe_read(&self.context))
-        {
+        if !http && !graph_read && !is_transaction_control(statement.as_ref()) && !lock_safe {
             self.acquire_txn_admission().await;
         }
         let _http_session = if http {
@@ -11782,8 +11870,9 @@ fn stmt_param_to_expr(value: &StmtParamValue) -> Result<Expr, String> {
         StmtParamValue::String(value) => Literal::String(value.clone()),
         StmtParamValue::Decimal { magnitude, scale } => {
             let v = crate::types::Value::DecimalCompact(*magnitude, *scale);
-            Literal::String(v.to_display_string())
+            Literal::Decimal(v.to_display_string())
         }
+        StmtParamValue::WideDecimal(number) => Literal::Decimal(number.format()),
     };
     Ok(Expr::Literal(literal))
 }
@@ -11882,6 +11971,7 @@ fn stmt_param_to_value(
         // NEWDECIMAL params arrive pre-parsed so arithmetic /
         // coercion / codec see them in binary form end-to-end.
         StmtParamValue::Decimal { magnitude, scale } => Value::DecimalCompact(*magnitude, *scale),
+        StmtParamValue::WideDecimal(number) => Value::from_exact_decimal((**number).clone()),
     })
 }
 
@@ -12487,7 +12577,7 @@ fn query_requires_multi_statements(sql: &str, sql_mode_bits: u16) -> Result<bool
     let _mode = crate::parser::ParserSqlModeGuard::activate(sql_mode_bits);
     crate::parser::parse_statements(sql)
         .map(|statements| statements.len() > 1)
-        .map_err(|err| err.spec.error(err.to_string()))
+        .map_err(crate::parser::ParseError::into_query_error)
 }
 
 /// Run server-supplied SQL through the ordinary executor as the login user.
@@ -13053,12 +13143,13 @@ pub(crate) fn statement_is_lock_safe_read<'q>(
     }
 }
 
-fn context_allows_inline_lock_safe_read(context: &SessionContext) -> bool {
-    if !workload_allows_inline(context) {
-        return false;
-    }
-    context.effective_isolation() != crate::storage::IsolationLevel::Serializable
-        || (context.autocommit && !context.explicit_txn && context.current_txn.is_none())
+// Priority decides whether a read must run on a worker. It cannot turn a
+// nonlocking read into a writer. In particular, diagnostics may be needed
+// to resolve contention when all transaction permits are held by writers.
+fn read_avoids_txn_admission(context: &SessionContext, statement: &Statement) -> bool {
+    (context.effective_isolation() != crate::storage::IsolationLevel::Serializable
+        || (context.autocommit && !context.explicit_txn && context.current_txn.is_none()))
+        && statement_is_lock_safe_read(statement)
 }
 
 pub(crate) fn statement_contains_blocking_function<'q>(
@@ -13686,6 +13777,61 @@ mod tests {
         }));
         assert_eq!(engine.0.load(Ordering::Relaxed), 1);
         assert!(registry.snapshot().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sql_diagnostics_on_mysql_wire_use_original_batch_and_prepare_source() {
+        use crate::mysql::packet::read_packet;
+
+        let dir = tempfile::tempdir_in("/tmp/mydb").unwrap();
+        let engine = Arc::new(crate::engine::StorageQueryEngine::open(dir.path()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mut session = Session::try_new(
+            4272,
+            peer,
+            stream,
+            None,
+            engine,
+            Arc::new(SessionRegistry::new()),
+        )
+        .unwrap();
+        session.authenticated = true;
+        session.context.current_database = "test".into();
+        let flags = crate::mysql::protocol::CLIENT_PROTOCOL_41 | CLIENT_MULTI_STATEMENTS;
+        session.capabilities = NegotiatedCapabilities::new(flags, flags);
+        let sql = "SET @message='中文';
+SET sql_mode='ANSI_QUOTES';
+SELECT 1 +";
+        session.handle_query(Ok(sql.to_owned())).await.unwrap();
+        for _ in 0..2 {
+            let packet = read_packet(&mut client).await.unwrap().unwrap();
+            assert_eq!(packet.payload[0], 0, "{:?}", packet.payload);
+        }
+        let packet = &read_packet(&mut client).await.unwrap().unwrap().payload;
+        assert_eq!(&packet[..9], b"\xff\x28\x04#42000");
+        let message = std::str::from_utf8(&packet[9..]).unwrap();
+        assert!(message.contains("at line 3, column 11"), "{message}");
+        let warning = session.context.warnings.iter().last().unwrap();
+        assert_eq!(warning.message(), message);
+        let position = warning.details().unwrap().position.unwrap();
+        assert_eq!((position.line, position.byte_start), (3, sql.len()));
+
+        let sql = "SELECT 1,
+ '未关闭";
+        session.handle_stmt_prepare(sql.as_bytes()).await.unwrap();
+        let packet = &read_packet(&mut client).await.unwrap().unwrap().payload;
+        assert_eq!(&packet[..9], b"\xff\x28\x04#42000");
+        let message = std::str::from_utf8(&packet[9..]).unwrap();
+        assert!(message.contains("at line 2, column 2"), "{message}");
+        let warning = session.context.warnings.iter().last().unwrap();
+        assert_eq!(
+            warning.details().unwrap().position.unwrap().byte_start,
+            sql.find('\'').unwrap()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -16127,6 +16273,98 @@ mod tests {
             &mut encoded,
         );
         assert_eq!(encoded, b"\x06000042");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_reads_leave_transaction_admission_for_writers() {
+        let dir = tempfile::tempdir_in(crate::util::file::test_temp_dir()).unwrap();
+        let engine = Arc::new(crate::engine::StorageQueryEngine::open(dir.path()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mut session = Session::try_new(
+            1,
+            peer,
+            stream,
+            None,
+            engine,
+            Arc::new(SessionRegistry::new()),
+        )
+        .unwrap();
+        session.authenticated = true;
+        session.context.current_database = "test".into();
+        session.context.isolation = crate::storage::IsolationLevel::ReadCommitted;
+        let sql = "SELECT REQUESTING_THREAD_ID FROM performance_schema.data_lock_waits WHERE BLOCKING_THREAD_ID=1";
+
+        // Exercise both dispatchers before the command loop releases idle
+        // permits. A lock observer must work even when every writer slot is busy.
+        session.handle_single_query(sql.into()).await.unwrap();
+        let first = crate::mysql::packet::read_packet(&mut client)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.payload[0], 1, "expected one result column");
+        assert!(
+            session.txn_admission.is_none(),
+            "text read took a writer slot"
+        );
+        let parsed = Arc::new(parse_statement(sql).unwrap());
+        session
+            .admit_workload(sql, Some(parsed.clone()), &[], None)
+            .await
+            .unwrap();
+        assert!(
+            !workload_allows_inline(&session.context),
+            "exercise worker dispatch"
+        );
+        let response = session
+            .execute_prepared_statement_blocking(
+                Arc::from(sql),
+                parsed,
+                Vec::new(),
+                None,
+                crate::engine::perf_events::prepared_statement_texts(sql),
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .materialize()
+            .unwrap();
+        assert!(matches!(response, QueryResponse::ResultSet(_)));
+        assert!(
+            session.txn_admission.is_none(),
+            "prepared read took a writer slot"
+        );
+    }
+
+    #[test]
+    fn transaction_admission_preserves_locking_and_serializable_reads() {
+        use crate::storage::IsolationLevel;
+        let mut context = SessionContext::default();
+        context.isolation = IsolationLevel::ReadCommitted;
+        let select = parse_statement("SELECT id FROM t").unwrap();
+        assert!(read_avoids_txn_admission(&context, &select));
+        for sql in [
+            "SELECT id FROM t FOR UPDATE",
+            "SELECT id FROM t FOR SHARE",
+            "UPDATE t SET id=1",
+            "SELECT GET_LOCK('lock',1)",
+        ] {
+            assert!(
+                !read_avoids_txn_admission(&context, &parse_statement(sql).unwrap()),
+                "{sql}"
+            );
+        }
+        context.isolation = IsolationLevel::Serializable;
+        assert!(read_avoids_txn_admission(&context, &select));
+        context.autocommit = false;
+        assert!(!read_avoids_txn_admission(&context, &select));
+        context.autocommit = true;
+        context.explicit_txn = true;
+        assert!(!read_avoids_txn_admission(&context, &select));
     }
 
     #[tokio::test]

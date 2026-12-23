@@ -672,6 +672,22 @@ impl DiagnosticInputRow {
     pub(crate) fn enter(row: usize) -> Self {
         Self(DIAGNOSTIC_INPUT_ROW.with(|current| current.replace(row)))
     }
+
+    /// INSERT IGNORE and LOAD may submit a logical row as a one-row batch.
+    /// Keep its outer ordinal when descending into storage.
+    pub(crate) fn enter_storage(row: usize) -> Self {
+        let outer = DIAGNOSTIC_INPUT_ROW.get();
+        Self::enter(if outer == 0 { row } else { outer })
+    }
+
+    /// Column conversion errors bypass the warning collector in strict mode.
+    #[cold]
+    pub(crate) fn annotate_error(error: QueryError) -> QueryError {
+        match DIAGNOSTIC_INPUT_ROW.with(|current| current.get()) {
+            0 => error,
+            row => error.with_input_row_number(row),
+        }
+    }
 }
 
 impl Drop for DiagnosticInputRow {
@@ -717,6 +733,46 @@ fn capture_probe_warning() -> bool {
     false
 }
 
+// A conversion may emit multiple warnings deep in type-specific helpers.
+// Keep only those warnings local until we can attach the borrowed target.
+// The empty buffer never allocates and nested conversions restore their caller.
+type ConversionWarnings = Vec<(
+    crate::error::ConditionLevel,
+    crate::error::ErrorSpec,
+    String,
+)>;
+thread_local! {
+    static CONVERSION_WARNINGS: std::cell::Cell<Option<ConversionWarnings>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_column_diagnostics<T>(
+    schema: &str,
+    table: &str,
+    column: &str,
+    convert: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<T, QueryError> {
+    struct Restore(Option<ConversionWarnings>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONVERSION_WARNINGS.set(self.0.take());
+        }
+    }
+    let restore = Restore(CONVERSION_WARNINGS.replace(Some(Vec::new())));
+    let result = convert();
+    let warnings = CONVERSION_WARNINGS.take().unwrap_or_default();
+    drop(restore);
+    let annotate = |error: QueryError| {
+        DiagnosticInputRow::annotate_error(error.with_table(schema, table).with_column(column))
+    };
+    for (level, spec, message) in warnings {
+        push_sql_warning(SqlWarning::from_error(
+            level,
+            &annotate(spec.error(message)),
+        ));
+    }
+    result.map_err(annotate)
+}
+
 pub(crate) fn push_statement_warning(
     level: crate::error::ConditionLevel,
     spec: crate::error::ErrorSpec,
@@ -734,7 +790,12 @@ pub(crate) fn push_statement_warning(
     if !crate::engine::expr::expression_warning_should_publish(spec.code().get(), &message) {
         return;
     }
-    push_sql_warning(SqlWarning::known(level, spec, message));
+    if let Some(mut warnings) = CONVERSION_WARNINGS.take() {
+        warnings.push((level, spec, message));
+        CONVERSION_WARNINGS.set(Some(warnings));
+    } else {
+        push_sql_warning(SqlWarning::known(level, spec, message));
+    }
 }
 
 pub(crate) fn push_statement_condition(
@@ -1789,6 +1850,38 @@ impl QueryResponse {
     pub fn materialize(self) -> Result<Self, QueryError> {
         let mut response = self.materialize_preserving_precision()?;
         if let QueryResponse::ResultSet(result) = &mut response {
+            // The public materialized result presents string-domain temporal
+            // functions as text. Internal consumers retain the exact payload
+            // through materialize_preserving_precision instead.
+            let text_temporals: Vec<_> = result
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| {
+                    matches!(
+                        column.column_type,
+                        crate::types::ColumnType::VarString | crate::types::ColumnType::Blob
+                    )
+                })
+                .map(|(index, column)| {
+                    (
+                        index,
+                        column.source.decimals.filter(|fsp| *fsp <= 6).unwrap_or(6),
+                    )
+                })
+                .collect();
+            for row in &mut result.rows {
+                for &(index, fsp) in &text_temporals {
+                    if let Some(value) = row.get_mut(index) {
+                        if matches!(value, Value::DateTime(us) | Value::Timestamp(us) if us.rem_euclid(1_000_000) != 0)
+                        {
+                            result.memory.grow(32)?;
+                            *value =
+                                crate::engine::expr::temporal_string_value(value.clone(), fsp)?;
+                        }
+                    }
+                }
+            }
             let decimals: Vec<_> = result
                 .columns
                 .iter()
@@ -2911,6 +3004,9 @@ pub struct SessionContext {
     pub x509_issuer: Option<String>,
     pub user_variables: super::user_variables::UserVariables,
     pub(crate) expression_registry: Option<std::sync::Weak<super::SessionRegistry>>,
+    /// Streaming SELECT workers clone the session but do not inherit the
+    /// dispatch thread's database scope. Never keep an engine alive here.
+    pub(crate) expression_database: std::sync::Weak<Database>,
     /// Execution-local PREPARE binding; never replaces the live sysvar.
     pub(crate) prepared_div_precision_increment: Option<u8>,
     pub(crate) prepared_numeric_parameter_types: Option<Arc<PreparedNumericParameters>>,
@@ -3126,6 +3222,9 @@ pub struct SessionContext {
     pub(crate) dropped_temp_table_not_rollbackable: bool,
     pub(crate) explicit_table_locks: HashMap<String, SessionTableLock>,
     pub(crate) view_security_overrides: Vec<ViewSecurityOverride>,
+    pub(crate) derived_text: Option<Arc<crate::engine::executor::workload_execution::DerivedText>>,
+    pub(crate) extremum_projection:
+        Option<Arc<crate::engine::executor::select::extremum_join::Projection>>,
     pub(crate) cte_result_cache: std::sync::Arc<std::sync::Mutex<SessionCteResultCache>>,
     /// MySQL 8.0 CLIENT_SESSION_TRACK: pending `SESSION_TRACK_SCHEMA`
     /// entry queued by a `USE <db>` / COM_INIT_DB / `DROP DATABASE` that
@@ -3961,6 +4060,7 @@ impl SessionContext {
             x509_issuer: None,
             user_variables: super::user_variables::UserVariables::default(),
             expression_registry: None,
+            expression_database: std::sync::Weak::new(),
             prepared_div_precision_increment: None,
             prepared_numeric_parameter_types: None,
             xml_parameter_binding: 0,
@@ -4036,6 +4136,8 @@ impl SessionContext {
             dropped_temp_table_not_rollbackable: false,
             explicit_table_locks: HashMap::new(),
             view_security_overrides: Vec::new(),
+            derived_text: None,
+            extremum_projection: None,
             cte_result_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 SessionCteResultCache::default(),
             )),
@@ -4297,14 +4399,15 @@ impl SessionContext {
     }
 
     pub fn set_user_variable(&mut self, name: &str, value: Value) -> Result<(), QueryError> {
-        self.set_user_variable_with_precision(name, value, None)
+        self.set_user_variable_with_metadata(name, value, None, None)
     }
 
-    pub(crate) fn set_user_variable_with_precision(
+    pub(crate) fn set_user_variable_with_metadata(
         &mut self,
         name: &str,
         value: Value,
         fsp: Option<u8>,
+        collation: Option<u16>,
     ) -> Result<(), QueryError> {
         let mut buffer = [0u8; 32];
         // MySQL stores DATE/TIME/DATETIME/TIMESTAMP assignments as text.
@@ -4338,8 +4441,19 @@ impl SessionContext {
             }
             other => other,
         };
+        // Store derivation together with the value so snapshots and subsequent
+        // SET NAMES changes cannot re-interpret an existing variable.
+        let collation = match &value {
+            Value::String(_) | Value::SmallString(_) => collation.or_else(|| {
+                crate::charset::resolve_collation(&self.collation_connection)
+                    .ok()
+                    .map(|c| c.id)
+            }),
+            Value::Bytes(_) => Some(crate::charset::BINARY_COLLATION_ID),
+            _ => None,
+        };
         self.user_variables
-            .insert(normalize_user_variable_name(name), value)?;
+            .insert(normalize_user_variable_name(name), value, collation)?;
         self.mark_pfs_variables_dirty();
         Ok(())
     }

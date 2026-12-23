@@ -40,6 +40,7 @@ use crate::parser::{BinaryOp, Expr, JoinType, Select, SelectItem, SetOp, SubQuer
 use crate::storage::Database;
 
 mod inputs;
+pub(crate) use inputs::page::bound_left_join_driver;
 
 /// Apply derived-table predicate pushdown to `select` in place. Returns
 /// the number of conjuncts that were successfully pushed.
@@ -1260,6 +1261,8 @@ mod tests {
             json_table: None,
             derived: None,
             no_merge: false,
+            inlined_cte: false,
+            merged_output: None,
             straight_join: false,
             for_update: false,
             lock_clause: None,

@@ -514,3 +514,729 @@ fn wide_scan_mixed_predicate_skips_false_prefix_before_scalar_evaluation() {
         assert_eq!(warnings[0][1].to_display_string(), "1365");
     }
 }
+
+const PAGE: &str = "SELECT page.label, d.title FROM
+    (SELECT x.* FROM (SELECT * FROM measurements) x,
+      (SELECT k, MAX(rev) AS latest FROM measurements GROUP BY k) g
+      WHERE x.k=g.k AND x.rev=g.latest) page
+    LEFT JOIN (SELECT k, MAX(rev) AS high FROM measurements GROUP BY k) unused ON page.k=unused.k
+    LEFT JOIN lookup_u u ON u.k=page.k AND page.rev=u.rev
+    LEFT JOIN labels d ON page.k=d.k
+    WHERE page.flag IS NULL AND page.k >= 1 LIMIT 0, 2";
+
+#[test]
+fn limited_left_join_prunes_only_proven_keys_and_bounds_derived_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE measurements(k INT,rev INT,label VARCHAR(16),flag INT, payload TEXT, UNIQUE(k,rev))",
+        "INSERT INTO measurements VALUES (1,1,'old',NULL,'x'),(1,2,'excluded',1,'x'),(2,1,'a',NULL,'x'),(3,1,'b',NULL,'x'),(4,1,'c',NULL,'x'),(NULL,1,'nullkey',NULL,'x'),(5,NULL,'nullrev',NULL,'x')",
+        "CREATE TABLE lookup_u(k INT,rev INT,UNIQUE(k,rev))",
+        "INSERT INTO lookup_u VALUES (2,1),(2,2),(NULL,1),(NULL,1)",
+        "CREATE TABLE labels(k INT,title VARCHAR(12))",
+        "INSERT INTO labels VALUES (2,'A'),(2,'B'),(3,'C')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let run = |q: &str| rows_of(engine.execute(q).unwrap().materialize().unwrap());
+    let plan = |q: &str| run(&format!("EXPLAIN ANALYZE {q}"))[0][0].to_display_string();
+    let rows = run(PAGE);
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| matches!(r[0].to_display_string().as_str(), "a" | "b" | "c")));
+    let p = plan(PAGE);
+    assert!(p.matches("Limit 2").count() >= 2, "{p}");
+    assert!(!p.contains("<unused>") && !p.contains("on u "), "{p}");
+    let partial = PAGE.replace(" AND page.rev=u.rev", "");
+    assert!(plan(&partial).contains("on u "), "partial unique key");
+    let referenced = PAGE.replace("d.title", "unused.high, u.rev, d.title");
+    assert!(plan(&referenced).contains("<unused>"));
+    let filtered = PAGE.replace("page.k >= 1", "d.title='C'");
+    assert_eq!(run(&filtered).len(), 1);
+    assert_eq!(run(&filtered)[0][0].to_display_string(), "b");
+    assert_eq!(plan(&filtered).matches("Limit 2").count(), 1);
+    let ordered = PAGE.replace("LIMIT 0, 2", "ORDER BY page.k DESC LIMIT 0, 2");
+    let rows = run(&ordered);
+    assert_eq!(rows[0][0].to_display_string(), "c");
+    assert!(matches!(rows[0][1], Value::Null));
+
+    // Cover the whole result so neither scan order nor hash build side matters.
+    // The excluded latest revision must never resurrect the older row.
+    let full = PAGE.replace("LIMIT 0, 2", "LIMIT 10");
+    let mut actual = run(&full);
+    actual.sort_by_key(|r| (r[0].to_display_string(), r[1].to_display_string()));
+    assert_eq!(
+        actual,
+        vec![
+            vec![Value::String("a".into()), Value::String("A".into())],
+            vec![Value::String("a".into()), Value::String("B".into())],
+            vec![Value::String("b".into()), Value::String("C".into())],
+            vec![Value::String("c".into()), Value::Null],
+        ]
+    );
+    assert_eq!(run(&partial.replace("LIMIT 0, 2", "LIMIT 10")).len(), 6);
+    let dependent = full.replace("ON page.k=d.k", "ON u.k=d.k");
+    assert!(plan(&dependent).contains("on u "));
+    assert_eq!(
+        run(&dependent)
+            .iter()
+            .filter(|r| r[1] == Value::Null)
+            .count(),
+        2
+    );
+    let partial_group = full.replace(
+        "measurements GROUP BY k) unused",
+        "measurements GROUP BY k,rev) unused",
+    );
+    assert!(plan(&partial_group).contains("<unused>"));
+    // The label column can go away, but its non-unique join must still
+    // contribute two copies of 'a'.
+    assert_eq!(run(&full.replace(", d.title", "")).len(), 4);
+    let skip = PAGE.replace("LIMIT 0, 2", "LIMIT 2, 2");
+    assert_eq!(run(&skip).len(), 2);
+    assert!(plan(&skip).contains("Limit 4"));
+    for q in [
+        PAGE.replace("SELECT page.label", "SELECT DISTINCT page.label"),
+        PAGE.replace("SELECT page.label", "SELECT SQL_CALC_FOUND_ROWS page.label"),
+        PAGE.replace("page.label, d.title", "ROW_NUMBER() OVER (ORDER BY page.k)"),
+        PAGE.replace("page.label, d.title", "COUNT(*)"),
+        PAGE.replace("page.label, d.title", "*"),
+        PAGE.replace("page.label", "RAND()"),
+        PAGE.replace("page.k >= 1", "1 / page.k > 0"),
+        PAGE.replace("x.rev=g.latest)", "x.rev=g.latest LIMIT 5)"),
+    ] {
+        let plan = plan(&q);
+        assert!(plan.contains("<unused>"), "{q} {plan}");
+    }
+
+    let mut session = SessionContext::default();
+    let parameterized = PAGE.replace("LIMIT 0, 2", "LIMIT ?, ?");
+    engine
+        .execute_with_session(
+            &mut session,
+            &format!("PREPARE page_stmt FROM '{parameterized}'"),
+        )
+        .unwrap();
+    for (offset, count, expected) in [(0, 1, 1), (1, 3, 3), (2, 3, 2), (4, 2, 0), (0, 4, 4)] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @o={offset}, @n={count}"))
+            .unwrap();
+        let response = engine
+            .execute_with_session(&mut session, "EXECUTE page_stmt USING @o,@n")
+            .unwrap();
+        assert_eq!(rows_of(response.materialize().unwrap()).len(), expected);
+    }
+}
+
+#[test]
+fn limited_left_join_respects_null_safe_equality_and_typed_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE events(k VARCHAR(8), rev INT, flag CHAR(1), ts DATETIME)",
+        "INSERT INTO events VALUES ('x',1,NULL,'2024-03-01'), ('X',2,NULL,'2024-02-01'), ('y',1,NULL,'2024-04-01'), ('z',2,'1','2024-04-02')",
+        "CREATE TABLE tags(k CHAR(1) UNIQUE, title VARCHAR(10))",
+        "INSERT INTO tags VALUES (NULL,'first'),(NULL,'second')",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let run = |q: &str| rows_of(engine.execute(q).unwrap().materialize().unwrap());
+    let plan = |q: &str| run(&format!("EXPLAIN ANALYZE {q}"))[0][0].to_display_string();
+    let q = "SELECT e.k, DATE_FORMAT(e.ts,'%Y'), CONCAT_WS(' ',e.k,e.flag)
+        FROM (SELECT a.* FROM (SELECT * FROM events WHERE 1=1) a,
+                (SELECT MAX(b.rev) AS rev,b.k FROM events b GROUP BY b.k) g
+              WHERE a.k=g.k AND a.rev=g.rev) e
+        LEFT JOIN (SELECT k,MIN(rev) AS low FROM events GROUP BY k) redundant ON e.k=redundant.k
+        LEFT JOIN tags t ON t.k <=> e.flag
+        WHERE 1=1 AND ISNULL(e.flag) AND e.ts >= STR_TO_DATE('2024-03-01 00:00:00','%Y-%m-%d %H:%i:%s') LIMIT 0,8";
+    let p = plan(q);
+    assert!(
+        p.matches("Limit 8").count() >= 2 && !p.contains("<redundant>"),
+        "{p}"
+    );
+    let rows = run(q);
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r[0].to_display_string() == "y" && r[1].to_display_string() == "2024"));
+    assert_eq!(run(&q.replace("<=>", "=")).len(), 1);
+}
+
+#[test]
+fn shared_derived_alias_binds_columns_before_join_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut s, sql);
+    for q in [
+        "CREATE TABLE items (id INT, score INT)",
+        "CREATE TABLE weights (k INT, factor INT)",
+        "INSERT INTO items VALUES (1,40),(2,30),(3,20)",
+        "INSERT INTO weights VALUES (1,5),(2,6),(2,7)",
+    ] {
+        run(q).unwrap();
+    }
+    let q = "SELECT x.id,x.factor FROM items x LEFT JOIN
+        (SELECT * FROM weights) x ON x.id=x.k
+        WHERE x.score>=20 ORDER BY x.score DESC,x.factor LIMIT 10";
+    let expected = vec![
+        vec![Value::Int(1), Value::Int(5)],
+        vec![Value::Int(2), Value::Int(6)],
+        vec![Value::Int(2), Value::Int(7)],
+        vec![Value::Int(3), Value::Null],
+    ];
+    assert_eq!(rows_of(run(q).unwrap()), expected);
+    run(&format!("EXPLAIN ANALYZE {q}")).unwrap();
+    run(&format!("PREPARE p FROM '{}'", q.replace(">=20", ">=?"))).unwrap();
+    run("SET @v=20").unwrap();
+    assert_eq!(rows_of(run("EXECUTE p USING @v").unwrap()), expected);
+    run("SET @v=40").unwrap();
+    assert_eq!(rows_of(run("EXECUTE p USING @v").unwrap()), expected[..1]);
+    let reverse = "SELECT x.id,x.factor FROM (SELECT k,factor FROM weights) x
+        JOIN items x ON x.k=x.id ORDER BY x.id,x.factor";
+    assert_eq!(rows_of(run(reverse).unwrap()), expected[..3]);
+    for (sql, code) in [
+        (
+            "SELECT x.id FROM items x, (SELECT k AS id FROM weights) x",
+            1052,
+        ),
+        (
+            "SELECT id FROM items x, (SELECT k AS id FROM weights) x",
+            1052,
+        ),
+        (
+            "SELECT 1 FROM items x, (SELECT k AS id FROM weights) x WHERE x.id=1",
+            1052,
+        ),
+        (
+            "SELECT 1 FROM items x JOIN (SELECT k AS id FROM weights) x ON x.id=1",
+            1052,
+        ),
+        (
+            "SELECT x.no_such FROM items x, (SELECT k FROM weights) x",
+            1054,
+        ),
+        ("SELECT 1 FROM items x, weights x", 1066),
+        ("SELECT 1 FROM (SELECT 1 a) x, (SELECT 2 b) x", 1066),
+    ] {
+        assert_eq!(run(sql).unwrap_err().code(), code, "{sql}");
+    }
+}
+
+#[test]
+fn shared_derived_alias_preserves_source_order_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut s = SessionContext::default();
+    let mut run = |sql: &str| support::execute_materialized(&engine, &mut s, sql);
+    for sql in [
+        "CREATE TABLE left_keys (k INT)",
+        "CREATE TABLE local_keys (k INT)",
+        "INSERT INTO local_keys VALUES (1),(2)",
+        "CREATE TABLE right_keys (v INT)",
+        "INSERT INTO left_keys VALUES (1),(2)",
+        "INSERT INTO right_keys VALUES (1),(2)",
+    ] {
+        run(sql).unwrap();
+    }
+
+    for sql in [
+        "SELECT x.* FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v ORDER BY x.k",
+        "SELECT * FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT * FROM right_keys) x(v) ON x.k=x.v ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT 1 v UNION ALL SELECT 2) x ON x.k=x.v ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v GROUP BY x.k,x.v HAVING x.v>0 ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v WHERE EXISTS(SELECT 1 FROM local_keys x WHERE x.k=x.v) ORDER BY x.k",
+        "WITH d AS (SELECT v FROM right_keys) SELECT x.k,x.v FROM left_keys x JOIN d x ON x.k=x.v ORDER BY x.k",
+    ] {
+        let result=run(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(rows_of(result),vec![vec![Value::Int(1),Value::Int(1)],vec![Value::Int(2),Value::Int(2)]],"{sql}");
+    }
+
+    // A later table with a second k cannot make the earlier ON ambiguous.
+    let q = "SELECT x.v FROM left_keys x JOIN right_keys y ON x.k=y.v
+        JOIN (SELECT 3 k, 9 v) x ON y.v=2";
+    assert_eq!(rows_of(run(q).unwrap()), vec![vec![Value::Int(9)]]);
+    // Joining on a key does not collapse qualified stars on a LEFT JOIN.
+    let q = "SELECT x.* FROM left_keys x LEFT JOIN (SELECT 1 k,9 v) x USING(k) ORDER BY 1";
+    assert_eq!(
+        rows_of(run(q).unwrap()),
+        vec![
+            vec![Value::Int(1), Value::Int(1), Value::Int(9)],
+            vec![Value::Int(2), Value::Null, Value::Null]
+        ]
+    );
+    let q = "SELECT x.k,x.v,__wb_derived_1.v FROM left_keys x
+        JOIN (SELECT 7 v) x ON x.k=2 JOIN right_keys __wb_derived_1 ON __wb_derived_1.v=1";
+    assert_eq!(
+        rows_of(run(q).unwrap()),
+        vec![vec![Value::Int(2), Value::Int(7), Value::Int(1)]]
+    );
+    for (sql, code) in [
+        (
+            "SELECT x.k FROM left_keys x, (SELECT 1 v) x WHERE __wb_derived_1.v=1",
+            1054,
+        ),
+        (
+            "WITH d AS (SELECT 1 k) SELECT 1 FROM d x,(SELECT 2 v) x",
+            1066,
+        ),
+        (
+            "SELECT x.k FROM left_keys x, (SELECT 1 v) x, right_keys x",
+            1066,
+        ),
+        (
+            "SELECT x.k FROM left_keys x, (SELECT 1 v) x, (SELECT 2 a) x",
+            1066,
+        ),
+    ] {
+        assert_eq!(run(sql).unwrap_err().code(), code, "{sql}");
+    }
+}
+
+#[test]
+fn shared_derived_alias_nested_groups_and_result_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        support::execute_materialized(&engine, &mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    for q in [
+        "CREATE TABLE left_keys (k INT)",
+        "CREATE TABLE right_keys (v INT)",
+        "INSERT INTO left_keys VALUES (1),(2)",
+        "INSERT INTO right_keys VALUES (1),(2)",
+    ] {
+        run(q);
+    }
+    for q in [
+        "SELECT x.k,x.v FROM left_keys x LEFT JOIN ((SELECT 42 v) x JOIN right_keys y ON y.v=1) ON x.v>10 ORDER BY x.k",
+        "SELECT x.k,x.v FROM left_keys x LEFT JOIN (SELECT 42 v) x ON x.k>=1 ORDER BY x.k",
+        "SELECT x.k,(SELECT x.v) AS vv FROM left_keys x JOIN (SELECT 42 v) x ON x.k>=1 ORDER BY x.k",
+    ] {
+        let QueryResponse::ResultSet(result)=run(q) else {panic!("{q}")};
+        assert_eq!(result.rows,vec![vec![Value::Int(1),Value::Int(42)],vec![Value::Int(2),Value::Int(42)]],"{q}");
+        assert!(result.columns.iter().all(|c| c.source.table=="x"),"{q}: {:?}",result.columns);
+    }
+    let q="SELECT x.k,x.v,ROW_NUMBER() OVER (ORDER BY x.v) AS n FROM left_keys x JOIN (SELECT v FROM right_keys) x ON x.k=x.v ORDER BY x.k";
+    let QueryResponse::ResultSet(result) = run(q) else {
+        panic!("{q}")
+    };
+    assert_eq!(result.columns[1].source.table, "x");
+    assert_eq!(result.rows.len(), 2);
+    assert_eq!(result.rows[1][2].to_display_string(), "2");
+    let q = "SELECT x.k,k,x.* FROM left_keys x LEFT JOIN (SELECT 1 k,42 v) x USING(k) ORDER BY 2";
+    assert_eq!(
+        rows_of(run(q)),
+        vec![
+            vec![
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(42)
+            ],
+            vec![
+                Value::Null,
+                Value::Int(2),
+                Value::Int(2),
+                Value::Null,
+                Value::Null
+            ]
+        ]
+    );
+}
+
+#[test]
+fn shared_derived_alias_right_join_star_and_nested_cte() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        support::execute_materialized(&engine, &mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    run("CREATE TABLE samples(k INT)");
+    run("INSERT INTO samples VALUES (1),(2)");
+
+    let q = "SELECT x.k,k,x.* FROM samples x RIGHT JOIN (SELECT 3 k,2 v) x USING(k)";
+    let QueryResponse::ResultSet(result) = run(q) else {
+        panic!("{q}")
+    };
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            Value::Null,
+            Value::Int(3),
+            Value::Int(3),
+            Value::Int(2),
+            Value::Null
+        ]]
+    );
+    assert!(
+        result.columns.iter().all(|c| c.source.table == "x"),
+        "{:?}",
+        result.columns
+    );
+    // Bare and qualified wildcards have different ordering on RIGHT JOIN.
+    for (wildcard, expected) in [
+        ("*", vec![Value::Null, Value::Int(3)]),
+        ("x.*", vec![Value::Int(3), Value::Null]),
+    ] {
+        let q = format!("SELECT {wildcard} FROM samples x RIGHT JOIN (SELECT 3 v) x ON x.k=x.v");
+        assert_eq!(rows_of(run(&q)), vec![expected]);
+    }
+
+    let q = "SELECT x.k,x.v FROM samples x JOIN (SELECT 42 v) x ON x.k=1
+             WHERE EXISTS(WITH matching AS (SELECT 1 k)
+                 SELECT 1 FROM matching WHERE matching.k=x.v-41)";
+    assert_eq!(rows_of(run(q)), vec![vec![Value::Int(1), Value::Int(42)]]);
+    assert!(rows_of(run(&q.replace("x.v-41", "x.v-40"))).is_empty());
+}
+
+#[test]
+fn derived_join_string_prefix_access_and_explain() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE revisions(id INT PRIMARY KEY, item VARCHAR(16), kind VARCHAR(8), rev INT, KEY by_item(item,kind,rev))").unwrap();
+    let values = (0..2000)
+        .map(|id| format!("({id},'P{}','A',{})", id / 5, id % 5))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!(
+            "INSERT INTO revisions VALUES {values},(2000,'P7','A',NULL),(2001,'P7','B',3)"
+        ))
+        .unwrap();
+    engine.execute("ANALYZE TABLE revisions").unwrap();
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    engine.execute_with_session(&mut session, "PREPARE revisions_ps FROM 'SELECT r.id FROM revisions r JOIN (SELECT MAX(rev) last_rev FROM revisions WHERE item=? AND kind=?) d ON r.rev=d.last_rev WHERE r.item=? AND r.kind=?'").unwrap();
+    for (item, expected) in [
+        ("'P7'", Some(39)),
+        ("'P50'", Some(254)),
+        ("NULL", None),
+        ("'P7'", Some(39)),
+    ] {
+        engine
+            .execute_with_session(&mut session, &format!("SET @item={item},@kind='A'"))
+            .unwrap();
+        status.reset();
+        let rows = rows_of(
+            support::execute_materialized(
+                &engine,
+                &mut session,
+                "EXECUTE revisions_ps USING @item,@kind,@item,@kind",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|id| vec![Value::Int(id)])
+                .collect::<Vec<_>>()
+        );
+        let reads = status.snapshot().value(SessionCounter::HandlerReadRndNext);
+        assert!(reads <= 8, "{reads} sequential reads for prepared {item}");
+    }
+    for hint in ["", "FORCE INDEX(by_item)"] {
+        for (item, expected) in [("P7", Some(38)), ("P50", Some(253)), ("missing", None)] {
+            let sql = format!("SELECT r.id FROM revisions r {hint}, (SELECT MAX(m.rev) last_rev FROM revisions m WHERE m.item='{item}' AND m.kind='A' AND m.rev<=3) d WHERE r.item='{item}' AND r.rev=d.last_rev AND r.kind='A'");
+            status.reset();
+            let rows = rows_of(support::execute_materialized(&engine, &mut session, &sql).unwrap());
+            assert_eq!(
+                rows,
+                expected
+                    .into_iter()
+                    .map(|id| vec![Value::Int(id)])
+                    .collect::<Vec<_>>()
+            );
+            let reads = status.snapshot().value(SessionCounter::HandlerReadRndNext);
+            assert!(reads <= 8, "{reads} sequential reads: {sql}");
+        }
+        for join in [
+            "JOIN (SELECT 1 z) d ON 1=1",
+            "JOIN (SELECT MAX(rev) z FROM revisions WHERE item='P7' AND kind='A') d ON r.rev=d.z",
+        ] {
+            let sql = format!(
+                "SELECT r.id FROM revisions r {hint} {join} WHERE r.item='P7' AND r.kind='A'"
+            );
+            let plan = rows_of(engine.execute(&format!("EXPLAIN {sql}")).unwrap());
+            assert!(
+                plan.iter().any(|row| row[2] == Value::String("r".into())
+                    && row[6] == Value::String("by_item".into())
+                    && row[4] == Value::String("ref".into())),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+    // Join reordering must not reintroduce an index excluded by the user.
+    for (hint, allowed) in [
+        ("IGNORE INDEX(by_item)", false),
+        ("IGNORE INDEX FOR JOIN(by_item)", false),
+        ("USE INDEX(PRIMARY)", false),
+        ("IGNORE INDEX FOR ORDER BY(by_item)", true),
+    ] {
+        let sql = format!("SELECT r.id FROM revisions r {hint} JOIN (SELECT MAX(rev) z FROM revisions WHERE item='P7' AND kind='A') d ON r.rev=d.z WHERE r.item='P7' AND r.kind='A'");
+        let plan = rows_of(engine.execute(&format!("EXPLAIN {sql}")).unwrap());
+        let access = plan
+            .iter()
+            .find(|row| row[2] == Value::String("r".into()))
+            .unwrap();
+        assert_eq!(
+            access[6] == Value::String("by_item".into()),
+            allowed,
+            "{sql}: {plan:?}"
+        );
+        assert_eq!(
+            rows_of(support::execute_materialized(&engine, &mut session, &sql).unwrap()),
+            vec![vec![Value::Int(39)]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn statement_clock_date_filter_limits_join_probes_and_rebinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        support::execute_materialized(&engine, &mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    for sql in [
+        "SET time_zone='+00:00'",
+        "SET timestamp=1706832000",
+        "CREATE TABLE roots (id INT PRIMARY KEY, tag INT)",
+        "CREATE TABLE visits (id INT UNIQUE, stamp DATETIME, flag INT, x INT)",
+        "CREATE TABLE descr (k INT, v INT)",
+        "INSERT INTO roots VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6)",
+        "INSERT INTO visits VALUES (1,'2024-01-31 23:59:59',NULL,1),(2,'2024-02-01 00:00:00',NULL,1),(3,'2024-02-03 00:00:00',NULL,1),(4,NULL,NULL,1),(5,'2024-02-02 08:00:00',1,1)",
+        "INSERT INTO descr VALUES(2,9),(2,8),(3,7),(4,6)",
+    ] {run(sql);}
+    let q = "SELECT a.id,d.v FROM roots a LEFT JOIN visits b ON a.id=b.id
+        LEFT JOIN (SELECT k,v FROM descr WHERE v>=7) d ON b.id=d.k
+        WHERE b.x>0 AND ISNULL(b.flag) AND DATEDIFF(NOW(),b.stamp)<=1 ORDER BY a.id,d.v LIMIT 10";
+    let pair = |a, b| vec![Value::Int(a), Value::Int(b)];
+    let initial = vec![pair(2, 8), pair(2, 9), pair(3, 7)];
+    assert_eq!(rows_of(run(q)), initial);
+    let plan = rows_of(run(&format!("EXPLAIN ANALYZE {q}")))[0][0].to_display_string();
+    // There are four eligible input rows before the date test. Only two
+    // should reach the final join, one of which matches two dimension rows.
+    let first_join = plan
+        .lines()
+        .find(|line| line.contains("-> Index nested loop join "))
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(first_join.contains(" rows=2 loops=1"), "{plan}");
+    for filter in [
+        "1>=DATEDIFF(CURRENT_TIMESTAMP(3),b.stamp)",
+        "DATEDIFF(b.stamp,CURDATE())>=-1",
+    ] {
+        assert_eq!(
+            rows_of(run(&q.replace("DATEDIFF(NOW(),b.stamp)<=1", filter))),
+            initial
+        );
+    }
+    run(&format!("PREPARE p FROM '{}'", q.replace("<=1", "<=?")));
+    run("SET @days=1");
+    assert_eq!(rows_of(run("EXECUTE p USING @days")), initial);
+    run("SET timestamp=1706918400");
+    assert_eq!(rows_of(run(q)), vec![pair(3, 7)]);
+    assert_eq!(rows_of(run("EXECUTE p USING @days")), vec![pair(3, 7)]);
+    run("SET @days=2");
+    assert_eq!(rows_of(run("EXECUTE p USING @days")), initial);
+    // Same cardinality and descriptor, different producer values.
+    run("UPDATE descr SET v=11 WHERE v=7");
+    assert_eq!(rows_of(run(q)), vec![pair(3, 11)]);
+    run("SET time_zone='-01:00'");
+    assert_eq!(rows_of(run(q)), vec![pair(2, 8), pair(2, 9), pair(3, 11)]);
+    run("INSERT INTO descr VALUES (3,12)");
+    assert_eq!(
+        rows_of(run(q)),
+        vec![pair(2, 8), pair(2, 9), pair(3, 11), pair(3, 12)]
+    );
+}
+
+#[test]
+fn statement_clock_date_filter_preserves_diagnostics_and_outer_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        engine
+            .execute_with_session(&mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    };
+    for sql in [
+        "SET time_zone='+00:00'", "SET timestamp=1706832000", "SET sql_mode='ALLOW_INVALID_DATES'",
+        "CREATE TABLE samples(id INT, d DATETIME)", "CREATE TABLE matches(id INT)",
+        "INSERT INTO samples VALUES(1,'2024-02-01'),(2,'0000-00-00'),(3,'2023-02-31'),(4,NULL),(5,'2023-00-01')",
+        "INSERT INTO matches VALUES(1),(2),(2),(3),(3),(3),(4)"
+    ] {run(sql);}
+    let q =
+        "SELECT s.id FROM samples s LEFT JOIN matches m ON s.id=m.id WHERE DATEDIFF(NOW(),s.d)<=1 ORDER BY s.id";
+    assert_eq!(rows_of(run(q)), vec![vec![Value::Int(1)]]);
+    let warnings = rows_of(run("SHOW WARNINGS"));
+    assert_eq!(warnings.len(), 6, "{warnings:?}");
+    assert!(warnings
+        .iter()
+        .all(|row| row[1].to_display_string() == "1292"));
+    let reversed="SELECT m.id FROM matches m LEFT JOIN samples s ON s.id=m.id WHERE DATEDIFF(NOW(),s.d)<=1 OR s.d IS NULL ORDER BY m.id";
+    assert_eq!(
+        rows_of(run(reversed)),
+        vec![vec![Value::Int(1)], vec![Value::Int(4)]]
+    );
+    for f in [
+        "DATEDIFF(SYSDATE(),s.d)<=1",
+        "DATEDIFF(NOW(),s.d)<=RAND()",
+        "DATEDIFF(NOW(),s.d) <=> NULL",
+    ] {
+        let query = q.replace("DATEDIFF(NOW(),s.d)<=1", f);
+        let plan = rows_of(run(&format!("EXPLAIN ANALYZE {query}")))[0][0].to_display_string();
+        assert!(!plan.contains("__WB_CALENDAR_EXCEPTION"), "{plan}");
+    }
+}
+
+#[test]
+fn extremum_join_ties_nulls_and_rebinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE scores (id INT PRIMARY KEY, team VARCHAR(20), points INT, seq INT, KEY k(team,seq))").unwrap();
+    e.execute("INSERT INTO scores VALUES (1,'A',3,8),(2,'A',4,1),(3,'A',4,2),(4,'A',4,2),(5,'B',5,NULL),(6,'B',1,4),(7,'C',NULL,8)").unwrap();
+    let select = |sql: &str| {
+        let mut rows = rows_of(e.execute(sql).unwrap());
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int(i) => i,
+            _ => panic!(),
+        });
+        rows
+    };
+    let domain = " FROM scores r, (SELECT MAX(m.points) AS z FROM scores m WHERE m.team='A') d WHERE r.team='A' AND r.points=d.z";
+    let tied = format!("SELECT id{domain}");
+    let last = format!("{tied} AND r.seq=(SELECT MAX(r.seq){domain})");
+    let ids = |x: &[i64]| x.iter().map(|i| vec![Value::Int(*i)]).collect::<Vec<_>>();
+    let before = e.db_for_tests().storage_status().select_operator_compiles;
+    assert_eq!(select(&tied), ids(&[2, 3, 4]));
+    assert_eq!(select(&last), ids(&[3, 4]));
+    assert_eq!(select(&last.replace("'A'", "'B'")), ids(&[]));
+    assert_eq!(select(&tied.replace("'A'", "'C'")), ids(&[]));
+    assert_eq!(select(&last.replace("'A'", "'D'")), ids(&[]));
+    assert_eq!(select(&tied.replace("MAX", "MIN")), ids(&[1]));
+    assert_eq!(
+        before,
+        e.db_for_tests().storage_status().select_operator_compiles
+    );
+    assert!(explain_analyze_tree(&e, &last).contains("Bounded index extremum join"));
+    let explain = rows_of(e.execute(&format!("EXPLAIN {last}")).unwrap());
+    assert!(explain
+        .iter()
+        .any(|r| r[1] == Value::String("SUBQUERY".into())));
+    e.execute("UPDATE scores SET points=9 WHERE id=1").unwrap();
+    assert_eq!(select(&last), ids(&[1]));
+    // Different domains cannot share a winner, even for the same table.
+    assert_eq!(select(&tied.replacen("'A'", "'B'", 1)), ids(&[]));
+    assert_eq!(select(&format!("{tied} AND r.id=3")), ids(&[]));
+}
+
+#[test]
+fn extremum_join_grouped_with_optional_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE entries (id INT PRIMARY KEY, series INT, rev INT, category VARCHAR(10), KEY k(series,rev,category))").unwrap();
+    e.execute(
+        "CREATE TABLE notes (series INT, rev INT, note INT NOT NULL, UNIQUE KEY k(series,rev))",
+    )
+    .unwrap();
+    e.execute("INSERT INTO entries VALUES (1,7,1,'a'),(2,7,2,'a'),(3,7,3,'a'),(4,7,1,'b'),(5,7,1,NULL),(6,7,NULL,'x'),(7,8,2,'a')").unwrap();
+    e.execute("INSERT INTO notes VALUES (7,2,42)").unwrap();
+    let sql="SELECT n.note, e.* FROM entries e LEFT JOIN notes n ON e.rev=n.rev AND e.series=n.series
+      INNER JOIN (SELECT MAX(rev) AS top_rev, category, series FROM entries WHERE series=7 AND rev<=2 GROUP BY category) p
+      ON e.series=p.series AND e.rev=p.top_rev AND e.category=p.category";
+    let before = e.db_for_tests().storage_status().select_operator_compiles;
+    let mut rows = rows_of(e.execute(sql).unwrap());
+    assert_eq!(
+        before,
+        e.db_for_tests().storage_status().select_operator_compiles
+    );
+    rows.sort_by_key(|r| r[1] == Value::Int(4));
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Int(42),
+                Value::Int(2),
+                Value::Int(7),
+                Value::Int(2),
+                Value::String("a".into())
+            ],
+            vec![
+                Value::Null,
+                Value::Int(4),
+                Value::Int(7),
+                Value::Int(1),
+                Value::String("b".into())
+            ],
+        ]
+    );
+    assert!(e.execute(&sql.replace("e.*", "e.unknown_column")).is_err());
+}
+
+#[test]
+fn extremum_join_unique_endpoint_and_skew_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE events (id INT PRIMARY KEY, k INT, seq INT, UNIQUE KEY uq(k,seq))")
+        .unwrap();
+    e.execute("INSERT INTO events VALUES (1,2,NULL),(2,2,8),(3,2,-5),(4,3,100),(5,1,0)")
+        .unwrap();
+    let q="SELECT id FROM events r JOIN (SELECT MAX(seq) AS peak FROM events WHERE k=2) d ON r.seq=d.peak WHERE r.k=2";
+    assert_eq!(rows_of(e.execute(q).unwrap()), vec![vec![Value::Int(2)]]);
+    assert_eq!(
+        rows_of(e.execute(&q.replace("MAX", "MIN")).unwrap()),
+        vec![vec![Value::Int(3)]]
+    );
+    assert!(explain_analyze_tree(&e, q).contains("Bounded index extremum join"));
+    e.execute("INSERT INTO events SELECT n+10, 2, n+100 FROM generate_series(1,300) g(n)")
+        .unwrap();
+    assert_eq!(rows_of(e.execute(q).unwrap()), vec![vec![Value::Int(310)]]);
+    let skew = q.replace("MAX(seq)", "MAX(id)").replace("r.seq", "r.id");
+    assert!(!explain_analyze_tree(&e, &skew).contains("Bounded index extremum join"));
+    assert_eq!(
+        rows_of(e.execute(&skew).unwrap()),
+        vec![vec![Value::Int(310)]]
+    );
+}
+
+#[test]
+fn extremum_join_endpoint_hint_follows_snapshot_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let mut ctx = SessionContext::default();
+    e.execute("CREATE TABLE ranks (id INT PRIMARY KEY, k INT, rev INT, UNIQUE KEY uq(k, rev))")
+        .unwrap();
+    e.execute("INSERT INTO ranks VALUES (1,2,1),(2,2,3),(3,4,1)")
+        .unwrap();
+    let sql="SELECT r.id FROM ranks r, (SELECT MAX(rev) AS mx FROM ranks WHERE k=2) d WHERE r.k=2 AND r.rev=d.mx";
+    let mut check = |sql: &str, id| {
+        let rows = rows_of(e.execute_with_session(&mut ctx, sql).unwrap());
+        assert_eq!(rows, vec![vec![Value::Int(id)]]);
+    };
+    check(sql, 2);
+    check(sql, 2);
+    check(&sql.replace("MAX", "MIN"), 1);
+    check(&sql.replace("k=2", "k=4"), 3);
+    check(sql, 2);
+    e.execute("INSERT INTO ranks VALUES (4,2,7)").unwrap();
+    check(sql, 4);
+    e.execute("DELETE FROM ranks WHERE id=4").unwrap();
+    check(sql, 2);
+}

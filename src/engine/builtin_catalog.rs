@@ -315,6 +315,12 @@ scalar_catalog! {
         MakeSet => (true, |_arity| true) {
             [("MAKE_SET", "make_set")] => (RegexOrComplex, VarString, None, false);
         }
+        EnumTruth => (true, |_arity| true) {
+            [("__ENUM_TRUTH", "__enum_truth")] => (Unknown, LongLong, None, false);
+        }
+        SetTruth => (true, |_arity| true) {
+            [("__SET_TRUTH", "__set_truth")] => (Unknown, LongLong, None, false);
+        }
         IsTrue => (true, |_arity| true) {
             [("__IS_TRUE", "__is_true")] => (Unknown, LongLong, None, false);
         }
@@ -532,6 +538,9 @@ scalar_catalog! {
         }
         DistinctCollationKey => (true, |arity| arity != 1) {
             [("__DISTINCT_COLLATION_KEY", "__distinct_collation_key")] => (Unknown, Blob, None, false);
+        }
+        JsonComparisonKey => (false, |_arity| true) {
+            [("__JSON_COMPARISON_KEY", "__json_comparison_key")] => (Unknown, Json, None, false);
         }
         TemporalComparisonKey => (false, |_arity| true) {
             [("__TEMPORAL_COMPARISON_KEY", "__temporal_comparison_key")] => (Unknown, DateTime, None, false);
