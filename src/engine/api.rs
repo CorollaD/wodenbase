@@ -3400,6 +3400,8 @@ pub struct SessionSysVarState {
     pub(crate) default_collation_for_utf8mb4: &'static str,
     /// `div_precision_increment` — extra decimal scale for `/`.
     pub div_precision_increment: u64,
+    /// Avoid inverse aggregation of approximate window values by default.
+    pub windowing_use_high_precision: bool,
     /// `transaction_alloc_block_size` — advisory.
     pub transaction_alloc_block_size: u64,
     /// `transaction_prealloc_size` — advisory.
@@ -3554,6 +3556,7 @@ impl Default for SessionSysVarState {
             character_set_server: server_charset.to_string(),
             default_collation_for_utf8mb4: crate::charset::DEFAULT_COLLATION,
             div_precision_increment: 4,
+            windowing_use_high_precision: true,
             transaction_alloc_block_size: 8192,
             transaction_prealloc_size: 4096,
             completion_type: 0,

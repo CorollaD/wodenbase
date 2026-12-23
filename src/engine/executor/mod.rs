@@ -6056,6 +6056,14 @@ impl StorageQueryEngine {
         let Statement::Select(select) = parsed else {
             return None;
         };
+        // SET_VAR needs the ordinary dispatcher's scoped session override.
+        if select
+            .query_hints
+            .iter()
+            .any(|h| matches!(h, crate::parser::QueryHint::SetVar { .. }))
+        {
+            return None;
+        }
         if let Err(error) = dispatch::ensure_xa_statement_allowed(session, parsed) {
             return Some(Err(error));
         }
