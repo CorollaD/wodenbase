@@ -1,14 +1,21 @@
 # wodenbase Documentation
 
-Public product, SQL, deployment, and operations documentation. Start with the
-[project README](../README.md) for downloads and a first query.
-The current release is [wodenbase 1.1.4](release-notes-1.1.4.md), published
-on December 22, 2026, with PGO packages for macOS Apple Silicon, Linux x86_64,
-Linux ARM64 and Windows x64.
+wodenbase is a high-performance MySQL-compatible database for HTAP and AI agents.
+[Download wodenbase 1.1.4](../README.md#quick-start) for macOS Apple Silicon,
+Linux x86_64, Linux ARM64 or Windows x64, or [start with Docker](dockerhub.md#quick-start).
 
-These guides describe the 1.1.4 source checkout. For a release package, use
-the matching Git tag's documentation. For upgrades, follow
-[changing versions](changing-versions.md).
+| Start with a task | Next steps |
+| --- | --- |
+| **Try wodenbase** | [Run your first report](../README.md#connect-and-try-sql) · [Search products in stock](why-wodenbase.md#try-a-stock-aware-recommendation) · [Explore features](feature-overview.md) |
+| **Upgrade from MySQL** | [Run a client example](../examples/README.md) · [Check compatibility](mysql80-compatibility.md) · [Plan migration and cutover](mysql-migration.md) |
+| **Build an AI application** | [Search vectors](vector-search.md) · [Combine search results](hybrid-search.md) · [Query a graph](graph-rag.md) · [Call a model](ai.md) · [Connect an agent](mcp.md) |
+| **Speed up a report** | [Write analytical SQL](analytical-queries.md) · [Inspect the plan](optimizer-and-operators.md) · [Check scan pruning](zone-maps.md) · [Compare workloads](performance-comparison.md) |
+| **Deploy and operate** | [Configure access](security-deployment.md) · [Monitor the server](monitoring-pmm.md) · [Back up and restore](backup-and-recovery.md) · [Set up a standby](native-replication.md) |
+
+These guides cover this source checkout. For a downloaded release, use the
+matching Git tag. Before upgrading an existing instance, review
+[version compatibility](changing-versions.md) and the
+[1.1.4 upgrade checks](release-notes-1.1.4.md#moving-from-113-to-114).
 
 ## Getting Started and Deployment
 
@@ -16,7 +23,6 @@ the matching Git tag's documentation. For upgrades, follow
 | --- | --- |
 | [Project README](../README.md) | Downloads, quick start, building, and client examples |
 | [wodenbase 1.1.4 Release Notes](release-notes-1.1.4.md) | SQL diagnostics, JSON_TABLE, join and vector search optimizations, time travel and upgrade checks |
-| [wodenbase 1.1.3 Release Notes](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [Why wodenbase](why-wodenbase.md) | HTAP mixed workloads, AI capabilities, application benefits, and performance evidence |
 | [Feature Overview](feature-overview.md) | Product capabilities, architecture, and deployment planning |
 | [Character sets and collations](character-sets.md) | Repertoires, conversion, comparisons, and storage compatibility |
@@ -104,7 +110,7 @@ the matching Git tag's documentation. For upgrades, follow
 | [Cohere 1M HNSW vs. pgvector, November 24](vector-cohere-1m-hnsw-benchmark-2026-11-24.md) | Query-candidate memoization disabled; 32 GiB and 2 GiB throughput, build time, recall, and latency |
 
 The [earlier Cohere benchmark link](vector-cohere-1m-hnsw-benchmark-2026-11-14.md)
-redirects to the November 24 report; it does not establish a separate measurement.
+points to the November 24 report.
 
 ## Machine-Readable References and Licenses
 
@@ -121,6 +127,7 @@ For the current release, start with the [1.1.4 release notes](release-notes-1.1.
 
 | Release | Highlights |
 | --- | --- |
+| [wodenbase 1.1.3](release-notes-1.1.3.md) | Query optimization, SQL fixes, retrieval quality, online COPY, security and recovery |
 | [wodenbase 1.1.2](release-notes-1.1.2.md) | Analytical SQL, MyISAM imports, SQL memory limits, online COPY and Windows services |
 | [wodenbase 1.1.1](release-notes-1.1.1.md) | MySQL compatibility, monitoring, DDL, replica retries and backup recovery |
 | [wodenbase 1.1.0](release-notes-1.1.0.md) | Graph and search updates, parallel MySQL replication, resource governance, and migration from 1.0.9 |
@@ -145,5 +152,5 @@ For the current release, start with the [1.1.4 release notes](release-notes-1.1.
 - [Resource configuration](configuration-resources.md)
 - [Operations configuration](configuration-operations.md)
 - [AI, HTTP, REST, and MCP configuration](configuration-services.md)
-- [Docker Hub publication copy](dockerhub.md)
+- [Docker Hub image and quick start](dockerhub.md)
 - [Documentation scope and versions](documentation-maintenance.md)

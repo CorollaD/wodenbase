@@ -26,17 +26,16 @@ Historical release notes and benchmark reports use the wodenbase product name.
 Preserve measurement dates, source revisions, raw build identifiers, format
 signatures and published asset URLs so that results and downloads remain
 verifiable. A naming update does not establish a new measurement.
-Local development paths under `/tmp/mydb` follow repository policy and are not
-product interfaces. The Docker Hub publication copy uses absolute public links
-so that it can be pasted outside this repository.
+The [Docker Hub guide](dockerhub.md) uses absolute links to repository
+resources so that readers can follow them from the image listing.
 
 ## Documentation contracts
 
-Describe wodenbase through supported capabilities, application benefits and
-practical deployment steps. Keep product introductions positive and specific.
-State compatibility, resource, security and migration requirements where they
-help users choose and operate the database. Tie claims to implementation and
-reproducible evidence, and preserve the original scope of historical results.
+The [project README](../README.md) and [Why wodenbase](why-wodenbase.md)
+introduce MySQL migration, HTAP and AI retrieval. For your own evaluation,
+use the [client examples](../examples/README.md), [migration guide](mysql-migration.md)
+and [performance comparison](performance-comparison.md). Each benchmark
+identifies its workload, build and test conditions.
 
 The [feature overview](feature-overview.md) summarizes capabilities, and the
 [MySQL compatibility reference](mysql80-compatibility.md) describes supported

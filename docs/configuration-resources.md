@@ -127,8 +127,8 @@ point:
 
 The SQL service listens on `0.0.0.0` by default (all IPv4 interfaces). This can
 be overridden with `--host`, the `host` option in the config file (alias
-`bind_address`), or the environment variable `WB_HOST`; to allow only local
-connections, set `--host 127.0.0.1`.
+`bind_address`), or the environment variable `WB_HOST`. For local-only
+connections, choose a loopback address.
 
 The default administrator for a fresh data directory is `'root'@'localhost'`,
 which may only log in through the loopback address; this does not affect remote
@@ -1294,6 +1294,7 @@ diagnostic views are empty while it is off.
   fall back conservatively to avoid exponential planning. OR is pruned only when
   every branch compiles safely; unsupported branches must not be dropped.
 
+### MySQL replication and relay logs
 
 A MySQL binlog replica group-fsyncs the relay log at most every 32 source
 transactions or 100 ms by default, and atomally persists channel metadata at most
@@ -1323,13 +1324,42 @@ corresponding startup options are `repl_apply_batch_txns` /
 `WB_REPL_APPLY_BATCH_TXNS` and `repl_apply_batch_bytes` /
 `WB_REPL_APPLY_BATCH_BYTES`; both have a minimum of `1`, and setting
 `repl_apply_batch_txns` to `1` restores a per-source-transaction durability
-barrier as a differential oracle. The byte cap counts the actual encoded bytes of
+barrier for comparison. The byte cap counts the actual encoded bytes of
 relay records rather than estimating by row count and forms no long-term memory
 reservation; the pending-commit objects' lifetime covers only one SQL apply call
 and is bounded by the durable relay window, the transaction count, and the byte
 cap.
 
-Set `repl_apply_workers` / `WB_REPL_APPLY_WORKERS` at startup (default 1, range 1 to 16). With multiple workers the coordinator can run the row changes of independent GTID transactions concurrently. It checks primary and unique keys in both images with the storage encoding. Conflicting keys, missing primary keys, foreign keys, triggers, generated columns, expression indexes, partitioned tables, DDL, XA, delayed or UNTIL apply and IDEMPOTENT mode use serial execution. Admission is limited by the batch settings, the worker setting, available CPUs, a process-wide limit of 16 workers and the memory budget. Workers are reused within a durable relay window. They publish MVCC commits in source order. Eligible commits share a WAL barrier before the coordinator advances the relay cursor. A transaction with local binlog publication must finish that publication before its successor starts committing. A failure rolls back speculative successors. Dependency checks and thread coordination can exceed the benefit on short transactions. Check `Parallel_transactions` before interpreting throughput.
+#### Parallel apply
+
+To replay independent GTID row transactions concurrently, set
+`repl_apply_workers` or `WB_REPL_APPLY_WORKERS` at startup. The default is
+one worker per channel. For example, to allow up to four workers per channel,
+add this setting to the `[wodenbase]` section of the startup file.
+
+```ini
+repl_apply_workers = 4
+```
+
+- **Concurrency.** The limit is 1 to 16 workers per channel. Available CPUs,
+  a process-wide limit of 16 workers, batch settings and the memory budget
+  can reduce concurrency. Workers are reused within a durable relay window.
+- **Dependencies.** The coordinator compares primary and unique keys from both
+  row images using the storage encoding. Conflicting keys, missing primary keys,
+  foreign keys, triggers, generated columns, expression indexes and partitioned
+  tables require serial execution. DDL, XA, delayed apply, `UNTIL` and
+  `IDEMPOTENT` mode also use serial execution.
+- **Commit order.** Workers publish MVCC commits in source order. Eligible
+  commits share a WAL barrier before the relay cursor advances. A transaction
+  that writes a local binlog finishes publication before its successor starts
+  committing. A failure rolls back speculative successors.
+
+Use [SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog)
+to compare `Apply_workers` with `Max_parallel_width` and `Parallel_transactions`.
+For short transactions, check whether concurrent execution offsets the cost of
+dependency checks and coordination.
+
+#### Binlog forwarding and source encoding
 
 When a transaction also needs local binlog publication, the SQL applier finishes its durability and publication before preparing the next transaction. This prevents rotation from waiting for an earlier transaction in the same worker. Forwarding preserves the source SID and GNO. The local logical commit sequence and the local GNO allocation watermark are maintained separately. Use [SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog) for a checked snapshot of queued transactions and relay bytes.
 
@@ -1363,11 +1393,15 @@ Identical schemas include column order, types, signedness and character sets;
 matching column counts alone does not establish compatibility. FULL metadata
 provides additional source-column identity and encoding checks.
 
-The relay is reclaimed once its applied prefix reaches 16 MiB and at least half
-of the file, preserving the unapplied tail; the reclaim intent, the new file, and
-the metadata are installed in durable order, and startup after a crash finishes an
-unfinished reclaim. When the SQL thread lags or stops, unapplied events must still
-be retained, so disk demand depends on the replication backlog.
+The receiver checks for reclamation when the applied prefix reaches
+`repl_relay_segment_bytes` (32 MiB by default). It reclaims complete
+consumed segments once readers release them, persisting the new segment
+list and cursor before deleting files. Unapplied events stay on disk.
+Use `Pending_bytes` and `Reclaimed_bytes` in
+[SHOW RELAYLOG STATUS](statement/replication/show-relaylog-events.md#relay-backlog)
+to monitor backlog and reclamation.
+
+#### Binlog retention and semi-synchronous replication
 
 `binlog_expire_logs_seconds` defaults to 2592000 (30 days).
 `WB_BINLOG_RETENTION_HOURS` overrides the startup default, and
@@ -1427,11 +1461,15 @@ send `COM_REGISTER_SLAVE`. Unrecoverable append/publication failures stop
 subsequent binlog commits and wake ordering waiters with an error; restart
 reconciles the surviving history against WAL.
 
+### Native physical replication
+
 wodenbase→wodenbase native physical replication uses a separate protocol v5. The default
 listener is `127.0.0.1:3316`; both peers require the same
 `WB_REPL_AUTH_TOKEN` (16–4096 bytes), and non-loopback requires mTLS. See
 [`native-replication.md`](native-replication.md) for configuration, watermarks,
 base backup, and manual controlled switchover procedures.
+
+### Online backup and WAL archiving
 
 Online backup and WAL archiving are configured through `BACKUP DATABASE` and
 `ALTER WB BACKUP ... SET WAL_ARCHIVE=DISABLED|MANUAL|CONTINUOUS`. A full backup

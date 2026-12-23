@@ -1,14 +1,20 @@
 # wodenbase vs MySQL 8.0.46 Feature and Compatibility Comparison
 
-This document uses MySQL Community Server **8.0.46** as the fixed comparison
-baseline and systematically describes the coverage and differences of the
-wodenbase across the classic protocol, SQL, data types,
-transactions, replication, metadata, and operations. See the
-[MySQL 8.0 Reference Manual](https://dev.mysql.com/doc/refman/8.0/en/) and
-[MySQL 8.0.46 Release Notes](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-46.html)
-for the official manual and release notes. A non-comparative capability map of
-wodenbase itself is available in [`feature-overview.md`](feature-overview.md).
+wodenbase supports the MySQL classic protocol, common SQL and ROW/FULL binlog
+integration. This reference compares observable behavior against **MySQL
+Community Server 8.0.46**.
 
+| For your application | Start here |
+| --- | --- |
+| Reuse a driver or connection pool | [Client examples](../examples/README.md) · [Protocol and authentication](#1-client-protocol-and-connections) |
+| Bring a schema and existing queries | [Table DDL](#table-ddl) · [Data types](#data-types) · [DML](#3-data-manipulation-language-dml) · [SELECT](#select-capabilities) |
+| Check concurrent writes | [Transaction isolation](#isolation-levels-and-transactions) · [Locking reads](mvcc-and-locking.md#locking-reads-wait-strategies-and-deadlocks) |
+| Replicate changes and switch applications | [Replication](#10-replication) · [Migration guide](mysql-migration.md) |
+| Explore additional SQL features | [Feature overview](feature-overview.md) · [Practical extensions](../README.md#practical-extensions-beyond-mysql) |
+
+The comparison baseline is documented in the
+[MySQL 8.0 Reference Manual](https://dev.mysql.com/doc/refman/8.0/en/) and
+[MySQL 8.0.46 Release Notes](https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-46.html).
 
 ## Conventions in This Document
 
@@ -44,10 +50,10 @@ and differences from InnoDB and the MySQL ecosystem.
 | --- | --- | --- |
 | Classic protocol, TLS, authentication | ✅/◑ | Common MySQL CLI/JDBC paths work; no X Protocol |
 | Common DDL/DML/SELECT | ✅/◑ | Common paths work; composite ALTER, view DML, and locking reads have shape restrictions |
-| Data types, functions, character sets | ✅/◑ | Mainstream types and functions work; GIS and edge-case coercion still have documented gaps |
+| Data types, functions, character sets | ✅/◑ | Mainstream types and functions are supported. Check [spatial operations](function/spatial/README.md) and [conversion rules](data-types.md) for specific cases |
 | InnoDB physical/locking semantics | ◑ | Native ACID engine, incompatible with the InnoDB file format; RR is snapshot isolation |
 | Optimizer and executor | ➕/◑ | CBO, parallelism, vectorization, and spilling implemented; coverage depends on operators and expressions, and plans are not guaranteed to match MySQL |
-| System schemas and SHOW | ◑ | Common surfaces with real producers work; some registered tables return empty with documented reasons |
+| System schemas and SHOW | ◑ | [System schemas](system-metadata-coverage.md) expose live diagnostics, catalog data and compatibility-only tables |
 | MySQL replication | ◑ | ROW/FULL source-replica pipeline works; optional parallel row apply, no SBR/MIXED or MINIMAL |
 | MySQL operations ecosystem | ◑/❌ | Common configuration/logging/privilege surfaces work; no Group Replication, Router, Shell/X, or plugin ABI |
 | wodenbase extensions | ➕ | VECTOR/HNSW/IVF, Zone Map, time travel, sequences, DML RETURNING, physical replication, and more |
@@ -141,7 +147,7 @@ results or affected-row counts with MySQL:
 - **Query attributes**: text/binary command parsing carries typed statement-level attributes readable via `MYSQL_QUERY_ATTRIBUTE_STRING(name)`; each new command clears the previous attributes.
 - **Session tracking**: schema, configured system variables, and the state-change channel have real notifications; `session_track_gtids` / `session_track_transaction_info` accept only `OFF` and provide no GTID or transaction state/characteristics notifications.
 - **Multi-statement responses**: with `CLIENT_MULTI_STATEMENTS` (including dynamic enablement via `COM_SET_OPTION`), statements execute one by one and return results with consecutive packet sequence numbers, and intermediate results set `SERVER_MORE_RESULTS_EXISTS`; affected rows, insert ID, warnings, and transaction state are preserved statement by statement. Syntax or execution errors keep the responses of already-succeeded statements and stop subsequent ones; mixes of DML, SELECT, CALL, and LOCAL INFILE are supported, and semicolon splitting respects quotes, comments, stored-program statement bodies, and the session `sql_mode`.
-- **Utility commands**: `COM_RESET_CONNECTION`, `COM_STATISTICS`, `COM_PROCESS_INFO`, `COM_REFRESH`, `COM_DEBUG`, and strict `COM_SET_OPTION` are wired up; unsupported refresh bits return 1235.
+- **Utility commands**: `COM_RESET_CONNECTION`, `COM_STATISTICS`, `COM_PROCESS_INFO`, `COM_REFRESH`, `COM_DEBUG`, and strict `COM_SET_OPTION` are supported; unsupported refresh bits return 1235.
 - **COM_BINLOG_DUMP / GTID**: supported (as a binlog source).
 - **Connection management**: `WB_MAX_CONNECTIONS` (default 1000), `WB_LISTEN_BACKLOG`, `WB_HANDSHAKE_TIMEOUT`, `WB_MAX_ALLOWED_PACKET` (64 MiB, capped at 1 GiB), `WB_WAIT_TIMEOUT` / `NET_WRITE_TIMEOUT`; startup tries to raise `nofile` and clamps the effective connection count when the kernel hard cap is too low.
 - **Large input**: LOCAL INFILE stages in governor-managed memory within 1 MiB, then migrates to a streaming spill file governed by the unified temporary-disk quota.
@@ -1285,7 +1291,7 @@ synchronization state, filtered by SELECT/UPDATE privileges on each sequence.
 
 ## 10. Replication
 
-wodenbase ships **two fully independent** replication stacks, distinguished in the SQL surface by the `WB` keyword.
+wodenbase supports two replication paths. Use MySQL binlogs for logical changes across compatible servers and native WAL for a physical wodenbase standby. The `WB` keyword identifies native replication commands.
 
 ### MySQL → wodenbase (as a Replica Receiver)
 
@@ -1630,7 +1636,7 @@ degenerate into no-ops.
 # Build the current source checkout (see the project README)
 # cargo build --release --locked
 # Add target/release to PATH, or invoke target/release/wodenbase directly
-wodenbase --host 127.0.0.1 --port 3307
+wodenbase --port 3307
 
 # Or build and run a local Docker image; see docs/docker.md
 # docker build -t wodenbase:local .

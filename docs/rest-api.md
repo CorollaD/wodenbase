@@ -1,8 +1,12 @@
 # REST SQL API
 
-The optional REST listener executes SQL against the same engine, accounts,
-privileges, row security policies, transactions, and resource limits as the
-MySQL listener. It supports HTTP/1.1 and HTTPS HTTP/2. SQL execution is always
+Send parameterized SQL over HTTPS, stream results as NDJSON and keep a session
+open for multi-statement transactions. The built-in REST endpoint uses the
+same engine, accounts, privileges, row security policies and resource limits
+as the MySQL listener. For AI clients, the [MCP server](mcp.md) can share
+this listener.
+
+REST supports HTTP/1.1 and HTTPS HTTP/2. SQL execution is always
 POST; SQL and credentials are never accepted in URL parameters.
 
 ## Enable the listener

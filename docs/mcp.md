@@ -1,8 +1,10 @@
 # MCP Server
 
-wodenbase provides an optional Model Context Protocol (MCP) endpoint for AI clients.
-The endpoint executes SQL with the same accounts, roles, row security policies,
-transactions and resource limits as MySQL and the [REST SQL API](rest-api.md).
+Connect an AI client to wodenbase through the built-in Model Context Protocol
+(MCP) server. An agent can discover tables, inspect schemas and query plans,
+and execute parameterized SQL. The endpoint uses the same accounts, roles, row
+security policies, transactions and resource limits as the MySQL listener
+and [REST SQL API](rest-api.md).
 It supports MCP `2026-07-28` and `2025-11-25` over Streamable HTTP.
 
 ## Enable MCP

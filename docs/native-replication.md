@@ -1,6 +1,14 @@
 # wodenbase Native Physical Replication
 
-Native replication is a wodenbase→wodenbase WAL stream independent of the MySQL binlog. Protocol v5 only connects nodes whose physical formats match exactly and distinguishes four progress watermarks:
+Maintain a wodenbase standby by streaming WAL from a primary. Choose
+asynchronous or semi-synchronous replication, monitor progress and rehearse a
+[planned switchover](#planned-switchover). Start with the
+[local two-node example](#local-two-node-rehearsal) or the
+[remote mutual TLS setup](#remote-mutual-tls-example).
+
+Native replication runs independently of MySQL binlogs. For a MySQL source,
+use the [logical receiver](mysql-migration.md). Native protocol v5 requires
+matching physical formats and tracks four progress watermarks.
 
 - `received_lsn`: network frames have passed envelope/WAL CRC and range validation;
 - `durable_lsn`: frames have entered the replica's durable WAL;
