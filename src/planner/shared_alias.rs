@@ -296,9 +296,11 @@ pub(crate) fn bind(db: &Database, s: &mut Select) -> Result<Vec<(usize, String)>
                         continue;
                     }
                     let qualifier = private[i].as_deref().unwrap_or(q);
-                    projection.extend(table.wildcard_columns.iter().map(|col| SelectItem::Expr {
-                        expr: Expr::CompoundIdentifier(vec![qualifier.to_owned(), col.clone()]),
-                        alias: Some(col.clone()),
+                    projection.extend(table.wildcard_columns().iter().map(|col| {
+                        SelectItem::Expr {
+                            expr: Expr::CompoundIdentifier(vec![qualifier.to_owned(), col.clone()]),
+                            alias: Some(col.clone()),
+                        }
                     }));
                 }
                 continue;
@@ -392,7 +394,7 @@ pub(crate) fn restore_join_leaves(
     let mut outputs = columns.iter_mut();
     for table in scope.tables.iter().filter(|t| t.visible) {
         let alias = table.alias.as_ref().unwrap_or(&table.name);
-        for column in outputs.by_ref().take(table.wildcard_columns.len()) {
+        for column in outputs.by_ref().take(table.wildcard_columns().len()) {
             column.source.table.clone_from(alias);
         }
     }

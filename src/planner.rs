@@ -2915,7 +2915,7 @@ fn group_by_selected_column(
                         }
                 }) {
                     if table
-                        .wildcard_columns
+                        .wildcard_columns()
                         .iter()
                         .any(|column| column.eq_ignore_ascii_case(name))
                     {
@@ -2998,7 +2998,7 @@ pub(crate) fn resolve_wildcard_order_ordinals(
                             continue;
                         }
                     }
-                    for name in &table.wildcard_columns {
+                    for name in table.wildcard_columns() {
                         projection.push(SelectItem::Expr {
                             expr: Expr::CompoundIdentifier(vec![
                                 table.alias.as_ref().unwrap_or(&table.name).clone(),
@@ -3110,7 +3110,7 @@ fn order_by_outputs<'a>(
                 if matches!(item, SelectItem::QualifiedWildcard(q) if !table.matches_name(q)) {
                     continue;
                 }
-                for name in &table.wildcard_columns {
+                for name in table.wildcard_columns() {
                     // Bare ORDER names prefer the output. Other names keep
                     // FROM resolution, without expanding the actual wildcard.
                     if !order_by.iter().any(|order| !order.names_bound && matches!(&order.expr, Expr::Identifier(requested) if name.eq_ignore_ascii_case(requested))) {
@@ -3723,7 +3723,7 @@ fn bind_rollup_correlations(db: &Database, select: &mut Select) -> Result<(), Qu
         for (index, table) in scope.tables.iter().enumerate() {
             if table.visible
                 && qualifier.is_none_or(|q| matches_table(q, &table.name, table.alias.as_deref()))
-                && table.columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+                && table.has_column(column)
             {
                 if found.is_some() {
                     return None;
@@ -4631,9 +4631,9 @@ struct ScopeTable {
     name: String,
     alias: Option<String>,
     /// All addressable column names (name resolution / ambiguity checks).
-    columns: Vec<String>,
+    columns: std::cell::OnceCell<Vec<String>>,
     /// Names `SELECT *` expands to — `columns` minus INVISIBLE ones.
-    wildcard_columns: Vec<String>,
+    wildcard_columns: std::cell::OnceCell<Vec<String>>,
     visible: bool,
 }
 
@@ -4650,13 +4650,8 @@ pub(crate) fn select_source_column_names(
 ) -> Result<std::collections::HashSet<String>, QueryError> {
     Ok(build_column_scope(db, select, None)?
         .tables
-        .into_iter()
-        .flat_map(|table| {
-            table
-                .columns
-                .into_iter()
-                .map(|name| name.to_ascii_lowercase())
-        })
+        .iter()
+        .flat_map(|table| table.columns().iter().map(|name| name.to_ascii_lowercase()))
         .collect())
 }
 
@@ -4951,8 +4946,9 @@ fn join_source_output_columns(
     });
     let qualifiers = scope_qualifiers(&scope);
     Ok(scope
-        .wildcard_columns
-        .into_iter()
+        .wildcard_columns()
+        .iter()
+        .cloned()
         .map(|name| JoinOutputColumn {
             expr: Expr::CompoundIdentifier(vec![qualifier.clone(), name.clone()]),
             name,
@@ -5959,8 +5955,8 @@ fn scope_table_for_ref(
             canonical_metadata_names,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -5977,8 +5973,8 @@ fn scope_table_for_ref(
             canonical_metadata_names,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6019,8 +6015,8 @@ fn scope_table_for_ref(
             },
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6032,8 +6028,8 @@ fn scope_table_for_ref(
             canonical_metadata_names: MetadataNamePolicy::from_columns(&metadata),
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6062,8 +6058,8 @@ fn scope_table_for_ref(
             canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6075,8 +6071,8 @@ fn scope_table_for_ref(
             canonical_metadata_names,
             name: table.name.clone(),
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6087,8 +6083,8 @@ fn scope_table_for_ref(
             canonical_metadata_names: MetadataNamePolicy::PublishedSpelling,
             name: crate::storage::split_table_name(crate::storage::DEFAULT_DATABASE, &table.name).1,
             alias: table.alias.clone(),
-            wildcard_columns: columns.clone(),
-            columns,
+            wildcard_columns: Default::default(),
+            columns: columns.into(),
             visible,
         });
     }
@@ -6096,27 +6092,13 @@ fn scope_table_for_ref(
         return Err(error);
     }
     let schema = db.table(&table.name)?;
-    let mut addressable: Vec<_> = schema
-        .iter_visible_columns()
-        .map(|(_, column)| column.name.clone())
-        .collect();
-    if !schema.system
-        && !addressable
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("rowid"))
-    {
-        addressable.push("ROWID".into());
-    }
     Ok(ScopeTable {
-        base_schema: Some(schema.clone()),
-        canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
         name: schema.name.clone(),
+        base_schema: Some(schema),
+        canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
         alias: table.alias.clone(),
-        columns: addressable,
-        wildcard_columns: schema
-            .iter_select_columns()
-            .map(|(_, column)| column.name.clone())
-            .collect(),
+        columns: Default::default(),
+        wildcard_columns: Default::default(),
         visible,
     })
 }
@@ -6183,7 +6165,7 @@ fn expand_select_wildcards(
                 .rsplit('.')
                 .next()
                 .unwrap_or(&table.name);
-            for name in &table.wildcard_columns {
+            for name in table.wildcard_columns() {
                 projection.push(SelectItem::Expr {
                     expr: Expr::CompoundIdentifier(vec![qualifier.to_owned(), name.clone()]),
                     alias: freeze_names.then(|| name.clone()),
@@ -6238,12 +6220,12 @@ fn select_output_column_names(
         match item {
             SelectItem::Wildcard => {
                 for table in &scope.tables {
-                    columns.extend(table.wildcard_columns.iter().cloned());
+                    columns.extend(table.wildcard_columns().iter().cloned());
                 }
             }
             SelectItem::QualifiedWildcard(qualifier) => {
                 for table in scope.matching_tables(qualifier) {
-                    columns.extend(table.wildcard_columns.iter().cloned());
+                    columns.extend(table.wildcard_columns().iter().cloned());
                 }
             }
             SelectItem::Expr { expr, alias } => {
@@ -6300,10 +6282,10 @@ impl ColumnScope<'_> {
                         SelectItem::QualifiedWildcard(qualifier) => table.matches_name(qualifier),
                         _ => true,
                     }) {
-                        for name in &table.wildcard_columns {
+                        for name in table.wildcard_columns() {
                             flags.push(
                                 table
-                                    .columns
+                                    .columns()
                                     .iter()
                                     .position(|column| column.eq_ignore_ascii_case(name))
                                     .is_some_and(|index| table.canonical_metadata_names.at(index)),
@@ -6346,7 +6328,7 @@ impl ColumnScope<'_> {
             .filter(|table| qualifier.is_none_or(|q| table.matches_name(q)))
             .flat_map(|table| {
                 table
-                    .columns
+                    .columns()
                     .iter()
                     .enumerate()
                     .map(move |(index, column)| (column, table.canonical_metadata_names.at(index)))
@@ -6415,6 +6397,38 @@ impl ColumnScope<'_> {
 }
 
 impl ScopeTable {
+    fn columns(&self) -> &[String] {
+        self.columns.get_or_init(|| {
+            let schema = self
+                .base_schema
+                .as_ref()
+                .expect("published sources have explicit names");
+            let mut names: Vec<_> = schema
+                .iter_visible_columns()
+                .map(|(_, c)| c.name.clone())
+                .collect();
+            if !schema.system && !names.iter().any(|name| name.eq_ignore_ascii_case("rowid")) {
+                names.push("ROWID".into());
+            }
+            names
+        })
+    }
+
+    fn wildcard_columns(&self) -> &[String] {
+        if let Some(schema) = &self.base_schema {
+            self.wildcard_columns.get_or_init(|| {
+                schema
+                    .iter_select_columns()
+                    .map(|(_, c)| c.name.clone())
+                    .collect()
+            })
+        } else {
+            self.wildcard_columns
+                .get()
+                .map_or_else(|| self.columns(), Vec::as_slice)
+        }
+    }
+
     fn matches_name(&self, name: &str) -> bool {
         // SQL scoping: once a source is aliased, the alias is the *only* valid
         // qualifier — the base table/CTE name is hidden. This is what keeps a
@@ -6428,8 +6442,15 @@ impl ScopeTable {
         }
     }
 
+    // Resolving a handful of names must not allocate, sort and clone two
+    // complete lists for every catalog relation. The read schema already
+    // indexes live columns. Enumerate in logical order only on demand.
     fn has_column(&self, column: &str) -> bool {
-        self.columns
+        if let Some(schema) = &self.base_schema {
+            return (!schema.system && column.eq_ignore_ascii_case("rowid"))
+                || schema.find_column_index(column).is_some();
+        }
+        self.columns()
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(column))
     }
@@ -27156,7 +27177,7 @@ pub(crate) fn check_only_full_group_by(db: &Database, select: &Select) -> Result
         for (index, table) in outer_scope.tables.iter().enumerate() {
             if table.visible
                 && qualifier.is_none_or(|q| matches_table(q, &table.name, table.alias.as_deref()))
-                && table.columns.iter().any(|c| c.eq_ignore_ascii_case(column))
+                && table.has_column(column)
             {
                 if key.is_some() {
                     return None;
