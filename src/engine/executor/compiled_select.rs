@@ -467,6 +467,121 @@ pub(super) fn compile_prepared_select_from_memo(
     })
 }
 
+/// Per-engine shortcuts to *existing* shared physical plans. A slot owns no
+/// parameter values, sample, authorization decision or mutable handle state.
+/// A weak reference lets ordinary plan eviction reclaim the operator tree.
+#[derive(Default)]
+pub(super) struct PrepareShortcuts {
+    slots: [parking_lot::Mutex<Option<Arc<PrepareShortcut>>>; 16],
+}
+
+struct PrepareShortcut {
+    sql: Arc<str>,
+    parsed: Arc<Statement>,
+    semantics: PreparedPlanSemantics,
+    compiled: std::sync::Weak<crate::engine::cache::CompiledSelectPlan>,
+    presentation: Arc<Select>,
+    cost: Option<f64>,
+    fingerprint: Arc<str>,
+    signature: Arc<str>,
+    _charge: super::mem_budget::ControlledMemoryCharge,
+}
+
+impl PrepareShortcuts {
+    fn slot(&self, sql: &str) -> &parking_lot::Mutex<Option<Arc<PrepareShortcut>>> {
+        use std::hash::Hasher;
+        let mut hash = ahash::AHasher::default();
+        hash.write(sql.as_bytes());
+        &self.slots[hash.finish() as usize % self.slots.len()]
+    }
+
+    pub(super) fn remember(
+        &self,
+        sql: &Arc<str>,
+        parsed: &Arc<Statement>,
+        memo: &PreparedSelectMemo,
+        bytes: usize,
+    ) {
+        use super::mem_budget::{ControlledMemoryCategory, ControlledMemoryCharge};
+        if memo.has_locking_read || memo.compiled.replan_partial_indexes {
+            return;
+        }
+        let slot = self.slot(sql);
+        let Some(current) = slot.try_lock() else {
+            return;
+        };
+        if current.as_ref().is_some_and(|old| {
+            old.compiled.as_ptr() == Arc::as_ptr(&memo.compiled)
+                && old.sql == *sql
+                && old.signature == memo.parameter_plan_signature
+        }) {
+            return;
+        }
+        drop(current);
+        // Never reclaim memory or drop an evicted entry under the slot lock.
+        let Some(charge) = ControlledMemoryCharge::try_new_optional(
+            ControlledMemoryCategory::DerivedCache,
+            bytes
+                + std::mem::size_of::<PrepareShortcut>()
+                + memo.structural_fingerprint.len()
+                + memo.parameter_plan_signature.len(),
+        ) else {
+            return;
+        };
+        let entry = Arc::new(PrepareShortcut {
+            sql: Arc::clone(sql),
+            parsed: Arc::clone(parsed),
+            semantics: memo.semantics.clone(),
+            compiled: Arc::downgrade(&memo.compiled),
+            presentation: Arc::clone(&memo.presentation_select),
+            cost: memo.workload_cost,
+            fingerprint: Arc::clone(&memo.structural_fingerprint),
+            signature: Arc::clone(&memo.parameter_plan_signature),
+            _charge: charge,
+        });
+        if let Some(mut current) = slot.try_lock() {
+            let old = current.replace(entry);
+            drop(current);
+            drop(old);
+        }
+    }
+
+    pub(super) fn lookup(
+        &self,
+        db: &Database,
+        epoch: u64,
+        session: &SessionContext,
+        sql: &str,
+        parsed: &Statement,
+    ) -> Option<Arc<PreparedSelectMemo>> {
+        let entry = self.slot(sql).try_lock()?.clone()?;
+        // The identity inside semantics includes account, roles, RLS policy
+        // and auth epoch. The qualified AST also pins database and aliases.
+        if entry.sql.as_ref() != sql
+            || entry.parsed.as_ref() != parsed
+            || !entry.semantics.matches_session(db, session)
+        {
+            return None;
+        }
+        let memo = PreparedSelectMemo {
+            semantics: entry.semantics.clone(),
+            compiled: entry.compiled.upgrade()?,
+            presentation_select: Arc::clone(&entry.presentation),
+            has_locking_read: false,
+            workload_cost: entry.cost,
+            structural_fingerprint: Arc::clone(&entry.fingerprint),
+            parameter_plan_signature: Arc::clone(&entry.signature),
+            authorization_account: session.authenticated_as.clone(),
+            authorized_auth_epoch: Default::default(),
+            alternates: Default::default(),
+            selectivity_static: Default::default(),
+            selectivity_sample: None,
+            selectivity_vector_dependency: Default::default(),
+        };
+        memo_catalog_is_valid(db, &memo, epoch).then(|| Arc::new(memo))
+    }
+}
+
 /// Alternate memos retained per prepared handle.
 const MAX_ALTERNATE_MEMOS: usize = 3;
 

@@ -1998,6 +1998,7 @@ impl std::fmt::Debug for SelectivitySample {
 /// A direct SELECT binding. Result columns and numeric parameter domains
 /// come from the same catalog and expression scope.
 pub struct PreparedSelectBinding {
+    pub(crate) initial_memo: Option<Arc<PreparedSelectMemo>>,
     pub(crate) parsed: Arc<Statement>,
     pub(crate) columns: Vec<Column>,
     pub(crate) numeric: Option<PreparedNumericContext>,
@@ -2544,6 +2545,16 @@ pub trait QueryEngine: Send + Sync + 'static {
         _expected_param_count: usize,
     ) -> Option<Result<(Arc<Statement>, Vec<Column>), QueryError>> {
         None
+    }
+
+    /// Offer an eligible closed handle's plan as a weak lookup shortcut.
+    fn remember_direct_select(
+        &self,
+        _sql: &Arc<str>,
+        _parsed: &Arc<Statement>,
+        _memo: &PreparedSelectMemo,
+        _bytes: usize,
+    ) {
     }
 
     /// Optional bounded SELECT preparation from the parser cache. The

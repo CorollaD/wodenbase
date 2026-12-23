@@ -52,7 +52,7 @@
     "source_sha256": {
       "src/mysql/protocol.rs": "503aba17b7e976b268f1a16caeda2443b9068b86bbd6af404727670943edbdf0",
       "src/mysql/server.rs": "b8321fbf3b607bc9e7d176bc0672da6fe4ed2f45044fadfeeefd0ed14de51854",
-      "src/mysql/session.rs": "9b69215f4f03c31289c3ee7453bbdf3eac115c6f9fbe2e30d0ba5ebca34afdf2",
+      "src/mysql/session.rs": "eb204a65e143044e7176f414ababdb645483e24368698b0cc770202c41fed29e",
       "src/binlog.rs": "306618e69c8e55cb80fb70c7574a12e563aa5c02450b82a42aa2d3616a14fc27",
       "src/mysql/peer_monitor.rs": "f628aae72c2386520dde1e8f6258c2b4c36f872234c3f6ff3a39a2e28ac3714a",
       "src/replication.rs": "aaf59350ef3cd6087695f35ebe050bd4e94291ae7b401ef40e0e1e9f3ebbf029",

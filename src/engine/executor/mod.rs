@@ -3056,6 +3056,7 @@ pub struct StorageQueryEngine {
     log_config: QueryLogConfig,
     sql_log: Arc<SqlLogService>,
     registry: Arc<SessionRegistry>,
+    prepare_shortcuts: compiled_select::PrepareShortcuts,
     statement_cache: Arc<crate::engine::cache::StatementCache>,
     plan_cache_enabled: bool,
     plan_cache: Arc<crate::engine::cache::PlanCache>,
@@ -3803,6 +3804,7 @@ impl StorageQueryEngine {
             log_config,
             sql_log,
             registry,
+            prepare_shortcuts: Default::default(),
             statement_cache,
             plan_cache_enabled,
             plan_cache,
@@ -3896,6 +3898,7 @@ impl StorageQueryEngine {
             log_config,
             sql_log,
             registry,
+            prepare_shortcuts: Default::default(),
             statement_cache,
             plan_cache_enabled,
             plan_cache,
@@ -4619,6 +4622,18 @@ impl QueryEngine for StorageQueryEngine {
         })())
     }
 
+    fn remember_direct_select(
+        &self,
+        sql: &Arc<str>,
+        parsed: &Arc<Statement>,
+        memo: &crate::engine::api::PreparedSelectMemo,
+        bytes: usize,
+    ) {
+        if self.plan_cache_enabled {
+            self.prepare_shortcuts.remember(sql, parsed, memo, bytes);
+        }
+    }
+
     fn try_prepare_direct_select(
         &self,
         session: &mut SessionContext,
@@ -4677,7 +4692,19 @@ impl QueryEngine for StorageQueryEngine {
             // views or routines, so the qualified tree can be bound once.
             authorize_statement(&self.db, session, &source)?;
             let (columns, numeric) = self.describe_bound_statement(session, &qualified)?;
+            let initial_memo = if previous.is_none() {
+                self.prepare_shortcuts.lookup(
+                    &self.db,
+                    self.plan_cache.current_epoch(),
+                    session,
+                    sql,
+                    &qualified,
+                )
+            } else {
+                None
+            };
             Ok(crate::engine::api::PreparedSelectBinding {
+                initial_memo,
                 parsed: Arc::new(qualified),
                 columns,
                 numeric,

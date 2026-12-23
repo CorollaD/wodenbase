@@ -684,7 +684,7 @@ struct ClosedSelect {
 }
 
 impl ClosedSelect {
-    fn take_from(handle: PreparedStatement) -> Option<Box<Self>> {
+    fn take_from(handle: PreparedStatement, engine: &impl QueryEngine) -> Option<Box<Self>> {
         use crate::engine::executor::mem_budget::{
             ControlledMemoryCategory, ControlledMemoryCharge,
         };
@@ -718,6 +718,7 @@ impl ClosedSelect {
             ControlledMemoryCategory::DerivedCache,
             bytes,
         )?;
+        engine.remember_direct_select(&handle.sql, &parsed, &memo, bytes);
         Some(Box::new(Self {
             sql: handle.sql,
             database: handle.database,
@@ -5795,9 +5796,13 @@ where
                 return Some(result.map(|binding| {
                     rebound_numeric = Some(binding.numeric);
                     // A new qualification must never adopt a prior plan.
-                    if let Some(old) = previous.filter(|old| old.parsed == binding.parsed) {
+                    if let Some(memo) = previous
+                        .filter(|old| old.parsed == binding.parsed)
+                        .map(|old| old.memo)
+                        .or(binding.initial_memo)
+                    {
                         select_memo_state =
-                            crate::engine::api::PreparedSelectMemoState::Ready(old.memo);
+                            crate::engine::api::PreparedSelectMemoState::Ready(memo);
                     }
                     (binding.parsed, binding.columns)
                 }));
@@ -8701,7 +8706,7 @@ where
                     .saturating_sub(prepared.memory_bytes);
                 crate::engine::status_counters::adjust_prepared_stmt_count(-1);
                 if self.context.temp_tables.is_empty() {
-                    self.closed_select = ClosedSelect::take_from(prepared);
+                    self.closed_select = ClosedSelect::take_from(prepared, self.engine.as_ref());
                 }
                 self.publish_prepared_memory();
             }

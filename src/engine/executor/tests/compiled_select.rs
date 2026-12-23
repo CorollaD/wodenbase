@@ -2854,3 +2854,67 @@ fn reprepare_select_declines_dynamic_or_unbounded_metadata() {
         crate::parser::parse_statement(&format!("SELECT id FROM t WHERE id IN ({list})")).unwrap();
     assert!(crate::engine::executor::direct_prepare_select_bytes(&stmt).is_none());
 }
+
+#[test]
+fn reprepare_select_fresh_connection_only_borrows_the_physical_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine
+        .execute("CREATE TABLE fresh_ps (id INT PRIMARY KEY, tag VARCHAR(16))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO fresh_ps VALUES (1,'x'),(2,'y')")
+        .unwrap();
+    let sql = "SELECT id FROM fresh_ps WHERE tag=?";
+    let mut a = SessionContext::default();
+    let parsed = engine.prepare_cached(&mut a, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let first = compiled(
+        &engine,
+        &mut a,
+        &mut state,
+        &parsed,
+        sql,
+        &[Value::String("x".into())],
+    )
+    .unwrap()
+    .unwrap();
+    let PreparedSelectMemoState::Ready(memo) = state else {
+        panic!("expected plan")
+    };
+    engine.remember_direct_select(&std::sync::Arc::from(sql), &parsed, &memo, 4096);
+    let mut b = SessionContext::default();
+    let open = |s: &mut SessionContext| {
+        engine
+            .try_prepare_direct_select(s, sql, 1, None)
+            .unwrap()
+            .unwrap()
+            .initial_memo
+    };
+    let fresh = open(&mut b).expect("shortcut");
+    assert!(!std::sync::Arc::ptr_eq(&memo, &fresh));
+    assert!(std::sync::Arc::ptr_eq(&memo.compiled, &fresh.compiled));
+    assert!(fresh.selectivity_sample.is_none());
+    assert!(fresh.alternates.lock().is_empty());
+    assert_eq!(
+        fresh
+            .authorized_auth_epoch
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    let mut other = PreparedSelectMemoState::Ready(fresh);
+    let values = [Value::String("y".into())];
+    let second = compiled(&engine, &mut b, &mut other, &parsed, sql, &values)
+        .unwrap()
+        .unwrap();
+    let expected = legacy(&engine, &mut b, &parsed, sql, &values).unwrap();
+    let rows = rows_of(second);
+    assert_ne!(rows_of(first), rows);
+    assert_eq!(rows, rows_of(expected));
+    b.sysvars.sql_select_limit = 4;
+    assert!(open(&mut b).is_none());
+    engine
+        .execute("ALTER TABLE fresh_ps ADD COLUMN extra INT")
+        .unwrap();
+    assert!(open(&mut a).is_none());
+}

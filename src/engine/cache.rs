@@ -444,7 +444,7 @@ impl Default for PlanSemantics {
 /// The live validation recipe for a prepared memo. Its identity already
 /// captures SQL mode, character sets, collation, time zone and decimal
 /// precision. Store the remaining settings beside that single snapshot.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedPlanSemantics {
     execution_parallelism: u64,
     identity: Arc<crate::engine::rls::PlanIdentity>,
