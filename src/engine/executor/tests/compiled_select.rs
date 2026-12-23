@@ -2505,3 +2505,93 @@ fn small_qualified_outer_join_preserves_nullable_metadata_on_miss_and_hit() {
     };
     assert!(base.columns.iter().all(|c| c.source.flags & not_null != 0));
 }
+
+#[test]
+fn quoted_text_select_rebinds_utf8_preserves_constants_and_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE names(id INT PRIMARY KEY, tag VARCHAR(32), info VARCHAR(12))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO names VALUES(1,'甲','on'),(2,'β!','ok'),(3,'乙',NULL),(4,'a','off')")
+        .unwrap();
+    let first =
+        "SELECT id FROM names WHERE tag='甲' AND (1 = 0 OR (!ISNULL(info) AND info != 'off'))";
+    let sql_for = |name: &str| first.replace("甲", name);
+    assert_eq!(
+        rows_of(engine.execute_with_session(&mut session, first).unwrap()).len(),
+        1
+    );
+    assert_eq!(session.warnings.len(), 1);
+    let (parsed, _, shape) = engine
+        .cached_text_statement(&session, first)
+        .expect("string-only template");
+    assert!(shape.contains("1 = 0"));
+    let qualified = std::sync::Arc::new(
+        engine
+            .prepare_statement_template(&mut session, first, (*parsed).clone())
+            .unwrap(),
+    );
+    let mut state = PreparedSelectMemoState::default();
+    for (name, expected) in [
+        ("未匹配", None),
+        ("β!", Some(2)),
+        ("乙", None),
+        ("a", None),
+        ("甲", Some(1)),
+    ] {
+        let sql = sql_for(name);
+        let (source, params, rebound) = engine.cached_text_statement(&session, &sql).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&source, &parsed));
+        assert_eq!(shape, rebound);
+        assert_eq!(
+            params,
+            vec![
+                Value::String(name.to_owned()),
+                Value::String("off".to_owned())
+            ]
+        );
+        let expected = expected
+            .map(|id| vec![vec![Value::Int(id)]])
+            .unwrap_or_default();
+        let actual = crate::engine::params::with_auto_params_slice(&params, || {
+            compiled(&engine, &mut session, &mut state, &qualified, &sql, &params)
+        })
+        .expect("compiled text select")
+        .unwrap();
+        assert_eq!(rows_of(actual), expected);
+        assert_eq!(session.warnings.len(), 1);
+        let fallback = engine
+            .execute_parsed_with_params(&mut session, &sql, source, params, rebound)
+            .unwrap();
+        assert_eq!(rows_of(fallback), expected);
+        assert_eq!(session.warnings.len(), 1);
+    }
+    let changed = first.replace("1 = 0", "1 = 1").replace("甲", "乙");
+    assert!(engine.cached_text_statement(&session, &changed).is_none());
+    assert_eq!(
+        rows_of(engine.execute_with_session(&mut session, &changed).unwrap()),
+        vec![vec![Value::Int(3)]]
+    );
+    for bad in [
+        "'甲''乙'",
+        "'甲\\'乙'",
+        "_binary'甲'",
+        "N'甲'",
+        "'甲' /*x*/",
+        "'甲' '乙'",
+        "'甲",
+        "?",
+    ] {
+        assert!(
+            engine
+                .cached_text_statement(&session, &first.replace("'甲'", bad))
+                .is_none(),
+            "{bad}"
+        );
+    }
+    session.sql_mode = "NO_BACKSLASH_ESCAPES".to_string();
+    assert!(engine.cached_text_statement(&session, first).is_none());
+}

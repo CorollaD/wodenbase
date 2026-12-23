@@ -505,6 +505,9 @@ pub struct ParsedStatementKey {
     pub sql: Arc<str>,
     pub sql_len: usize,
     pub parser_sql_mode_bits: u16,
+    // A parsed statement containing '?' is not evidence that the parser
+    // extracted only string literals, leaving planning constants intact.
+    quoted_select: bool,
 }
 
 impl ParsedStatementKey {
@@ -513,6 +516,14 @@ impl ParsedStatementKey {
             sql: Arc::from(sql),
             sql_len: sql.len(),
             parser_sql_mode_bits,
+            quoted_select: false,
+        }
+    }
+
+    pub(crate) fn quoted_select(sql: &str, bits: u16) -> Self {
+        Self {
+            quoted_select: true,
+            ..Self::new(sql, bits)
         }
     }
 }

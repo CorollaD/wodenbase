@@ -5090,6 +5090,7 @@ pub(crate) static VEC_FILTER_INPUT_HITS: std::sync::atomic::AtomicU64 =
 /// temporary compatibility boundary explicit in EXPLAIN ANALYZE until the
 /// index MRR API accepts column vectors directly.
 struct InljMrrBatchOperator<'a> {
+    initial_capacity: usize,
     input: Box<dyn super::plan::PlanStream + 'a>,
     schema: Arc<BatchSchema>,
     finished: bool,
@@ -5343,6 +5344,11 @@ impl super::plan::PlanStream for NativeInljPlanRowStream<'_> {
             }
             self.current = Vec::new().into_iter();
             self.current_charge = None;
+            // The last partial chunk already observed EOF. Avoid a second
+            // empty probe (and its full chunk memory reservation).
+            if self.left_finished {
+                return Ok(None);
+            }
             let chunk_rows = if self.unique_bounded_output {
                 self.chunk_rows
             } else {
@@ -5454,11 +5460,14 @@ impl BatchOperator for InljMrrBatchOperator<'_> {
             // Empty joins and the final pull of a full batch need no
             // per-column buffers. Keep the normal width for long streams.
             if rows == 0 {
+                // This is only a reservation hint. Grow through the complete
+                // batch on an underestimate and reserve normally thereafter.
+                let capacity = std::mem::replace(&mut self.initial_capacity, target).min(target);
                 accumulators = self
                     .schema
                     .fields()
                     .iter()
-                    .map(|field| ColumnAccumulator::for_field(field, target))
+                    .map(|field| ColumnAccumulator::for_field(field, capacity))
                     .collect();
             }
             for (column, accumulator) in accumulators.iter_mut().enumerate() {
@@ -5811,6 +5820,10 @@ fn try_build_inlj_batch_input<'a>(
     if template.is_empty() {
         return Ok(None);
     }
+    let batch_rows = scan_batch_rows();
+    let initial_capacity = (crate::planner::estimated_rows(plan).ceil() as usize)
+        .max(8)
+        .min(batch_rows);
     let schema = template_to_batch_schema(&template);
     if let Some(input) = try_build_native_inlj_row_stream(db, txn, plan)? {
         return Ok(Some(VecBatchInput {
@@ -5818,7 +5831,8 @@ fn try_build_inlj_batch_input<'a>(
                 input,
                 schema,
                 finished: false,
-                batch_rows: scan_batch_rows(),
+                batch_rows,
+                initial_capacity,
             }),
             template,
         }));
@@ -5829,7 +5843,8 @@ fn try_build_inlj_batch_input<'a>(
             input,
             schema,
             finished: false,
-            batch_rows: scan_batch_rows(),
+            batch_rows,
+            initial_capacity,
         }),
         template,
     }))

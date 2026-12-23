@@ -274,6 +274,72 @@ fn digest_text_may_contain_supplementary(sql: &str) -> bool {
     !sql.is_ascii() && sql.chars().any(|ch| u32::from(ch) > 0xFFFF)
 }
 
+const LOGICAL_NOT_WARNING: &str =
+    "'!' is deprecated and will be removed in a future release. Please use NOT instead";
+
+// Only completed text statements publish syntax warnings. PREPARE
+// already reported them for the binary protocol. Source diagnostics
+// precede conversion and execution warnings in the condition area.
+fn prepend_source_warnings(sql: &str, bits: u16) {
+    if !source_syntax_warning_scan_required(sql, bits) {
+        return;
+    }
+    let execution = crate::engine::api::take_statement_warnings();
+    if let Some(count) = simple_select_negations(sql, bits) {
+        for _ in 0..count {
+            crate::engine::api::push_statement_warning(
+                crate::error::ConditionLevel::Warning,
+                crate::error::catalog::ER_WARN_DEPRECATED_SYNTAX,
+                LOGICAL_NOT_WARNING,
+            );
+        }
+    } else {
+        emit_source_syntax_warnings(sql, bits);
+    }
+    crate::engine::api::append_statement_warnings(execution);
+}
+
+// A short SELECT with only logical negations and inequalities needs no
+// second tokenizer pass. Defer comments, escapes, operator runs and all
+// other warning families to the full tokenizer, preserving source order.
+fn simple_select_negations(sql: &str, bits: u16) -> Option<usize> {
+    use crate::sql_lex::{segments, SqlLexMode, SqlSegmentKind};
+    if sql.len() > 4096
+        || !sql.contains('!')
+        || !select_keyword_prefix(sql)
+        || sql.contains(['\\', '$'])
+        || sql.contains("--")
+    {
+        return None;
+    }
+    let mut count = 0;
+    for segment in segments(
+        sql,
+        SqlLexMode::from_parser_bits(bits),
+        crate::parser::MYSQL_VERSION_ID,
+    ) {
+        let segment = segment.ok()?;
+        let part = sql.get(segment.range)?;
+        match segment.kind {
+            SqlSegmentKind::Quoted { quote: b'\'' } => continue,
+            SqlSegmentKind::Code if part.is_ascii() => {}
+            _ => return None,
+        }
+        let mut rest = part;
+        while let Some((prefix, suffix)) = rest.split_once('!') {
+            if source_syntax_warning_scan_required(prefix, bits) || suffix.starts_with(['!', '~']) {
+                return None;
+            }
+            count += usize::from(!suffix.starts_with('='));
+            rest = suffix;
+        }
+        if source_syntax_warning_scan_required(rest, bits) {
+            return None;
+        }
+    }
+    Some(count)
+}
+
 /// Emit source-syntax deprecation diagnostics that cannot be reconstructed
 /// from the normalized internal AST. Integer display widths, `YEAR(4)`, and
 /// FLOAT precision clauses are intentionally discarded by the type converter
@@ -284,10 +350,6 @@ fn digest_text_may_contain_supplementary(sql: &str) -> bool {
 /// leave warnings behind, and expression user-variable assignments are warned
 /// once per assignment token (whereas `SET @v := ...` remains supported
 /// syntax and is not deprecated).
-pub(crate) fn warn_successful_source_syntax(sql: &str) {
-    warn_successful_source_syntax_with_mode(sql, crate::parser::current_parser_sql_mode_bits());
-}
-
 pub(crate) fn warn_successful_source_syntax_with_mode(sql: &str, parser_mode_bits: u16) {
     // The diagnostics below apply only to DDL type spellings or to a small
     // set of lexical markers.  Tokenizing every successful statement made a
@@ -299,6 +361,10 @@ pub(crate) fn warn_successful_source_syntax_with_mode(sql: &str, parser_mode_bit
         return;
     }
 
+    emit_source_syntax_warnings(sql, parser_mode_bits);
+}
+
+fn emit_source_syntax_warnings(sql: &str, parser_mode_bits: u16) {
     use sqlparser::dialect::MySqlDialect;
     use sqlparser::tokenizer::{Token, Tokenizer};
 
@@ -370,9 +436,7 @@ pub(crate) fn warn_successful_source_syntax_with_mode(sql: &str, parser_mode_bit
             Token::Assignment if !first_word_is("SET") && !is_stored_routine_ddl => Some(
                 "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.",
             ),
-            Token::ExclamationMark | Token::DoubleExclamationMark => Some(
-                "'!' is deprecated and will be removed in a future release. Please use NOT instead",
-            ),
+            Token::ExclamationMark | Token::DoubleExclamationMark => Some(LOGICAL_NOT_WARNING),
             Token::Overlap => Some(
                 "'&&' is deprecated and will be removed in a future release. Please use AND instead",
             ),
@@ -837,6 +901,26 @@ mod source_syntax_warning_prefilter_tests {
                 "INSERT INTO t VALUES ('{}')",
                 payload.repeat(2048)
             )));
+        }
+    }
+
+    #[test]
+    fn source_syntax_simple_select_matches_tokenizer() {
+        for (sql, expected) in [
+            ("SELECT !a, !b, a != b, '中文!'", Some(2)),
+            ("SELECT a != '!' FROM t", Some(0)),
+            ("SELECT !!a", None),
+            ("SELECT !a && !b", None),
+            ("SELECT !a, BINARY b", None),
+            ("SELECT !a /* ! */", None),
+            ("SELECT !a, 'a\\'!'", None),
+            ("SELECT !a, 1--!b", None),
+        ] {
+            assert_eq!(super::simple_select_negations(sql, 0), expected);
+            if let Some(n) = expected {
+                super::emit_source_syntax_warnings(sql, 0);
+                assert_eq!(crate::engine::api::take_statement_warnings().len(), n);
+            }
         }
     }
 
@@ -2478,6 +2562,62 @@ fn text_shape_key_and_params(
     ))
 }
 
+// The general scanner erases numbers, including planning constants the
+// optimizer intentionally retains. A second, narrower candidate keeps all
+// code bytes intact and borrows UTF-8 boundaries from the SQL lexer. The
+// publisher must still prove both the parameter sequence and the entire AST.
+fn quoted_select_shape(
+    sql: &str,
+    bits: u16,
+) -> Option<(crate::engine::cache::ParsedStatementKey, Vec<Value>)> {
+    use crate::sql_lex::{segments, SqlLexMode, SqlSegmentKind};
+    if sql.len() > 4096 || !sql.contains('\'') || !select_keyword_prefix(sql) {
+        return None;
+    }
+    let sql = sql.trim_end().strip_suffix(';').unwrap_or(sql);
+    let mut shape = String::with_capacity(sql.len());
+    let mut params = Vec::new();
+    for segment in segments(
+        sql,
+        SqlLexMode::from_parser_bits(bits),
+        crate::parser::MYSQL_VERSION_ID,
+    ) {
+        let segment = segment.ok()?;
+        let part = sql.get(segment.range.clone())?;
+        match segment.kind {
+            SqlSegmentKind::Code if part.is_ascii() && !part.contains(['?', ';', '\\', '@']) => {
+                shape.push_str(part);
+            }
+            SqlSegmentKind::Quoted { quote: b'\'' } => {
+                let value = part.strip_prefix('\'')?.strip_suffix('\'')?;
+                // Reject introducers, joined/escaped strings and ambiguous
+                // token boundaries even if the first spelling was simple.
+                let before = shape.as_bytes().last()?;
+                if params.len() == 32
+                    || !(before.is_ascii_whitespace()
+                        || matches!(before, b'=' | b'<' | b'>' | b'(' | b','))
+                    || sql
+                        .as_bytes()
+                        .get(segment.range.end)
+                        .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b')' | b','))
+                    || value.contains(['\'', '\\', '\0'])
+                {
+                    return None;
+                }
+                params.push(Value::String(value.to_owned()));
+                shape.push('?');
+            }
+            _ => return None,
+        }
+    }
+    (!params.is_empty()).then(|| {
+        (
+            crate::engine::cache::ParsedStatementKey::quoted_select(&shape, bits),
+            params,
+        )
+    })
+}
+
 // LIMIT literals have an unsigned parser domain, unlike ordinary expression
 // literals. Preserve that domain when a proven placeholder shape is rebound.
 fn normalize_text_limit_params(statement: &Statement, params: &mut [Value]) -> bool {
@@ -3341,16 +3481,7 @@ impl StorageQueryEngine {
         }
         cap_direct_group_concat_limit_warnings(sql, &result);
         if result.is_ok() && finish_diagnostics {
-            // Source-syntax diagnostics belong to parsing/preparation and
-            // therefore precede DDL conversion or execution warnings in
-            // MySQL's condition area. We discover them after success so a
-            // rejected statement cannot leak deprecation warnings; splice
-            // them in front of warnings already produced by execution.
-            let execution_warnings = crate::engine::api::take_statement_warnings();
-            warn_successful_source_syntax(sql);
-            let syntax_warnings = crate::engine::api::take_statement_warnings();
-            crate::engine::api::append_statement_warnings(syntax_warnings);
-            crate::engine::api::append_statement_warnings(execution_warnings);
+            prepend_source_warnings(sql, crate::parser::current_parser_sql_mode_bits());
         }
         if !matches!(result, Ok(QueryResponse::StreamingResultSet(_))) {
             warning_scope.drain_to_local();
@@ -5727,15 +5858,23 @@ impl QueryEngine for StorageQueryEngine {
         let shaped = if sql.len() > TEXT_DML_SHAPE_MAX_BYTES {
             vector_text::lookup(self, session, sql, parser_mode_bits)
         } else {
-            text_shape_key_and_params(sql, parser_mode_bits).and_then(|(key, params)| {
-                self.statement_cache
-                    .get(&key)
-                    .filter(|statement| {
-                        !integer_range_text::is_template(statement)
-                            || integer_range_text::candidate(&self.db, session, statement, &params)
-                    })
-                    .map(|statement| (key, statement, params))
-            })
+            text_shape_key_and_params(sql, parser_mode_bits)
+                .and_then(|(key, params)| {
+                    self.statement_cache
+                        .get(&key)
+                        .filter(|statement| {
+                            !integer_range_text::is_template(statement)
+                                || integer_range_text::candidate(
+                                    &self.db, session, statement, &params,
+                                )
+                        })
+                        .map(|statement| (key, statement, params))
+                })
+                .or_else(|| {
+                    let (key, params) = quoted_select_shape(sql, parser_mode_bits)?;
+                    let statement = self.statement_cache.get(&key)?;
+                    Some((key, statement, params))
+                })
         };
         let (key, statement, mut params) = if let Some(shaped) = shaped {
             shaped
@@ -5959,6 +6098,7 @@ impl QueryEngine for StorageQueryEngine {
             }
             _ => None,
         };
+        let text_select = matches!(statement.as_ref(), Statement::Select(_));
         let statement = (*statement).clone();
         let auto_result = crate::engine::auto_param::AutoParamResult {
             params,
@@ -5975,6 +6115,12 @@ impl QueryEngine for StorageQueryEngine {
         };
         let result = result.and_then(|response| response.localize_timestamps(session));
         drop(_cancel_guard);
+        if result.is_ok() && text_select {
+            prepend_source_warnings(
+                sql,
+                crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode),
+            );
+        }
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         self.finish_or_observe_query(session, sql, started, metadata, result, Some(shape_sql))
     }
@@ -6213,6 +6359,12 @@ impl StorageQueryEngine {
             // The protocol retries these pre-execution conditions. They are
             // not completed failed SQL statements and must not be logged as such.
             return result;
+        }
+        if result.is_ok() && crate::engine::params::auto_parameterized_active() {
+            prepend_source_warnings(
+                sql,
+                crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode),
+            );
         }
         finish_statement_diagnostics(&self.db, session, preserve_warnings, &result);
         let mut result = self.finish_or_observe_query(
@@ -7549,19 +7701,18 @@ impl StorageQueryEngine {
             return None;
         }
         let parser_mode_bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
-        let Some((key, mut scanned_params)) = text_shape_key_and_params(sql, parser_mode_bits)
-        else {
-            return None;
-        };
-        // This equality is the authority boundary: a lexical candidate is
-        // published only when the complete parser + auto-parameterizer
-        // produced the same values in the same placeholder order.
-        if !normalize_text_limit_params(statement, &mut scanned_params)
-            || scanned_params != auto_result.params
-            || parse_statement(&key.sql).ok().as_ref() != Some(statement)
-        {
-            return None;
-        }
+        // Publish only when the parser and parameterizer agree with
+        // every extracted value, its position and the complete template.
+        let proven =
+            |(key, mut scanned): (crate::engine::cache::ParsedStatementKey, Vec<Value>)| {
+                (normalize_text_limit_params(statement, &mut scanned)
+                    && scanned == auto_result.params
+                    && parse_statement(&key.sql).ok().as_ref() == Some(statement))
+                .then_some(key)
+            };
+        let key = text_shape_key_and_params(sql, parser_mode_bits)
+            .and_then(proven)
+            .or_else(|| quoted_select_shape(sql, parser_mode_bits).and_then(proven))?;
         Some(
             self.statement_cache
                 .insert(key, Arc::new(statement.clone())),

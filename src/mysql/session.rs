@@ -4642,14 +4642,13 @@ where
         // SELECT uses the blocking pool and transaction admission below.
         let mut needs_txn_admission = false;
         let mut parsed_for_blocking = None;
-        if looks_like_inline_select_candidate(sql.as_str())
-            && !crate::engine::executor::source_syntax_warning_scan_required(
-                sql.as_str(),
-                crate::engine::api::parse_temporal_sql_mode_bits(&self.context.sql_mode),
-            )
-        {
+        if looks_like_inline_select_candidate(sql.as_str()) {
             let parser_mode_bits =
                 crate::engine::api::parse_temporal_sql_mode_bits(&self.context.sql_mode);
+            let needs_syntax = crate::engine::executor::source_syntax_warning_scan_required(
+                &sql,
+                parser_mode_bits,
+            );
             // Literal-heavy COM_QUERY clients rarely repeat exact bytes, but
             // do repeat a small set of parser-proven placeholder shapes. A
             // shape hit carries both AST and values; unlike the earlier
@@ -4741,15 +4740,30 @@ where
                     .map(|memo| (Arc::clone(&memo.statement), memo.execution_class, None))
             });
             let parsed_and_class = match cached {
+                // Only bound SELECTs can publish source diagnostics on both
+                // the compiled and fallback paths. Keep unbound reads and
+                // integer range restoration on the ordinary dispatcher.
+                Some((parsed, class, Some((params, shape))))
+                    if needs_syntax
+                        && matches!(parsed.as_ref(), Statement::Select(_))
+                        && !params.is_empty()
+                        && params
+                            .iter()
+                            .all(|v| matches!(v, crate::types::Value::String(_))) =>
+                {
+                    Some((parsed, class, Some((params, shape))))
+                }
+                _ if needs_syntax => None,
                 Some(value) => {
                     if value.2.is_none() {
                         self.engine.record_select_parse_cache_hit();
                     }
-                    Ok(value)
+                    Some(value)
                 }
                 None => self
                     .engine
                     .parse_cached_statement(&self.context, sql.as_str())
+                    .ok()
                     .map(|parsed| {
                         let execution_class = match parsed.as_ref() {
                             Statement::Select(select) => Some(
@@ -4766,7 +4780,7 @@ where
                         (parsed, execution_class, None)
                     }),
             };
-            if let Ok((parsed, execution_class, params)) = parsed_and_class {
+            if let Some((parsed, execution_class, params)) = parsed_and_class {
                 let lock_safe = read_avoids_txn_admission(&self.context, parsed.as_ref());
                 // A dynamic point estimate alone is insufficient. Require
                 // both an admitted single-table dependency and the engine's
