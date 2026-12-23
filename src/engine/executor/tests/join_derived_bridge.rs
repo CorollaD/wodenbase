@@ -1835,7 +1835,7 @@ fn derived_correlated_lookup_preserves_scalar_errors_and_snapshot() {
     let e = open_test_engine(dir.path());
     for sql in [
         "CREATE TABLE probes(k VARCHAR(16))",
-        "CREATE TABLE entries(id INT PRIMARY KEY,grp INT,k VARCHAR(16),rank_no INT,KEY by_grp(grp))",
+        "CREATE TABLE entries(id INT PRIMARY KEY,grp INT,k VARCHAR(16),rank_no INT,KEY by_grp(grp),KEY by_k(k))",
         "INSERT INTO probes VALUES ('a'),('b'),('C'),(NULL),('a')",
         "INSERT INTO entries VALUES(1,1,'a',5),(2,1,'b',8),(3,2,'a',9),(4,1,NULL,12)"
     ] { e.execute(sql).unwrap(); }
@@ -1862,6 +1862,11 @@ fn derived_correlated_lookup_preserves_scalar_errors_and_snapshot() {
     let start = probes.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(read(&mut session), before);
     assert!(probes.load(std::sync::atomic::Ordering::Relaxed) > start);
+    assert!(
+        crate::engine::executor::select::simple::BOUNDED_CORRELATED_INTERSECTIONS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+    );
     e.execute_with_session(&mut session, "BEGIN").unwrap();
     e.execute_with_session(&mut session, "UPDATE entries SET rank_no=10 WHERE id=1")
         .unwrap();

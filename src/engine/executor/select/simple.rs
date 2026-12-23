@@ -453,6 +453,49 @@ pub(super) fn bounded_correlated_lookup(
     {
         return Ok(None);
     }
+    let Some(mut ids) = candidate_ids(db, txn, schema, index, key)? else {
+        return Ok(None);
+    };
+    // A second equality may become indexable only after the outer row is
+    // bound. Intersect before visiting the heap and preserve driving order.
+    // A declined intersection still has the complete driving candidate set.
+    if !ids.is_empty() && stmt.query_hints.is_empty() && stmt.from[0].index_hints.is_empty() {
+        if let Some((other, key)) = correlated_index_key(schema, index, predicate, txn.snapshot_scn)
+        {
+            if let Some(mut matches) = candidate_ids(db, txn, schema, other, &key)? {
+                matches.sort_unstable();
+                ids.retain(|id| matches.binary_search(id).is_ok());
+                #[cfg(test)]
+                BOUNDED_CORRELATED_INTERSECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    #[cfg(test)]
+    BOUNDED_CORRELATED_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A single index key is only a necessary condition. Re-evaluate the
+    // complete predicate on snapshot-visible rows, retaining duplicates
+    // from different row IDs and scalar-subquery cardinality errors.
+    execute_fused_single_table_from_source(
+        db,
+        txn,
+        stmt,
+        plan,
+        (table.clone(), Some(ids), Some(predicate.clone())),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) static BOUNDED_CORRELATED_INTERSECTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn candidate_ids(
+    db: &Arc<Database>,
+    txn: TxnView,
+    schema: &TableSchema,
+    index: &IndexSchema,
+    key: &IndexKey,
+) -> Result<Option<Vec<RowId>>, QueryError> {
     db.check_index_read_view(schema, index, txn)?;
     let bound = IndexBound {
         key: key.clone(),
@@ -475,20 +518,92 @@ pub(super) fn bounded_correlated_lookup(
         }
         ids.extend(chunk);
     }
-    drop(cursor);
-    #[cfg(test)]
-    BOUNDED_CORRELATED_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // A single index key is only a necessary condition. Re-evaluate the
-    // complete predicate on snapshot-visible rows, retaining duplicates
-    // from different row IDs and scalar-subquery cardinality errors.
-    execute_fused_single_table_from_source(
-        db,
-        txn,
-        stmt,
-        plan,
-        (table.clone(), Some(ids), Some(predicate.clone())),
-        None,
-    )
+    Ok(Some(ids))
+}
+
+// Only an ordinary equality with a matching comparison domain is necessary
+// for every surviving row. No OR traversal, casts, partial or prefix keys.
+fn correlated_index_key<'a>(
+    schema: &'a TableSchema,
+    driver: &IndexSchema,
+    predicate: &Expr,
+    snapshot: u64,
+) -> Option<(&'a IndexSchema, IndexKey)> {
+    let mut terms = Vec::new();
+    crate::parser::boolean::collect_expr_conjuncts(predicate, &mut terms);
+    for term in terms {
+        let Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = term
+        else {
+            continue;
+        };
+        for (field, bound) in [(left, right), (right, left)] {
+            let Some(column) =
+                crate::planner::expr_column_name(field).and_then(|name| schema.live_column(name))
+            else {
+                continue;
+            };
+            let Expr::Function {
+                name,
+                args,
+                distinct: false,
+            } = bound.as_ref()
+            else {
+                continue;
+            };
+            let Some(Expr::Placeholder(slot)) = args.first() else {
+                continue;
+            };
+            let Some(value) = crate::engine::params::current_param(*slot) else {
+                continue;
+            };
+            let compatible = match (&column.data_type, &value) {
+                (
+                    crate::storage::DataTypeKind::VarChar { .. },
+                    Value::String(_) | Value::SmallString(_),
+                ) => {
+                    name == "__COLLATED_CONST"
+                        && matches!(args.as_slice(),
+                        [_,Expr::Literal(crate::parser::Literal::String(c)),Expr::Literal(crate::parser::Literal::Int(2))]
+                        if column.collation.as_ref().is_some_and(|inner|inner.eq_ignore_ascii_case(c)))
+                }
+                (ty, Value::Int(_)) => {
+                    ty.is_integer() && !column.unsigned && name == "__TYPED_CONST"
+                }
+                (ty, Value::UInt(_)) => {
+                    ty.is_integer() && column.unsigned && name == "__TYPED_CONST"
+                }
+                _ => false,
+            };
+            if !compatible {
+                continue;
+            }
+            let Some(other) = schema.iter_queryable_indexes().find(|i| {
+                i.name != driver.name
+                    && i.readable_from_scn <= snapshot
+                    && i.predicate.is_none()
+                    && !i.has_expression_parts()
+                    && !i.has_prefix_columns()
+                    && i.included_columns.is_empty()
+                    && !i.is_spatial()
+                    && !i.is_fulltext()
+                    && !i.is_vector()
+                    && matches!(i.columns.as_slice(),[c] if c.eq_ignore_ascii_case(&column.name))
+            }) else {
+                continue;
+            };
+            let key = crate::storage::KeyPart::from_column_value_with_collation(
+                &value,
+                &column.data_type,
+                column.collation.as_deref(),
+            );
+            return Some((other, IndexKey::from(vec![key])));
+        }
+    }
+    None
 }
 
 pub(crate) fn execute_fused_single_table_operator(
