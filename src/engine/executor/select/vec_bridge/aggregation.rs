@@ -369,7 +369,10 @@ pub(super) fn hash_agg_output_preflight_for_template(
                         vec_hash_agg::AggregateKind::Min | vec_hash_agg::AggregateKind::Max
                     ) =>
                 {
-                    schema.fields()[column].source.clone().nullable_aggregate()
+                    schema.fields()[column]
+                        .source
+                        .clone()
+                        .nullable_aggregate(result_type)
                 }
                 AggInputSpec::Expr(program)
                     if matches!(
@@ -379,7 +382,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
                 {
                     computed_batch_field(&program, "__agg_input", format!("v{slot_index}"))?
                         .source
-                        .nullable_aggregate()
+                        .nullable_aggregate(result_type)
                 }
                 _ => crate::types::ColumnSource::default(),
             };
@@ -468,7 +471,7 @@ pub(super) fn hash_agg_output_preflight_for_template(
                 |descriptor| descriptor.column_type(),
             );
             let mut source = if matches!(slot.name.to_ascii_uppercase().as_str(), "MIN" | "MAX") {
-                arg_source.nullable_aggregate()
+                arg_source.nullable_aggregate(result_type)
             } else if slot
                 .name
                 .eq_ignore_ascii_case(crate::parser::HIDDEN_FIRST_VALUE_FN)
@@ -1993,7 +1996,7 @@ pub(super) fn build_scalar_aggregate_kernel_stream<'a>(
                         if slot.name.eq_ignore_ascii_case("__HIDDEN_FIRST_VALUE") {
                             field.source.clone().nullable_field()
                         } else {
-                            field.source.clone().nullable_aggregate()
+                            field.source.clone().nullable_aggregate(field.column_type)
                         }
                     })
                     .unwrap_or_default()

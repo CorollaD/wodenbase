@@ -2938,15 +2938,8 @@ fn write_text_value_inner(
     }
 }
 
-// MySQL column-definition flags. Only type-derived flags (NUM/BLOB/BINARY)
-// are set from the ColumnType alone. Catalog-derived flags (NOT_NULL,
-// PRI_KEY, AUTO_INCREMENT, UNSIGNED) and the real schema/table/org names
-// require Column to carry its schema source — that is the remaining P0-7
-// work (a planner→protocol metadata flow touching ~139 Column construction
-// sites), tracked separately.
-// MySQL column-definition flags. See `include/mysql_com.h` in the
-// upstream tree. These mirror the upstream bit positions exactly so a
-// flag value computed here can be OR-ed into the wire packet verbatim.
+// MySQL column-definition flags. NUM_FLAG is a client-side classification
+// used by column_type_metadata, not a bit sent by the server.
 pub const NOT_NULL_FLAG: u16 = 0x0001;
 pub const PRI_KEY_FLAG: u16 = 0x0002;
 pub const UNIQUE_KEY_FLAG: u16 = 0x0004;
@@ -2961,6 +2954,7 @@ pub const TIMESTAMP_FLAG: u16 = 0x0400;
 pub const SET_FLAG: u16 = 0x0800;
 pub const NO_DEFAULT_VALUE_FLAG: u16 = 0x1000;
 pub const ON_UPDATE_NOW_FLAG: u16 = 0x2000;
+pub const PART_KEY_FLAG: u16 = 0x4000;
 pub const NUM_FLAG: u16 = 0x8000;
 /// `decimals = 0x1f` marks a floating-point column with a non-fixed number
 /// of decimals (MySQL's NOT_FIXED_DEC), as opposed to a DECIMAL's exact scale.
@@ -2986,10 +2980,10 @@ fn column_type_metadata(column_type: ColumnType) -> (u32, u8, u16) {
             let len = precision as u32 + if scale > 0 { 2 } else { 1 };
             (len, scale, NUM_FLAG | BINARY_FLAG)
         }
-        ColumnType::Date => (10, 0, BINARY_FLAG | UNSIGNED_FLAG),
-        ColumnType::Time => (10, 0, BINARY_FLAG | UNSIGNED_FLAG),
-        ColumnType::DateTime => (19, 0, BINARY_FLAG | UNSIGNED_FLAG),
-        ColumnType::Timestamp => (19, 0, BINARY_FLAG | UNSIGNED_FLAG),
+        ColumnType::Date => (10, 0, BINARY_FLAG),
+        ColumnType::Time => (10, 0, BINARY_FLAG),
+        ColumnType::DateTime => (19, 0, BINARY_FLAG),
+        ColumnType::Timestamp => (19, 0, BINARY_FLAG),
         // YEAR is reported as a 4-character display width per MySQL, and
         // is always unsigned (0 / 1901..=2155) — MySQL sets UNSIGNED_FLAG
         // on YEAR columns regardless of the column definition.
@@ -3118,7 +3112,20 @@ pub fn column_definition_packet_full_into_with_fallback(
                         | "CHECKSUM"
                 )
         );
-    let collation = if matches!(column_type, ColumnType::Json) {
+    // MySQL exposes direct temporal MIN/MAX as a character result with
+    // a temporal type code. Without result conversion its charset is latin1.
+    let temporal_extremum = source.temporal_extremum
+        && matches!(
+            column_type,
+            ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+        );
+    let collation = if temporal_extremum {
+        if fallback_collation == 0 {
+            crate::charset::collation_id("latin1_swedish_ci")
+        } else {
+            fallback_collation
+        }
+    } else if matches!(column_type, ColumnType::Json) {
         if source.org_table.is_empty() {
             DEFAULT_UTF8MB4_COLLATION
         } else {
@@ -3172,10 +3179,12 @@ pub fn column_definition_packet_full_into_with_fallback(
                 .map_or(1, |info| u32::from(info.max_len));
             field.single_byte_length.saturating_mul(width)
         }
-    } else if matches!(
-        source.wire_type,
-        Some(MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB)
-    ) && collation != BINARY_COLLATION
+    } else if (temporal_extremum
+        || matches!(
+            source.wire_type,
+            Some(MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB)
+        ))
+        && collation != BINARY_COLLATION
     {
         let width = crate::charset::resolve_collation_id(collation)
             .and_then(|info| crate::charset::resolve_charset(info.charset).ok())
@@ -3222,10 +3231,22 @@ pub fn column_definition_packet_full_into_with_fallback(
             ColumnType::VarString => MYSQL_TYPE_VAR_STRING,
         })
     });
-    // Source flags take precedence — they carry ENUM_FLAG / SET_FLAG /
-    // UNSIGNED_FLAG / NOT_NULL_FLAG / PRI_KEY_FLAG / AUTO_INCREMENT_FLAG
-    // computed from the catalog row. OR with type defaults so e.g. a
-    // BLOB column still reports BLOB_FLAG | BINARY_FLAG.
+    // A binary collation describes the encoding, not the BINARY attribute.
+    // Numeric SQL fields (including YEAR) have neither BINARY nor the
+    // client-synthesized NUM bit on the wire. Numeric expressions may carry
+    // BINARY. A materialized derived column is a field even without an origin.
+    let numeric = default_flags & NUM_FLAG != 0;
+    let numeric_expression = numeric
+        && source.org_table.is_empty()
+        && !source
+            .derived_origin
+            .as_ref()
+            .is_some_and(|origin| !origin.merged);
+    let default_flags = if numeric && !numeric_expression {
+        default_flags & !(NUM_FLAG | BINARY_FLAG)
+    } else {
+        default_flags & !NUM_FLAG
+    };
     let flags = if computed_lob {
         source.flags
     } else {
@@ -3242,12 +3263,19 @@ pub fn column_definition_packet_full_into_with_fallback(
             )
         {
             default_flags & !(UNSIGNED_FLAG | BINARY_FLAG)
-        } else if source.wire_type == Some(MYSQL_TYPE_DOUBLE) && source.org_table.is_empty() {
-            default_flags & !NUM_FLAG
         } else {
             default_flags
         };
         type_flags | source.flags
+    };
+    // Keep display attributes in the executor for materialization. Numeric
+    // expressions do not inherit a field's ZEROFILL display flag.
+    let flags = if temporal_extremum {
+        flags & !BINARY_FLAG
+    } else if numeric_expression {
+        flags & !ZEROFILL_FLAG
+    } else {
+        flags
     };
     // BIT uses binary charset without the string-oriented BINARY flag,
     // including catalog descriptors produced before expression refinement.

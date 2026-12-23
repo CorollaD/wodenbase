@@ -2161,12 +2161,16 @@ pub(in crate::engine::executor) fn single_table_result_columns(
                             .and_then(catalog_column_name)
                             .and_then(|column| table.column_index(column).ok())
                         {
+                            let column_type = table.result_type(index);
+                            let source = table.wire_column_source_with_alias(index, table_alias);
                             columns.push(Column {
                                 name: alias.clone().unwrap_or_else(|| expr_name(expr)),
-                                column_type: table.result_type(index),
-                                source: super::plan::min_max_column_source(
-                                    table.wire_column_source_with_alias(index, table_alias),
-                                ),
+                                column_type,
+                                source: if name.eq_ignore_ascii_case("__HIDDEN_FIRST_VALUE") {
+                                    source.nullable_field()
+                                } else {
+                                    source.nullable_aggregate(column_type)
+                                },
                             });
                             continue;
                         }

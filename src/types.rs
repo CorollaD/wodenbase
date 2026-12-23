@@ -77,6 +77,9 @@ pub struct ColumnSource {
     /// Published spelling belongs to a system-metadata result. This provenance
     /// survives computed projections without claiming a physical catalog origin.
     pub canonical_metadata_name: bool,
+    /// A direct temporal MIN/MAX expression has different protocol attributes from
+    /// its input field and from a materialized copy of the same value.
+    pub temporal_extremum: bool,
     /// Catalog wire representation when the execution type intentionally
     /// groups several SQL domains (e.g. BINARY/VARBINARY as byte vectors).
     pub wire_type: Option<u8>,
@@ -132,6 +135,14 @@ impl ColumnSource {
         self.canonical_metadata_name || self.derived_origin.as_ref().is_some_and(|o| o.merged)
     }
     pub(crate) fn publish_derived(&mut self, alias: &str, name: std::sync::Arc<str>, merged: bool) {
+        if !merged {
+            // A materialized result has no declared keys or automatic
+            // update behavior of its input tables.
+            use crate::mysql::protocol::{AUTO_INCREMENT_FLAG, ON_UPDATE_NOW_FLAG, TIMESTAMP_FLAG};
+            self.temporal_extremum = false;
+            self.flags &=
+                !(Self::KEY_FLAGS | AUTO_INCREMENT_FLAG | TIMESTAMP_FLAG | ON_UPDATE_NOW_FLAG);
+        }
         // Merging exposes the innermost visible table alias. A materialized
         // boundary uses the physical origin until a parent merges over it.
         let table = match &self.derived_origin {
@@ -152,23 +163,21 @@ impl ColumnSource {
         }));
     }
 
+    const KEY_FLAGS: u16 = crate::mysql::protocol::PRI_KEY_FLAG
+        | crate::mysql::protocol::UNIQUE_KEY_FLAG
+        | crate::mysql::protocol::MULTIPLE_KEY_FLAG
+        | crate::mysql::protocol::PART_KEY_FLAG;
+
     /// A field selected by an internal grouping slot keeps its native domain.
     pub(crate) fn nullable_field(mut self) -> Self {
-        use crate::mysql::protocol::{
-            AUTO_INCREMENT_FLAG, MULTIPLE_KEY_FLAG, NOT_NULL_FLAG, NO_DEFAULT_VALUE_FLAG,
-            PRI_KEY_FLAG, UNIQUE_KEY_FLAG,
-        };
-        self.flags &= !(NOT_NULL_FLAG
-            | PRI_KEY_FLAG
-            | UNIQUE_KEY_FLAG
-            | MULTIPLE_KEY_FLAG
-            | AUTO_INCREMENT_FLAG
-            | NO_DEFAULT_VALUE_FLAG);
+        use crate::mysql::protocol::{AUTO_INCREMENT_FLAG, NOT_NULL_FLAG, NO_DEFAULT_VALUE_FLAG};
+        self.flags &=
+            !(NOT_NULL_FLAG | Self::KEY_FLAGS | AUTO_INCREMENT_FLAG | NO_DEFAULT_VALUE_FLAG);
         self
     }
     /// MIN/MAX preserve result representation, but produce an expression,
     /// without a catalog field identity or native ENUM/SET ordinal domain.
-    pub(crate) fn nullable_aggregate(mut self) -> Self {
+    pub(crate) fn nullable_aggregate(mut self, column_type: ColumnType) -> Self {
         use crate::mysql::protocol::{ENUM_FLAG, MYSQL_TYPE_STRING, SET_FLAG};
         if self.flags & (ENUM_FLAG | SET_FLAG) != 0 {
             self.wire_type = Some(MYSQL_TYPE_STRING);
@@ -178,8 +187,15 @@ impl ColumnSource {
         self.org_table.clear();
         self.org_name.clear();
         self.derived_origin = None;
+        self.temporal_extremum = matches!(
+            column_type,
+            ColumnType::Date | ColumnType::Time | ColumnType::DateTime | ColumnType::Timestamp
+        );
         self = self.nullable_field();
-        self.flags &= !(ENUM_FLAG | SET_FLAG);
+        self.flags &= !(ENUM_FLAG
+            | SET_FLAG
+            | crate::mysql::protocol::TIMESTAMP_FLAG
+            | crate::mysql::protocol::ON_UPDATE_NOW_FLAG);
         self.enum_set_values = None;
         self
     }
