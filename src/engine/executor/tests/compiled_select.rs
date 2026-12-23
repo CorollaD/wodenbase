@@ -2725,7 +2725,14 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
     let PreparedSelectMemoState::Ready(memo) = &state else {
         panic!("prepared memo")
     };
-    let check = |value: &Value| {
+    engine.remember_direct_select(&std::sync::Arc::from(sql), &parsed, memo, 4096);
+    let fresh = engine
+        .try_prepare_direct_select(&mut SessionContext::default(), sql, 1, None)
+        .unwrap()
+        .unwrap()
+        .initial_memo
+        .unwrap();
+    let validate = |memo: &crate::engine::api::PreparedSelectMemo, value: &Value| {
         let mut suffix = None;
         let valid = crate::engine::executor::compiled_select::memo_matches_execution(
             engine.db_for_tests(),
@@ -2737,6 +2744,12 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
         );
         (valid, suffix.is_some())
     };
+    assert_eq!(validate(&fresh, &hot), (false, true));
+    assert!(fresh.selectivity_sample.get().is_none());
+    assert_eq!(validate(&fresh, &rare), (true, true));
+    assert_eq!(validate(&fresh, &rare), (true, false));
+    assert_eq!(validate(&fresh, &hot), (false, true));
+    let check = |value: &Value| validate(memo, value);
     assert_eq!(check(&rare), (true, false));
     assert_eq!(check(&hot), (false, true));
     assert!(!check(&Value::Int(1)).0);
@@ -2761,7 +2774,7 @@ fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
             let PreparedSelectMemoState::Ready(memo) = fresh else {
                 panic!("prepared memo")
             };
-            assert!(memo.selectivity_sample.is_none());
+            assert!(matches!(memo.selectivity_sample.get(), Some(None)));
         }
     }
 }
@@ -2894,7 +2907,7 @@ fn reprepare_select_fresh_connection_only_borrows_the_physical_plan() {
     let fresh = open(&mut b).expect("shortcut");
     assert!(!std::sync::Arc::ptr_eq(&memo, &fresh));
     assert!(std::sync::Arc::ptr_eq(&memo.compiled, &fresh.compiled));
-    assert!(fresh.selectivity_sample.is_none());
+    assert!(fresh.selectivity_sample.get().is_none());
     assert!(fresh.alternates.lock().is_empty());
     assert_eq!(
         fresh

@@ -462,7 +462,7 @@ pub(super) fn compile_prepared_select_from_memo(
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         alternates: parking_lot::Mutex::new(Vec::new()),
         selectivity_static: std::sync::OnceLock::new(),
-        selectivity_sample,
+        selectivity_sample: std::sync::OnceLock::from(selectivity_sample),
         selectivity_vector_dependency,
     })
 }
@@ -575,7 +575,7 @@ impl PrepareShortcuts {
             authorized_auth_epoch: Default::default(),
             alternates: Default::default(),
             selectivity_static: Default::default(),
-            selectivity_sample: None,
+            selectivity_sample: Default::default(),
             selectivity_vector_dependency: Default::default(),
         };
         memo_catalog_is_valid(db, &memo, epoch).then(|| Arc::new(memo))
@@ -704,9 +704,12 @@ fn current_parameter_signature_matches(
 ) -> bool {
     // Catalog and session guards have already passed. Reuse only the
     // selectivity tier, still checking domain and LIMIT/OFFSET classes.
-    let suffix = if let Some(sample) = memo.selectivity_sample.as_ref().filter(|sample| {
-        sample.catalog_epoch == db.catalog_publication_epoch() && sample.bindings == params
-    }) {
+    let sample = memo.selectivity_sample.get();
+    let epoch = db.catalog_publication_epoch();
+    let suffix = if let Some(sample) = sample
+        .and_then(Option::as_ref)
+        .filter(|sample| sample.catalog_epoch == epoch && sample.bindings == params)
+    {
         &memo.parameter_plan_signature[sample.suffix_start..]
     } else if has_parameter_independent_cardinality(&memo.compiled)
         || *memo.selectivity_static.get_or_init(|| {
@@ -726,12 +729,25 @@ fn current_parameter_signature_matches(
             })
             .as_str()
     };
-    crate::engine::auto_param::parameter_plan_signature_matches(
+    let matches = crate::engine::auto_param::parameter_plan_signature_matches(
         &memo.presentation_select,
         params,
         &memo.parameter_plan_signature,
         suffix,
-    )
+    );
+    // Only the first matching execution of a detached plan can populate
+    // its local sample. A rejected binding must never seed this shortcut.
+    if matches
+        && sample.is_none()
+        && !suffix.is_empty()
+        && memo.selectivity_vector_dependency.get() == Some(&false)
+    {
+        let start = memo.parameter_plan_signature.len() - suffix.len();
+        let _ = memo
+            .selectivity_sample
+            .set(capture_selectivity_sample(epoch, start, params));
+    }
+    matches
 }
 
 /// A unique probe or a residual-free range with a fixed ordered row goal

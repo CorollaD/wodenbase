@@ -2042,7 +2042,9 @@ pub struct PreparedSelectMemo {
     /// `presentation_select`; valid for as long as the memo's catalog
     /// dependencies, which are revalidated first on every EXECUTE.
     pub(crate) selectivity_static: std::sync::OnceLock<bool>,
-    pub(crate) selectivity_sample: Option<Box<SelectivitySample>>,
+    /// A shortcut starts unbound. Populate once with this handle's own
+    /// first validated sample, never with a different client's values.
+    pub(crate) selectivity_sample: std::sync::OnceLock<Option<Box<SelectivitySample>>>,
     /// `has_vector_cost_dependency(presentation_select)`, memoized for the
     /// per-EXECUTE selectivity signature.
     pub(crate) selectivity_vector_dependency: std::sync::OnceLock<bool>,
