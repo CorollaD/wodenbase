@@ -6063,13 +6063,9 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
             } else {
                 let schema = db.table(&source.name)?;
                 let table = crate::planner::PlanTable::new(schema.id, schema, source.alias.clone());
-                for position in 0..table.schema.columns.len() {
-                    plan::push_table_fields(
-                        &mut fields,
-                        &table,
-                        Some(std::slice::from_ref(&position)),
-                    );
-                }
+                // Use the scan's logical order and exclude dropped slots.
+                // Invisible fields remain addressable by explicit name.
+                plan::push_table_fields(&mut fields, &table, None);
             }
             if let Some(kind) = join_type {
                 plan::mark_outer_join_fields(&mut fields, start, kind);

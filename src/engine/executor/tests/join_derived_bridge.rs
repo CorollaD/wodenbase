@@ -1943,6 +1943,25 @@ fn derived_left_join_binding_preserves_fields_without_physical_search() {
         );
         assert_eq!(fields[1].source.flags & NOT_NULL_FLAG, 0, "{sql}");
     }
+    engine
+        .execute("ALTER TABLE readings ADD COLUMN retired INT")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE readings DROP COLUMN retired")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE readings ADD COLUMN head_col INT FIRST")
+        .unwrap();
+    let stmt =
+        parse("SELECT l.*,r.*,r.extra FROM test.readings l LEFT JOIN test.readings r ON l.k=r.k");
+    let fields = describe_select_columns(db, &stmt).unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["head_col", "k", "v", "head_col", "k", "v", "extra"]
+    );
     trace::clear_connection(connection);
 }
 
