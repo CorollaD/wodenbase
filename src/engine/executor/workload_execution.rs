@@ -329,17 +329,20 @@ impl StorageQueryEngine {
     // cloning, auto-parameterizing and fingerprinting the whole query twice.
     // This ticket carries syntax only. Dispatch still has to acquire MDL,
     // authorize and bind the live tables after admission.
-    fn derived_text_admission(
+    fn derived_select_admission(
         &self,
         session: &mut SessionContext,
         sql: &str,
         source: &Arc<Statement>,
+        text: bool,
     ) -> Result<Option<Arc<PreparedExecution>>, QueryError> {
         let Statement::Select(select) = source.as_ref() else {
             return Ok(None);
         };
         if !select.joins.iter().any(|j| j.derived.is_some())
-            || !tx::can_use_read_only_select(session, select)
+            || !(text && tx::can_use_read_only_select(session, select)
+                || select::extremum_join::candidate(select)
+                    && tx::can_use_prepared_read(session, tx::select_has_locking_read(select)))
             || transaction_progress(session)
             || crate::engine::ai::sql::statement_has_ai(source)
             || crate::engine::http::statement_has_http(source)
@@ -347,7 +350,13 @@ impl StorageQueryEngine {
         {
             return Ok(None);
         }
-        let endpoint = select::extremum_join::endpoint_table(&self.db, session, select);
+        // Client bindings are not active yet. Never use a previous binding
+        // to prove a single endpoint or retain it in the admission ticket.
+        let endpoint = if text {
+            select::extremum_join::endpoint_table(&self.db, session, select)
+        } else {
+            None
+        };
         let cost = endpoint
             .as_ref()
             .map(|table| estimate_locking_point_cost(&self.db, table));
@@ -362,7 +371,9 @@ impl StorageQueryEngine {
             execution.deps = vec![dep];
         }
         execution.timeout_ms = dispatch::query_deadline_ms(source, session);
-        *execution.original_source.get_mut() = Some(Arc::clone(source));
+        if text {
+            *execution.original_source.get_mut() = Some(Arc::clone(source));
+        }
         Ok(Some(prepared))
     }
 
@@ -410,6 +421,11 @@ impl StorageQueryEngine {
                 .prepare_transaction_progress(session, sql, parsed)
                 .map(Some);
         }
+        if let Some(source) = parsed {
+            if let Some(execution) = self.derived_select_admission(session, sql, source, false)? {
+                return Ok(Some(execution));
+            }
+        }
         let mode = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
         if let Some((source, parser_mode, epoch, cost)) = &session.workload_constant {
             if source.as_ref() == sql
@@ -437,7 +453,9 @@ impl StorageQueryEngine {
                 Some(self.statement_cache.insert(key, Arc::new(rebound)))
             });
             if let Some(source) = source {
-                if let Some(execution) = self.derived_text_admission(session, sql, &source)? {
+                if let Some(execution) =
+                    self.derived_select_admission(session, sql, &source, true)?
+                {
                     self.db.record_select_parse_cache_hit();
                     return Ok(Some(execution));
                 }
@@ -745,7 +763,7 @@ impl StorageQueryEngine {
             }
         };
         if parsed.is_none() && params.is_empty() && owned_params.is_none() {
-            if let Some(execution) = self.derived_text_admission(session, sql, &source)? {
+            if let Some(execution) = self.derived_select_admission(session, sql, &source, true)? {
                 let bits = crate::engine::api::parse_temporal_sql_mode_bits(&session.sql_mode);
                 session.derived_text = DerivedText::compile(sql, &source, bits);
                 return Ok(Some(execution));

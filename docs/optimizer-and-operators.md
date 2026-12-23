@@ -269,19 +269,26 @@ expressions, or a comparison requiring a different collation can prevent
 the rewrite. Permissive grouping still provides no guarantee about which
 row supplies a nonaggregated column.
 
-An autocommit read can fuse a join to a derived `MIN` or `MAX` over
-the same table when both inputs have the same equality-constrained index
-prefix. The join must match every group key and the signed integer
+A consistent read at READ COMMITTED or REPEATABLE READ can fuse a join
+to a derived `MIN` or `MAX` over the same table when both inputs have
+the same equality-constrained index prefix. The join must match every group key and the signed integer
 extremum. The operator keeps all ties and excludes NULL equality keys.
 It can also evaluate a second scalar extremum over the first set of ties
 and probe a unique right-hand table for an optional left join. A unique
 two-column index can supply a single visible endpoint directly.
 
-The executor checks the prefix against the current read view. Unsupported
+Client prepared statements can bind a VARCHAR prefix or a signed integer
+prefix or bound. The executor checks types, character repertoire and
+agreement between repeated predicates on each execution. NULL bindings
+and comparisons requiring implicit conversion use the general plan.
+
+Within a transaction, the operator uses the statement snapshot at READ
+COMMITTED and the pinned snapshot at REPEATABLE READ. It retains visibility
+of the transaction's own writes. Locking reads, unsupported
 expressions, oversized candidate sets and insufficient working memory
 use the general derived-table plan. A session can reuse column descriptors
-across reads of the same schema and projection. Within one snapshot a
-session can also reuse the location of a unique endpoint for the same
+across reads of the same schema and projection. Within one read-only
+snapshot a session can also reuse the location of a unique endpoint for the same
 key and direction. The executor reads the visible row again, verifies
 the key, and repeats the index lookup if validation fails. No row
 payload is cached. Static EXPLAIN describes the general plan. TREE and JSON

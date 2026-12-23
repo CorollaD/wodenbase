@@ -681,7 +681,10 @@ fn execute_explain_inner(
     if analyze
         && matches!(format, ExplainFormat::Tree | ExplainFormat::Json)
         && select.joins.iter().any(|j| j.derived.is_some())
-        && super::super::tx::can_use_read_only_select(session, &select)
+        && super::super::tx::can_use_prepared_read(
+            session,
+            super::super::tx::select_has_locking_read(&select),
+        )
     {
         let (txn, _guard) = read_view_for_analyze(db, session)?;
         let started = std::time::Instant::now();

@@ -12673,30 +12673,27 @@ fn run_select_response(
     if select_has_window_functions(&stmt) {
         return execute_select_with_window(db, session, stmt, registry);
     }
-    if can_use_read_only_select(session, &stmt) {
-        let (txn, _snapshot_guard) = tx::autocommit_read_only_view_with_guard(db, session);
-        if let Some(response) =
-            super::select::extremum_join::execute(db, txn, &stmt, &mut session.extremum_projection)?
-        {
-            return Ok(response);
-        }
-        if crate::storage::lock_waits_nonblocking()
-            && stmt.joins.iter().any(|j| j.derived.is_some())
-        {
-            // Never plan an unbounded derived fallback on a reactor after a
-            // catalog change, admission miss or speculative budget decline.
-            return Err(crate::storage::lock_would_block_error());
-        }
-        execute_select(db, txn, stmt, registry)
+    // Probe and fallback must share one view and its purge guard. Lazy
+    // transactions refresh RC on each statement and pin RR on the first read.
+    let (txn, _snapshot_guard) = if can_use_read_only_select(session, &stmt) {
+        let (txn, guard) = tx::autocommit_read_only_view_with_guard(db, session);
+        (txn, Some(guard))
     } else if can_use_lazy_read_only_transaction_select(session, &stmt) {
-        // RR reuses the transaction's read view (pinned on the first
-        // consistent read) so repeated SELECTs are stable across
-        // intervening commits; RC takes a fresh snapshot per statement.
-        let (txn, _snapshot_guard) = tx::lazy_read_only_transaction_view_with_guard(db, session);
-        execute_select(db, txn, stmt, registry)
+        tx::lazy_read_only_transaction_view_with_guard(db, session)
     } else {
-        execute_select_in_transaction(db, session, stmt, registry)
+        return execute_select_in_transaction(db, session, stmt, registry);
+    };
+    if let Some(response) =
+        super::select::extremum_join::execute(db, txn, &stmt, &mut session.extremum_projection)?
+    {
+        return Ok(response);
     }
+    if crate::storage::lock_waits_nonblocking() && stmt.joins.iter().any(|j| j.derived.is_some()) {
+        // Never plan an unbounded derived fallback on a reactor after a
+        // catalog change, admission miss or speculative budget decline.
+        return Err(crate::storage::lock_would_block_error());
+    }
+    execute_select(db, txn, stmt, registry)
 }
 
 fn execute_select_calc_found_rows(

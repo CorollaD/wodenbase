@@ -1148,6 +1148,159 @@ fn extremum_join_ties_nulls_and_rebinding() {
 }
 
 #[test]
+fn extremum_join_prepared_rechecks_each_domain() {
+    use crate::engine::api::QueryEngine;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE scores (id INT PRIMARY KEY, team VARCHAR(20), points INT, seq INT, KEY k(team,seq))").unwrap();
+    e.execute("INSERT INTO scores VALUES (1,'甲',3,8),(2,'甲',4,1),(3,'甲',4,2),(4,'甲',4,2),(5,'B',5,NULL),(6,'B',1,4),(7,'C',NULL,8),(8,'D',7,9)").unwrap();
+    let domain = " FROM scores r, (SELECT MAX(m.points) AS z FROM scores m WHERE m.team=?) d WHERE r.team=? AND r.points=d.z";
+    let sql = format!("SELECT id{domain} AND r.seq=(SELECT MAX(r.seq){domain})");
+    let mut session = SessionContext::default();
+    let parsed = e.prepare_cached(&mut session, &sql, 4).unwrap();
+    let run = |session: &mut SessionContext, values: Vec<Value>| {
+        let result = crate::engine::params::with_params(values, || {
+            e.execute_prepared_statement(session, &sql, (*parsed).clone())
+                .unwrap()
+                .and_then(QueryResponse::materialize)
+        })
+        .unwrap();
+        let mut ids = rows_of(result)
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int(id) => id,
+                _ => panic!(),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    };
+    let key = |s: &str| Value::String(s.to_owned());
+    let before = e.db_for_tests().storage_status().select_operator_compiles;
+    assert_eq!(run(&mut session, vec![key("甲"); 4]), [3, 4]);
+    e.execute_with_session(&mut session, "SET autocommit=0")
+        .unwrap();
+    for s in ["B", "C", "missing"] {
+        assert!(run(&mut session, vec![key(s); 4]).is_empty());
+    }
+    assert_eq!(run(&mut session, vec![key("D"); 4]), [8]);
+    assert_eq!(
+        before,
+        e.db_for_tests().storage_status().select_operator_compiles
+    );
+    // Rebinding just one occurrence must invalidate the common domain.
+    for i in 0..4 {
+        let mut values = vec![key("甲"); 4];
+        values[i] = key("D");
+        assert!(run(&mut session, values).is_empty(), "parameter {i}");
+    }
+    assert!(run(&mut session, vec![Value::Null; 4]).is_empty());
+    assert!(e.db_for_tests().storage_status().select_operator_compiles > before);
+    assert_eq!(run(&mut session, vec![key("甲"); 4]), [3, 4]);
+    e.execute_with_session(&mut session, "ROLLBACK").unwrap();
+}
+
+#[test]
+fn extremum_join_prepared_integer_prefix_and_range() {
+    use crate::engine::api::QueryEngine;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE ranks (id INT PRIMARY KEY, k INT, rev BIGINT, UNIQUE KEY uq(k,rev))")
+        .unwrap();
+    e.execute("INSERT INTO ranks VALUES (1,7,-5),(2,7,0),(3,7,10),(4,8,2)")
+        .unwrap();
+    let sql = "SELECT r.id FROM ranks r JOIN (SELECT MAX(rev) AS mx FROM ranks WHERE k=? AND rev<=?) d ON r.rev=d.mx WHERE r.k=?";
+    let mut session = SessionContext::default();
+    let parsed = e.prepare_cached(&mut session, sql, 3).unwrap();
+    let mut run = |key: Value, bound: Value| {
+        rows_of(
+            crate::engine::params::with_params(vec![key.clone(), bound, key], || {
+                e.execute_prepared_statement(&mut session, sql, (*parsed).clone())
+                    .unwrap()
+                    .and_then(QueryResponse::materialize)
+            })
+            .unwrap(),
+        )
+    };
+    let before = e.db_for_tests().storage_status().select_operator_compiles;
+    assert_eq!(
+        run(Value::UInt(7), Value::Int(-1)),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        run(Value::Int(7), Value::UInt(0)),
+        vec![vec![Value::Int(2)]]
+    );
+    assert_eq!(
+        run(Value::Int(7), Value::Int(i64::MAX)),
+        vec![vec![Value::Int(3)]]
+    );
+    assert!(run(Value::Int(8), Value::Int(1)).is_empty());
+    assert_eq!(
+        before,
+        e.db_for_tests().storage_status().select_operator_compiles
+    );
+    // Numeric text needs the general comparison semantics.
+    assert_eq!(
+        run(Value::String("07".into()), Value::Int(10)),
+        vec![vec![Value::Int(3)]]
+    );
+    assert!(e.db_for_tests().storage_status().select_operator_compiles > before);
+}
+
+#[test]
+fn extremum_join_transaction_snapshot_and_own_writes() {
+    for isolation in ["READ COMMITTED", "REPEATABLE READ"] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open_test_engine(dir.path());
+        e.execute(
+            "CREATE TABLE versions (id INT PRIMARY KEY, team INT, rev INT, UNIQUE KEY k(team,rev))",
+        )
+        .unwrap();
+        e.execute("INSERT INTO versions VALUES (1,7,5),(2,7,4)")
+            .unwrap();
+        let sql="SELECT id FROM versions r, (SELECT MIN(rev) AS z FROM versions WHERE team=7) d WHERE r.team=7 AND r.rev=d.z";
+        let mut reader = SessionContext::default();
+        let mut run = |s: &str| e.execute_with_session(&mut reader, s).unwrap();
+        let id = |r| rows_of(r)[0][0].clone();
+        run(&format!(
+            "SET SESSION TRANSACTION ISOLATION LEVEL {isolation}"
+        ));
+        run("START TRANSACTION READ ONLY");
+        let before = e.db_for_tests().storage_status().select_operator_compiles;
+        assert_eq!(id(run(sql)), Value::Int(2));
+        e.execute("INSERT INTO versions VALUES (3,7,3)").unwrap();
+        let expected = if isolation == "READ COMMITTED" { 3 } else { 2 };
+        assert_eq!(id(run(sql)), Value::Int(expected));
+        assert_eq!(
+            before,
+            e.db_for_tests().storage_status().select_operator_compiles
+        );
+        run("COMMIT");
+        run("BEGIN");
+        assert_eq!(id(run(sql)), Value::Int(3));
+        run("INSERT INTO versions VALUES (4,7,2)");
+        let before = e.db_for_tests().storage_status().select_operator_compiles;
+        assert_eq!(id(run(sql)), Value::Int(4));
+        assert_eq!(
+            before,
+            e.db_for_tests().storage_status().select_operator_compiles
+        );
+        let plan = rows_of(run(&format!("EXPLAIN ANALYZE {sql}")))[0][0].to_display_string();
+        assert!(plan.contains("Bounded index extremum join"), "{plan}");
+        run("SAVEPOINT sp");
+        run("UPDATE versions SET rev=1 WHERE id=1");
+        assert_eq!(id(run(sql)), Value::Int(1));
+        run("DELETE FROM versions WHERE id=1");
+        assert_eq!(id(run(sql)), Value::Int(4));
+        run("ROLLBACK TO SAVEPOINT sp");
+        assert_eq!(id(run(sql)), Value::Int(4));
+        run("ROLLBACK");
+        assert_eq!(id(run(sql)), Value::Int(3));
+    }
+}
+
+#[test]
 fn extremum_join_grouped_with_optional_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let e = open_test_engine(dir.path());

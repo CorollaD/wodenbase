@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, HashSet};
 
 const MAX_CANDIDATES: usize = 256;
 const MAX_BYTES: usize = 2 << 20;
+// Bound speculative copies while comparing repeated prefix parameters.
+const MAX_PREFIX_BYTES: usize = 64 * 1024;
 
 fn plain(s: &Select) -> bool {
     s.from.len() == 1
@@ -87,11 +89,44 @@ fn terms<'a>(e: &'a Expr, out: &mut Vec<(&'a Expr, BinaryOp, &'a Expr)>) -> Opti
     Some(())
 }
 
-fn literal(e: &Expr) -> Option<Value> {
+// Client bindings have connection character-set provenance. Only accept
+// values that can be compared in the indexed column's domain without
+// implicit conversions. Leave conversion errors and warnings to dispatch.
+// Never treat a correlated column appended to a binding as a constant.
+fn literal(e: &Expr, table: &TableSchema, column: usize) -> Option<Value> {
     match e {
         Expr::Literal(_) => planner::expr_literal_value(e),
         Expr::Placeholder(i) if crate::engine::params::auto_parameterized_active() => {
             crate::engine::params::current_param(*i)
+        }
+        Expr::Placeholder(i) if crate::engine::params::user_parameter_active(*i) => {
+            crate::engine::params::with_current_param(*i, |param| {
+                let value = param?;
+                let col = &table.columns[column];
+                match value {
+                    Value::Int(_) if integer(table, column) => Some(value.clone()),
+                    Value::UInt(v) if integer(table, column) => {
+                        i64::try_from(*v).ok().map(Value::Int)
+                    }
+                    Value::String(_) | Value::SmallString(_)
+                        if matches!(col.data_type, DataTypeKind::VarChar { .. }) =>
+                    {
+                        let text = crate::types::value_str(value)?;
+                        let id =
+                            crate::engine::expr_program::resolve_column_collation_id(table, col)?;
+                        let collation = crate::charset::resolve_collation_id_checked(id).ok()?;
+                        if text.len() > MAX_PREFIX_BYTES || collation.charset == "binary" {
+                            return None;
+                        }
+                        if !text.is_ascii() {
+                            crate::charset::validate_text_for_charset(collation.charset, text)
+                                .ok()?;
+                        }
+                        Some(Value::String(text.to_owned()))
+                    }
+                    _ => None,
+                }
+            })
         }
         _ => None,
     }
@@ -210,7 +245,7 @@ fn winners<'a>(
     let (mut prefix, mut bound) = (None, None);
     for (lhs, op, rhs) in predicates {
         let i = col(lhs)?;
-        match (op, literal(rhs)?) {
+        match (op, literal(rhs, t, i)?) {
             (BinaryOp::Eq, v @ Value::String(_))
                 if prefix.is_none()
                     && matches!(t.columns[i].data_type, DataTypeKind::VarChar { .. }) =>
@@ -302,7 +337,7 @@ fn winners<'a>(
                 return None;
             }
             continue;
-        } else if i != prefix || literal(rhs)? != value {
+        } else if i != prefix || literal(rhs, t, i)? != value {
             return None;
         }
         matched.push(i);
@@ -780,6 +815,11 @@ pub(in crate::engine::executor) fn execute(
     cache: &mut Option<Arc<Projection>>,
 ) -> Result<Option<QueryResponse>, QueryError> {
     if !s.joins.iter().any(|j| j.derived.is_some())
+        || !matches!(
+            txn.isolation,
+            crate::storage::IsolationLevel::ReadCommitted
+                | crate::storage::IsolationLevel::RepeatableRead
+        )
         || txn.dirty_read
         || txn.historical
         || force_streaming_response_active()

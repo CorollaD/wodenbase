@@ -5134,8 +5134,8 @@ impl QueryEngine for StorageQueryEngine {
                 (result, QueryLogMetadata::default())
             }
             Statement::Select(select)
-                if tx::can_use_read_only_select(session, select)
-                    && select::extremum_join::candidate(select) =>
+                if select::extremum_join::candidate(select)
+                    && tx::can_use_prepared_read(session, tx::select_has_locking_read(select)) =>
             {
                 // Keep exact COM_QUERY literals. A contended retry can reparse
                 // the source instead of copying a wide projection twice.
