@@ -707,8 +707,10 @@ fn execute_explain_inner(
             )));
         }
     }
-    prepare_select_for_planning(db, &mut select)?;
-    if session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted {
+    let consistent_read =
+        session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted;
+    prepare_select_for_read(db, &mut select, consistent_read)?;
+    if consistent_read {
         crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut select);
     }
     if analyze
@@ -2071,6 +2073,7 @@ fn plan_cte_inner_for_explain(
                 &mut warnings,
                 inline_derived,
                 is_lossy,
+                false,
             ) {
                 return Some((plan, warnings));
             }
@@ -2324,6 +2327,7 @@ fn plan_body_for_explain<'q>(
             &mut warnings,
             body_inline,
             body_is_lossy,
+            false,
         ) {
             return Ok((plan, warnings, true));
         }
@@ -2811,6 +2815,18 @@ fn explain_select_node(
         return Ok(decode_explain_rs(rs));
     }
     if needs_multi_source_explain(select) {
+        // A nested block reached via traditional EXPLAIN has not passed
+        // through the top-level preparation used by TREE and ANALYZE.
+        if select
+            .joins
+            .iter()
+            .filter_map(|j| j.derived.as_ref()?.as_select())
+            .any(|s| !s.group_by.is_empty())
+        {
+            let mut prepared = select.clone();
+            prepare_select_for_read(db, &mut prepared, true)?;
+            return explain_multi_source_select(db, &prepared);
+        }
         return explain_multi_source_select(db, select);
     }
     if select.derived.is_some() {
@@ -2859,6 +2875,7 @@ fn explain_multi_source_select(
                 &mut warnings,
                 &mut inputs,
                 &mut false,
+                true,
             )?;
             let mut rows = planner::explain_rows(&body);
             for row in &mut rows {
@@ -3736,6 +3753,7 @@ fn plan_select_with_inline_derived_for_explain(
     warnings: &mut Vec<String>,
     inline_derived: &mut Vec<(String, InlineDerivedSelect)>,
     is_lossy: &mut bool,
+    consistent_read: bool,
 ) -> Result<planner::PhysicalPlan, QueryError> {
     let _rrf_window = super::hybrid::window_for_select(db, select)?;
     use crate::engine::api::CteResult;
@@ -3877,7 +3895,7 @@ fn plan_select_with_inline_derived_for_explain(
         let mut prepared = inner;
         // VALUES and table functions also produce relations. Register
         // their plan and materialization in the same scope as the stub.
-        prepare_select_for_planning(db, &mut prepared)?;
+        prepare_select_for_read(db, &mut prepared, consistent_read)?;
         let inner_plan = plan_select_with_inline_derived_for_explain(
             db,
             &mut prepared,
@@ -3885,6 +3903,7 @@ fn plan_select_with_inline_derived_for_explain(
             warnings,
             inline_derived,
             is_lossy,
+            consistent_read,
         )?;
         let est = planner::estimated_rows(&inner_plan);
         if let Some(existing) = super::cte::lookup_cte(&key) {
@@ -3955,6 +3974,7 @@ fn explain_analyze_join_derived_formatted(
             &mut hint_warnings,
             &mut inline_derived,
             &mut is_lossy,
+            session.effective_isolation() != crate::storage::IsolationLevel::ReadUncommitted,
         )
     })?;
 
@@ -4090,6 +4110,7 @@ fn explain_join_derived_formatted(
             &mut hint_warnings,
             &mut inline_derived,
             &mut is_lossy,
+            true,
         )
     })?;
     let _ = (inline_derived, is_lossy);

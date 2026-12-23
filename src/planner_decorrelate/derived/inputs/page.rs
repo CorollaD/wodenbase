@@ -47,7 +47,7 @@ fn ordinary(s: &Select) -> bool {
         && !visit::select_body_contains_subquery(s)
 }
 
-fn field(expr: &Expr) -> Option<(String, String)> {
+pub(super) fn field(expr: &Expr) -> Option<(String, String)> {
     let Expr::CompoundIdentifier(parts) = expr else {
         return None;
     };
@@ -71,7 +71,7 @@ fn domain(scope: &Scope, expr: &Expr) -> Option<Domain> {
     scope.get(&owner)?.get(&col).copied()
 }
 
-fn literal(expr: &Expr) -> Option<Domain> {
+pub(super) fn literal(expr: &Expr) -> Option<Domain> {
     let value = |v: &Value| match v {
         Value::Int(_) | Value::UInt(_) => Some(Domain::Int),
         Value::String(_) | Value::SmallString(_) => Some(Domain::String),
@@ -123,7 +123,7 @@ fn comparison(scope: &Scope, a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn safe_filter(scope: &Scope, expr: &Expr) -> bool {
+pub(super) fn safe_filter(scope: &Scope, expr: &Expr) -> bool {
     match expr {
         Expr::Binary {
             left,
@@ -322,7 +322,7 @@ fn covered(scope: &Scope, alias: &str, keys: &[Vec<String>], condition: &Expr) -
         .any(|k| !k.is_empty() && k.iter().all(|c| matched.contains(c)))
 }
 
-fn mark(required: &mut Required, expr: &Expr) {
+pub(super) fn mark(required: &mut Required, expr: &Expr) {
     use visit::AstVisitor;
     visit::inspect_value_expr(
         expr,

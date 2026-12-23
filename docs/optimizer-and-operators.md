@@ -241,6 +241,22 @@ their query boundary. A scalar `COUNT(*)` can consume distinct rows directly,
 including the NULL representative, without restoring their original order
 after a spill. Consumers that depend on order retain the stable path.
 
+For a grouped derived table over a single input, the optimizer can trim
+unused fields and simple aggregates before materialization. It binds wildcard
+columns and checks grouping rules first. A join on a grouping column can
+also restrict the input to keys from a filtered relation on the driving
+side. This membership test preserves duplicate rows within each group
+and keeps the original join and filter. The optimizer can follow a required
+equality through an earlier inner join when the comparison domains agree.
+An optional join alone does not establish such an equality.
+
+The key filter uses the ordinary subquery access paths and can use an
+existing index. Look for `Using IN subquery lookup` in `EXPLAIN` when
+the planner chooses indexed probes. A limit, grouping sets, window
+expressions, or a comparison requiring a different collation can prevent
+the rewrite. Permissive grouping still provides no guarantee about which
+row supplies a nonaggregated column.
+
 An autocommit read can fuse a join to a derived `MIN` or `MAX` over
 the same table when both inputs have the same equality-constrained index
 prefix. The join must match every group key and the signed integer

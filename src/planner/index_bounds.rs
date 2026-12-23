@@ -661,7 +661,7 @@ impl CalendarDayBounds<'_> {
     /// The index orders tagged and zero values below the calendar lane.
     /// Return disjoint inputs for Index Merge so both lanes reach the
     /// residual, including values that may produce warnings.
-    pub(super) fn btree_split(self) -> Option<(Expr, Expr)> {
+    pub(crate) fn btree_split(self) -> Option<(Expr, Expr)> {
         let (low, inclusive) = self.low?;
         let min_calendar = match &low {
             Value::Date(_) => Value::Date(MIN_CALENDAR_DAY),

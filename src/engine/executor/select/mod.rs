@@ -3370,6 +3370,14 @@ pub(super) fn prepare_select_for_planning(
     db: &Arc<Database>,
     stmt: &mut Select,
 ) -> Result<(), QueryError> {
+    prepare_select_for_read(db, stmt, false)
+}
+
+fn prepare_select_for_read(
+    db: &Arc<Database>,
+    stmt: &mut Select,
+    consistent_read: bool,
+) -> Result<(), QueryError> {
     crate::engine::params::validate_limit(stmt.limit.as_ref())?;
     crate::engine::params::validate_limit(stmt.offset.as_ref())?;
     let _preparing = crate::engine::cancel::enter_process_stage(
@@ -3514,6 +3522,9 @@ pub(super) fn prepare_select_for_planning(
     crate::planner::normalize_select_predicates(db, stmt);
     if crate::planner::decorrelate_enabled_external() {
         crate::planner_decorrelate::scalar::decorrelate_scalar_subqueries(db, stmt);
+        if consistent_read {
+            crate::planner_decorrelate::derived::optimize_grouped_inputs(db, stmt);
+        }
         crate::planner_decorrelate::derived::pushdown_derived_predicates_with_db(db, stmt);
         crate::planner_decorrelate::anti::rewrite_not_in_to_anti(db, stmt);
     }
@@ -4040,7 +4051,7 @@ fn execute_select_inner(
     let _temporal_scope = temporal_context.map(|context| super::temporal::enter(Some(context)));
     // Normalize WHERE / HAVING / JOIN-ON before planning and execution so
     // every physical executor observes the same rewritten predicate tree.
-    prepare_select_for_planning(db, &mut stmt)?;
+    prepare_select_for_read(db, &mut stmt, !txn.dirty_read)?;
     // Derive the row bound from this execution's bindings and read schema.
     // A template must never retain the first execution's offset or keys.
     if !txn.dirty_read {

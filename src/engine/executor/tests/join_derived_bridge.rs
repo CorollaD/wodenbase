@@ -1240,3 +1240,177 @@ fn extremum_join_endpoint_hint_follows_snapshot_and_key() {
     e.execute("DELETE FROM ranks WHERE id=4").unwrap();
     check(sql, 2);
 }
+
+#[test]
+fn grouped_join_prunes_unused_fields_and_filters_before_aggregation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for stmt in [
+        "CREATE TABLE events (k INT, tag INT)",
+        "INSERT INTO events VALUES (1,7),(1,7),(2,7),(3,2),(NULL,7)",
+        "CREATE TABLE history (k INT, n INT, pad VARCHAR(128), KEY by_k(k))",
+        "INSERT INTO history SELECT n, n, 'wide' FROM generate_series(1,5000) g(n)",
+        "INSERT INTO history VALUES (1,9,'later'), (NULL,19,'missing')",
+        "ANALYZE TABLE history",
+        "ANALYZE TABLE events",
+    ] {
+        engine.execute(stmt).unwrap();
+    }
+    let sql = "SELECT e.k, h.top_n FROM events e LEFT JOIN
+        (SELECT k AS key_col, MAX(n) AS top_n, MIN(n) AS unused FROM history
+         WHERE n > 0 GROUP BY k) h ON h.key_col=e.k WHERE e.tag=7 ORDER BY e.k";
+    let run = |s: &str| rows_of(engine.execute(s).unwrap().materialize().unwrap());
+    assert_eq!(
+        run(sql),
+        run("SELECT k, CASE WHEN k=1 THEN 9 ELSE k END FROM events WHERE tag=7 ORDER BY k")
+    );
+    let plan = run(&format!("EXPLAIN {sql}"))
+        .into_iter()
+        .flatten()
+        .map(|v| v.to_display_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(plan.contains("Accumulators: 1 agg"), "{plan}");
+    assert!(plan.contains("IN subquery lookup"), "{plan}");
+}
+
+#[test]
+fn grouped_wildcard_keeps_validation_and_filters_only_complete_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE orders_src(k VARCHAR(16), enabled INT)",
+        "CREATE TABLE log_src(k VARCHAR(16), event_time DATETIME)",
+        "CREATE TABLE measurements_src(k VARCHAR(16), n INT, pad TEXT, KEY k_idx(k))",
+        "INSERT INTO orders_src VALUES ('Ab',1),('cd',1),('zz',1),('ef',0)",
+        "INSERT INTO log_src VALUES ('aB','2025-01-10'),('cd','2024-12-31'),('ZZ','2025-01-12')",
+        "INSERT INTO measurements_src SELECT CONCAT('key',n), n, 'unused' FROM generate_series(1,4000) g(n)",
+        "INSERT INTO measurements_src VALUES('ab',3,'p'),('AB',3,'q'),('cd',7,'r')",
+        "ANALYZE TABLE measurements_src","ANALYZE TABLE log_src",
+    ]{engine.execute(sql).unwrap();}
+    let sql="SELECT x.k,g.n FROM (SELECT * FROM orders_src WHERE enabled = 1) x
+        LEFT JOIN log_src l ON x.k=l.k
+        LEFT JOIN (SELECT * FROM (SELECT * FROM measurements_src ORDER BY n DESC) a GROUP BY k) g ON g.k=x.k
+        WHERE DATE_FORMAT(l.event_time,'%Y-%m-%d') >= STR_TO_DATE('2025-01-01','%Y-%m-%d')
+          AND DATE_FORMAT(l.event_time,'%Y-%m-%d') <= STR_TO_DATE('2025-01-31','%Y-%m-%d')
+        ORDER BY x.k";
+    assert_eq!(
+        engine
+            .execute(&sql.replace("x.k,g.n", "x.k"))
+            .unwrap_err()
+            .code(),
+        1055
+    );
+    let mut session = SessionContext::default();
+    let mut run = |s: &str| {
+        engine
+            .execute_with_session(&mut session, s)
+            .unwrap()
+            .materialize()
+            .unwrap()
+    };
+    run("SET sql_mode=''");
+    let rows = rows_of(run(sql));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][1], Value::Int(3));
+    assert_eq!(rows[1][1], Value::Null);
+    let plan = rows_of(run(&format!("EXPLAIN ANALYZE {sql}")))[0][0].to_display_string();
+    assert!(plan.contains("k_idx"), "{plan}");
+    run("INSERT INTO measurements_src VALUES ('zz',8,'new')");
+    assert_eq!(rows_of(run(sql))[1][1], Value::Int(8));
+}
+
+#[test]
+fn grouped_join_respects_aliases_nulls_and_unsafe_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE dims(k INT, chosen INT)",
+        "INSERT INTO dims VALUES(1,0),(2,1),(3,1),(NULL,1)",
+        "CREATE TABLE samples_by_key(k INT,v INT, KEY k_idx(k))",
+        "INSERT INTO samples_by_key VALUES (1,1),(2,2),(2,4),(NULL,10)",
+        "ANALYZE TABLE dims",
+        "ANALYZE TABLE samples_by_key",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let read = |sql: &str| rows_of(engine.execute(sql).unwrap().materialize().unwrap());
+    let q="SELECT d.k,g.n FROM dims d LEFT JOIN (SELECT k,MAX(v) n FROM samples_by_key GROUP BY k) g ON g.k=d.k WHERE d.chosen=1 ORDER BY d.k";
+    let null_safe = read(&q.replace("g.k=d.k", "g.k <=> d.k"));
+    assert_eq!(null_safe[0], vec![Value::Null, Value::Int(10)]);
+    assert_eq!(
+        read(&q.replace("GROUP BY k", "GROUP BY k ORDER BY k DESC LIMIT 1"))[1][1],
+        Value::Int(4)
+    );
+    assert!(
+        read(&q.replace("GROUP BY k", "GROUP BY k ORDER BY k ASC LIMIT 1"))
+            .iter()
+            .all(|r| r[1] == Value::Null)
+    );
+    let wide = read(
+        &q.replace("d.k,g.n", "g.*")
+            .replace("MAX(v) n", "MAX(v) n,MIN(v) m"),
+    );
+    assert_eq!(wide[1], vec![Value::Int(2), Value::Int(4), Value::Int(2)]);
+    let alias = q
+        .replace("k,MAX(v) n", "k AS bucket,MAX(v) n")
+        .replace("GROUP BY k", "GROUP BY bucket")
+        .replace("g.k=d.k", "g.bucket=d.k");
+    assert_eq!(read(q), read(&alias));
+    let invalid = q.replace("MAX(v) n", "MAX(v) n,MIN(missing) m");
+    assert_eq!(engine.execute(&invalid).unwrap_err().code(), 1054);
+    let err = q.replace("MAX(v) n", "MAX(v) n,v");
+    assert_eq!(engine.execute(&err).unwrap_err().code(), 1055);
+    let optional = "SELECT d.k,g.n FROM dims d LEFT JOIN dims o ON o.k=d.k AND o.chosen=1
+       LEFT JOIN (SELECT k,MAX(v) n FROM samples_by_key GROUP BY k) g ON g.k=d.k
+       WHERE o.chosen IS NULL ORDER BY d.k";
+    assert_eq!(read(optional)[1], vec![Value::Int(1), Value::Int(1)]);
+}
+
+#[test]
+fn grouped_key_filter_preserves_multiplicity_and_snapshot_for_prepared_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    let mut run = |sql: &str| {
+        engine
+            .execute_with_session(&mut session, sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+            .materialize()
+            .unwrap()
+    };
+    for stmt in [
+        "CREATE TABLE picked (k INT, batch INT)",
+        "CREATE TABLE metrics (k INT, cat INT, v INT, KEY by_key(k))",
+        "INSERT INTO picked VALUES (1,1),(1,1),(1,2),(2,2),(4,2),(NULL,1)",
+        "INSERT INTO metrics SELECT n, 1, n FROM generate_series(100,2100) g(n)",
+        "INSERT INTO metrics VALUES (1,1,2),(1,1,3),(1,2,NULL),(2,1,10),(NULL,1,40)",
+        "ANALYZE TABLE metrics",
+        "ANALYZE TABLE picked",
+        "PREPARE grouped_read FROM 'SELECT p.k, g.cat, g.cnt, g.amount FROM picked p
+          LEFT JOIN (SELECT k,cat,COUNT(*) AS cnt,SUM(v) AS amount,MAX(v) AS ignored
+          FROM metrics GROUP BY k,cat) g ON p.k=g.k WHERE p.batch=? ORDER BY p.k,g.cat'",
+        "SET @b=1",
+    ] {
+        run(stmt);
+    }
+    let execute = "EXECUTE grouped_read USING @b";
+    let first = rows_of(run(execute));
+    assert_eq!(first.len(), 5, "{first:?}");
+    assert!(first[0].iter().all(|v| v == &Value::Null));
+    assert_eq!(first[1], first[2]);
+    assert_eq!(first[1][2].to_display_string(), "2");
+    assert_eq!(first[1][3].to_display_string(), "5");
+    assert_eq!(first[3][3], Value::Null);
+    run("SET @b=2");
+    let second = rows_of(run(execute));
+    assert_eq!(second.len(), 4);
+    assert_eq!(second[2][3].to_display_string(), "10");
+    assert_eq!(second[3][3], Value::Null);
+    run("BEGIN");
+    run("INSERT INTO picked VALUES(3,2)");
+    run("INSERT INTO metrics VALUES(3,2,11)");
+    assert_eq!(rows_of(run(execute))[3][3].to_display_string(), "11");
+    run("ROLLBACK");
+    assert_eq!(rows_of(run(execute)), second);
+}
