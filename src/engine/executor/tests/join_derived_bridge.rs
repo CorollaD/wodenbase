@@ -1929,6 +1929,20 @@ fn derived_left_join_binding_preserves_fields_without_physical_search() {
             describe_select_columns(db, &parse(&sql.replace("r.k", "r.missing"))).unwrap_err();
         assert_eq!(error.code(), 1054);
     }
+    for (filter, nullable) in [
+        ("r.v > 0", false),
+        ("r.k IS NULL", true),
+        ("l.k > 0 OR r.v > 0", true),
+    ] {
+        let sql = format!("SELECT r.k, d.v FROM test.readings l LEFT JOIN test.readings r ON l.k=r.k LEFT JOIN (SELECT k,v FROM test.readings) d ON r.k=d.k WHERE {filter}");
+        let fields = describe_select_columns(db, &parse(&sql)).unwrap();
+        assert_eq!(
+            fields[0].source.flags & NOT_NULL_FLAG == 0,
+            nullable,
+            "{sql}"
+        );
+        assert_eq!(fields[1].source.flags & NOT_NULL_FLAG, 0, "{sql}");
+    }
     trace::clear_connection(connection);
 }
 

@@ -1885,7 +1885,7 @@ fn preflight_aggregate_result_layout(
     layout: HashAggPreflight,
     projection: &[SelectItem],
 ) -> Option<(Vec<PlanField>, Vec<VecResultProjection>, bool)> {
-    let schema = layout.output_schema.clone();
+    let mut compile = expr_batch::post_aggregate_compiler(&layout.output_schema);
     let mut output = Vec::with_capacity(projection.len());
     let mut expression_count = 0usize;
     let mut has_erroring_expression = false;
@@ -1924,7 +1924,7 @@ fn preflight_aggregate_result_layout(
             &layout.group_exprs,
             &layout.aggregate_keys,
         )?;
-        let program = expr_batch::compile_post_aggregate(&rewritten, &schema).ok()??;
+        let program = compile(&rewritten)?;
         let capability = program.capability();
         expression_count += 1;
         has_erroring_expression |= capability.requires_ordered_evaluation();

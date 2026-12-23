@@ -6017,9 +6017,33 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                 && !crate::parser::visit::select_body_contains_subquery(stmt)
                 && !crate::engine::executor::dispatch::select_has_window_functions(stmt)
         };
-        let mut checked_scope = false;
-        let sources = stmt.from.iter().take(1).map(|table| (table, None)).chain(
-            stmt.joins
+        let has_left = stmt
+            .joins
+            .iter()
+            .any(|j| j.join_type == crate::parser::JoinType::Left);
+        let has_cte = || {
+            stmt.from
+                .iter()
+                .chain(stmt.joins.iter().map(|j| &j.table))
+                .any(|t| super::cte::has_cte(&t.name))
+        };
+        if (has_left || has_cte()) && !plain_scope() {
+            let planned = planner::plan_select(db, stmt)?;
+            return empty_result_columns(stmt, &planned.physical);
+        }
+        // A null-rejecting WHERE can turn a LEFT join into an INNER
+        // join. Use the planner's own simplification before clearing
+        // NOT_NULL, including its session switch and collation rewrites.
+        let normalized = (has_left && stmt.selection.is_some()).then(|| {
+            let mut bound = stmt.clone();
+            planner::rewrite_enum_set_numeric_semantics(db, &mut bound);
+            planner::normalize_select_predicates(db, &mut bound);
+            bound
+        });
+        let input = normalized.as_ref().unwrap_or(stmt);
+        let sources = input.from.iter().take(1).map(|table| (table, None)).chain(
+            input
+                .joins
                 .iter()
                 .map(|join| (&join.table, Some(&join.join_type))),
         );
@@ -6034,17 +6058,7 @@ fn describe_bound_select_columns(db: &Database, stmt: &Select) -> Result<Vec<Col
                 break;
             }
             let start = fields.len();
-            let scan = planner::try_plan_cte_scan(source);
-            if !checked_scope
-                && (scan.is_some() || matches!(join_type, Some(crate::parser::JoinType::Left)))
-            {
-                if !plain_scope() {
-                    supported = false;
-                    break;
-                }
-                checked_scope = true;
-            }
-            if let Some(scan) = scan {
+            if let Some(scan) = planner::try_plan_cte_scan(source) {
                 plan::collect_plan_fields(&scan, &mut fields);
             } else {
                 let schema = db.table(&source.name)?;

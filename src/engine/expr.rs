@@ -4272,6 +4272,29 @@ pub(crate) fn match_like_pattern_with_info(
             return matched;
         }
     }
+    // A single unescaped literal between '%' wildcards consumes exactly
+    // one character per pattern character, even for multi-weight collations.
+    // Skip impossible suffixes and avoid two Vec<char> allocations per row.
+    if escape.is_none() {
+        if let Some(needle) = pattern
+            .strip_prefix('%')
+            .and_then(|p| p.strip_suffix('%'))
+            .filter(|p| !p.contains(['%', '_']))
+        {
+            if needle.is_empty() {
+                return true;
+            }
+            let Some(last) = value.chars().count().checked_sub(needle.chars().count()) else {
+                return false;
+            };
+            return value.char_indices().take(last + 1).any(|(start, _)| {
+                value[start..]
+                    .chars()
+                    .zip(needle.chars())
+                    .all(|(a, b)| crate::charset::like_chars_equal_for_info(info, a, b))
+            });
+        }
+    }
     let value: Vec<char> = value.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
     like_match_chars_with_info(&value, &pattern, escape, info)
@@ -35331,6 +35354,34 @@ mod locate_collation_tests {
             ),
             Value::Int(0)
         );
+    }
+
+    #[test]
+    fn like_literal_contains_preserves_character_boundaries_and_collation() {
+        for name in ["utf8mb4_0900_ai_ci", "utf8mb4_general_ci"] {
+            let info = crate::charset::resolve_collation(name).unwrap();
+            for input in [
+                "", "é", "雪CaFÉ", "aééB", "甲乙", "a😊b", "ß", "１a%", "e\u{301}", "a\0b", "名_字",
+            ] {
+                let text: Vec<_> = input.chars().collect();
+                for pat in [
+                    "%%", "%E%", "%cafe%", "%ééB%", "%ééBC%", "%乙%", "%雪%", "%😊%", "%SS%",
+                    "%_b%", "%a%b%", r"%\%%", r"%\_%", "%\0%", "%a\0b%",
+                ] {
+                    let expected = super::like_match_chars_with_info(
+                        &text,
+                        &pat.chars().collect::<Vec<_>>(),
+                        Some('\\'),
+                        &info,
+                    );
+                    assert_eq!(
+                        super::match_like_pattern_with_info(input, pat, Some('\\'), &info),
+                        expected,
+                        "{name} {input:?} {pat:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

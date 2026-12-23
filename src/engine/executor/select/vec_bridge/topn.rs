@@ -274,6 +274,7 @@ pub(super) fn topn_key_preflight(
         let mut specs = Vec::with_capacity(order_by.len());
         let mut collations = Vec::with_capacity(order_by.len());
         let mut ordered_properties = Vec::with_capacity(order_by.len());
+        let mut compile = expr_batch::post_aggregate_compiler(&layout.output_schema);
         for (key_index, order) in order_by.iter().enumerate() {
             let column = if let Expr::GroupKeyRef { index, .. } = &order.expr {
                 (*index < layout.group_count).then_some(*index)
@@ -310,9 +311,7 @@ pub(super) fn topn_key_preflight(
                 ) else {
                     return Ok(None);
                 };
-                let Some(program) =
-                    expr_batch::compile_post_aggregate(&rewritten, &layout.output_schema)?
-                else {
+                let Some(program) = compile(&rewritten) else {
                     return Ok(None);
                 };
                 if let Some(column) = program.as_direct_column() {
