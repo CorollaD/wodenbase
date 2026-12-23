@@ -58,7 +58,7 @@ fn candidate(s: &Select) -> bool {
 
 // Avoid removing expressions that can produce diagnostics or visible effects.
 // In particular, SUM of an arbitrary expression is not a disposable column.
-fn simple_output(item: &SelectItem, schema: &TableSchema) -> bool {
+pub(super) fn simple_output(item: &SelectItem, schema: &TableSchema) -> bool {
     let SelectItem::Expr { expr, .. } = item else {
         return false;
     };
@@ -120,7 +120,7 @@ fn bind(db: &Database, inner: &Select) -> Option<Select> {
 
 type Field = (String, String);
 
-fn schema(db: &Database, table: &TableRef) -> Option<std::sync::Arc<TableSchema>> {
+pub(super) fn schema(db: &Database, table: &TableRef) -> Option<std::sync::Arc<TableSchema>> {
     if !ordinary_table(table) || crate::engine::executor::cte::lookup_cte(&table.name).is_some() {
         return None;
     }
@@ -324,7 +324,7 @@ fn keyset(
     best.filter(|_| anchor)
 }
 
-fn safe_selection(s: &Select, schema: &TableSchema) -> bool {
+pub(super) fn safe_selection(s: &Select, schema: &TableSchema) -> bool {
     let Some(filter) = &s.selection else {
         return true;
     };

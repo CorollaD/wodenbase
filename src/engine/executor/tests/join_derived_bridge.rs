@@ -1647,3 +1647,381 @@ fn prepare_join_metadata_rebinds_schema_and_preserves_name_errors() {
         describe(&format!("{query} ORDER BY r.id")).unwrap()
     );
 }
+
+#[test]
+fn derived_join_merge_preserves_null_extension_duplicates_and_rebinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE origin(id INT PRIMARY KEY,k INT)",
+        "CREATE TABLE detail(id INT PRIMARY KEY,k INT,kind INT)",
+        "INSERT INTO origin VALUES(1,1),(2,2),(3,NULL),(4,1)",
+        "INSERT INTO detail VALUES(5,1,1),(6,1,1),(7,2,2),(8,NULL,1)",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sql="SELECT d.id,x.id AS ref_id FROM (SELECT * FROM origin WHERE k=?) d LEFT JOIN (SELECT b.id,b.k FROM detail b WHERE kind=?) x ON d.k=x.k ORDER BY d.id,x.id";
+    let mut session = SessionContext::default();
+    e.execute_with_session(&mut session, &format!("PREPARE p FROM '{sql}'"))
+        .unwrap();
+    for (k, kind) in [("1", 1), ("2", 1), ("NULL", 2), ("2", 2), ("1", 1)] {
+        e.execute_with_session(&mut session, &format!("SET @k={k},@kind={kind}"))
+            .unwrap();
+        let rows = rows_of(
+            support::execute_materialized(&e, &mut session, "EXECUTE p USING @k,@kind").unwrap(),
+        );
+        let expected=rows_of(e.execute(&format!("SELECT d.id,x.id AS ref_id FROM origin d LEFT JOIN detail x ON d.k=x.k AND x.kind={kind} WHERE d.k={k} ORDER BY d.id,x.id")).unwrap());
+        assert_eq!(rows, expected);
+    }
+    let q = sql.replacen('?', "1", 2);
+    let QueryResponse::ResultSet(r) = e.execute(&q).unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.rows.len(), 4);
+    assert_eq!(r.columns[0].source.table, "d");
+    assert_eq!(r.columns[1].source.table, "x");
+    assert_eq!(r.columns[1].name, "ref_id");
+    let crate::parser::Statement::Select(mut plan) = crate::parser::parse_statement(
+        &q.replace("FROM origin", "FROM test.origin")
+            .replace("FROM detail", "FROM test.detail"),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    crate::engine::executor::select::prepare_select_for_planning(e.db_for_tests(), &mut plan)
+        .unwrap();
+    assert!(
+        plan.derived.is_none() && plan.joins[0].derived.is_none(),
+        "{plan:?}"
+    );
+    let mut terms = vec![];
+    crate::parser::boolean::collect_expr_conjuncts(
+        plan.joins[0].condition.as_ref().unwrap(),
+        &mut terms,
+    );
+    assert_eq!(terms.len(), 3, "{terms:?}");
+    assert!(e
+        .execute("SELECT x.kind FROM origin d LEFT JOIN (SELECT b.k FROM detail b) x ON d.k=x.k")
+        .is_err());
+}
+
+#[test]
+fn derived_join_count_respects_cardinality_and_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE lhs(k INT)",
+        "CREATE TABLE rhs(k INT,flag INT)",
+        "INSERT INTO lhs VALUES(1),(2),(NULL)",
+        "INSERT INTO rhs VALUES(1,1),(1,1),(2,0),(NULL,1)",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let block="SELECT l.k,IF(d.flag=1,1,0) AS present FROM lhs l LEFT JOIN (SELECT * FROM rhs WHERE flag=1) d ON l.k=d.k ORDER BY l.k";
+    for (input, n) in [
+        (block.to_owned(), 4),
+        (format!("{block} LIMIT 2"), 2),
+        (block.replace("SELECT l.k", "SELECT DISTINCT l.k"), 3),
+        (block.replace("flag=1)", "flag=1 LIMIT 1)"), 3),
+    ] {
+        let sql = format!("SELECT COUNT(1) AS total FROM ({input}) z");
+        assert_eq!(
+            rows_of(e.execute(&sql).unwrap()),
+            vec![vec![Value::Int(n)]],
+            "{sql}"
+        );
+    }
+    let sql = format!("SELECT COUNT(*) FROM ({block}) z")
+        .replace("FROM lhs", "FROM test.lhs")
+        .replace("FROM rhs", "FROM test.rhs");
+    let crate::parser::Statement::Select(mut plan) = crate::parser::parse_statement(&sql).unwrap()
+    else {
+        panic!()
+    };
+    crate::engine::executor::select::prepare_select_for_planning(e.db_for_tests(), &mut plan)
+        .unwrap();
+    assert!(
+        plan.derived.is_none() && plan.order_by.is_empty() && plan.joins.len() == 1,
+        "{plan:?}"
+    );
+    assert!(e
+        .execute(&format!(
+            "SELECT COUNT(*) FROM ({}) z",
+            block.replace("d.flag", "d.absent")
+        ))
+        .is_err());
+}
+
+#[test]
+fn derived_join_empty_driver_skips_grouped_scan_but_validates_columns() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in ["CREATE TABLE lhs(k INT)", "CREATE TABLE rhs(k INT,v INT)"] {
+        e.execute(sql).unwrap();
+    }
+    e.execute(&format!(
+        "INSERT INTO rhs VALUES {}",
+        (0..512)
+            .map(|n| format!("(1,{n})"))
+            .collect::<Vec<_>>()
+            .join(",")
+    ))
+    .unwrap();
+    let sql="SELECT l.k,r.mv FROM (SELECT k FROM lhs GROUP BY k) l LEFT JOIN (SELECT k,MAX(v) mv FROM rhs GROUP BY k) r ON l.k=r.k";
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let read = |session: &mut SessionContext| {
+        rows_of(support::execute_materialized(&e, session, sql).unwrap())
+    };
+    assert!(read(&mut session).is_empty());
+    assert!(status.snapshot().value(SessionCounter::HandlerReadRndNext) < 512);
+    assert!(e
+        .execute(&sql.replace("MAX(v)", "MAX(unknown_col)"))
+        .is_err());
+    e.execute("INSERT INTO lhs VALUES(1),(2)").unwrap();
+    let rows = read(&mut session);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&vec![Value::Int(1), Value::Int(511)]));
+    assert!(rows.contains(&vec![Value::Int(2), Value::Null]));
+}
+
+#[test]
+fn derived_join_guards_collation_hints_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE a(k VARCHAR(20) COLLATE utf8mb4_bin)")
+        .unwrap();
+    e.execute("CREATE TABLE b(k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, n INT)")
+        .unwrap();
+    let prepare = |sql: &str| {
+        let crate::parser::Statement::Select(mut plan) =
+            crate::parser::parse_statement(sql).unwrap()
+        else {
+            panic!()
+        };
+        crate::engine::executor::select::prepare_select_for_planning(e.db_for_tests(), &mut plan)
+            .unwrap();
+        plan
+    };
+    let base="SELECT x.k FROM (SELECT * FROM test.a WHERE k='one') x LEFT JOIN (SELECT * FROM test.b WHERE n=1) y ON x.k=y.k";
+    let plan = prepare(base);
+    assert!(plan.derived.is_none() && plan.joins[0].derived.is_none());
+    let mut terms = vec![];
+    crate::parser::boolean::collect_expr_conjuncts(
+        plan.joins[0].condition.as_ref().unwrap(),
+        &mut terms,
+    );
+    assert_eq!(terms.len(), 2, "{terms:?}");
+    for q in [
+        base.replacen("SELECT", "SELECT /*+ NO_MERGE(y) */", 1),
+        base.replace("n=1", "n=1 ORDER BY k LIMIT 2"),
+        base.replace("n=1", "RAND()>0.25"),
+    ] {
+        assert!(prepare(&q).joins[0].derived.is_some(), "{q}");
+    }
+    for projection in ["1/y.n", "IF(y.k=1,1,0)", "RAND()"] {
+        let q=format!("SELECT COUNT(1) FROM (SELECT {projection} AS v FROM test.a x LEFT JOIN (SELECT * FROM test.b) y ON x.k=y.k ORDER BY x.k) d");
+        assert!(prepare(&q).derived.is_some(), "{q}");
+    }
+}
+
+#[test]
+fn derived_correlated_lookup_preserves_scalar_errors_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE probes(k VARCHAR(16))",
+        "CREATE TABLE entries(id INT PRIMARY KEY,grp INT,k VARCHAR(16),rank_no INT,KEY by_grp(grp),KEY by_k(k))",
+        "INSERT INTO probes VALUES ('a'),('b'),('C'),(NULL),('a')",
+        "INSERT INTO entries VALUES(1,1,'a',5),(2,1,'b',8),(3,2,'a',9),(4,1,NULL,12)"
+    ] { e.execute(sql).unwrap(); }
+    let rows = (0..2400)
+        .map(|i| format!("({}, {}, 'unused', 0)", i + 5, i / 4 + 3))
+        .collect::<Vec<_>>()
+        .join(",");
+    e.execute(&format!("INSERT INTO entries VALUES {rows}"))
+        .unwrap();
+    e.execute("ANALYZE TABLE entries").unwrap();
+    let sql = "SELECT (SELECT rank_no FROM entries d WHERE d.grp=1 AND p.k=d.k) AS r
+        FROM (SELECT k FROM probes GROUP BY k) p ORDER BY p.k";
+    let mut session = SessionContext::default();
+    let read = |session: &mut SessionContext| {
+        rows_of(support::execute_materialized(&e, session, sql).unwrap())
+    };
+    let before = vec![
+        vec![Value::Null],
+        vec![Value::Int(5)],
+        vec![Value::Int(8)],
+        vec![Value::Null],
+    ];
+    let probes = &crate::engine::executor::select::simple::BOUNDED_CORRELATED_PROBES;
+    let start = probes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(&mut session), before);
+    assert!(probes.load(std::sync::atomic::Ordering::Relaxed) > start);
+    assert!(
+        crate::engine::executor::select::simple::BOUNDED_CORRELATED_INTERSECTIONS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+    );
+    e.execute_with_session(&mut session, "BEGIN").unwrap();
+    e.execute_with_session(&mut session, "UPDATE entries SET rank_no=10 WHERE id=1")
+        .unwrap();
+    assert_eq!(read(&mut session)[1], vec![Value::Int(10)]);
+    e.execute_with_session(&mut session, "INSERT INTO entries VALUES (9999,1,'a',7)")
+        .unwrap();
+    let err = support::execute_materialized(&e, &mut session, sql).unwrap_err();
+    assert_eq!(err.code(), 1242);
+    e.execute_with_session(&mut session, "ROLLBACK").unwrap();
+    assert_eq!(read(&mut session), before);
+
+    // Exceed the candidate budget with non-matching entries. The probe
+    // must replay on the normal path rather than truncate the result.
+    let skew = (0..300)
+        .map(|i| format!("({},2,'other',0)", 3000 + i))
+        .collect::<Vec<_>>()
+        .join(",");
+    e.execute(&format!(
+        "INSERT INTO entries VALUES {skew},(4000,2,'b',43)"
+    ))
+    .unwrap();
+    let over = sql.replace("grp=1", "grp=2");
+    let result = rows_of(support::execute_materialized(&e, &mut session, &over).unwrap());
+    assert_eq!(result[2], vec![Value::Int(43)]);
+}
+
+#[test]
+fn derived_left_join_binding_preserves_fields_without_physical_search() {
+    use crate::engine::cbo::trace;
+    use crate::engine::executor::select::describe_select_columns;
+    use crate::mysql::protocol::{NOT_NULL_FLAG, UNSIGNED_FLAG};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE readings (k INT PRIMARY KEY, v BIGINT UNSIGNED NOT NULL, extra INT INVISIBLE)").unwrap();
+    let db = engine.db_for_tests();
+    let connection = u32::MAX - 2219;
+    let _trace = trace::activate(connection, true);
+    let parse = |sql: &str| {
+        let crate::parser::Statement::Select(stmt) = crate::parser::parse_statement(sql).unwrap()
+        else {
+            panic!("select")
+        };
+        stmt
+    };
+    for left in ["test.readings", "(SELECT * FROM test.readings)"] {
+        let sql = format!("SELECT l.*, r.v AS matched FROM {left} l LEFT JOIN (SELECT k,v FROM test.readings WHERE v>0) r ON l.k=r.k");
+        trace::begin(&sql);
+        let fields = describe_select_columns(db, &parse(&sql)).unwrap();
+        trace::complete_statement();
+        let events = trace::rows()[0][1].to_display_string();
+        assert_eq!(fields.len(), 3);
+        assert_ne!(fields[1].source.flags & NOT_NULL_FLAG, 0);
+        assert_eq!(fields[2].source.flags & NOT_NULL_FLAG, 0);
+        assert_ne!(fields[2].source.flags & UNSIGNED_FLAG, 0);
+        assert!(
+            events.contains("plan_selected") && !events.contains("physical_properties"),
+            "{events}"
+        );
+        let error =
+            describe_select_columns(db, &parse(&sql.replace("r.k", "r.missing"))).unwrap_err();
+        assert_eq!(error.code(), 1054);
+    }
+    for (filter, nullable) in [
+        ("r.v > 0", false),
+        ("r.k IS NULL", true),
+        ("l.k > 0 OR r.v > 0", true),
+    ] {
+        let sql = format!("SELECT r.k, d.v FROM test.readings l LEFT JOIN test.readings r ON l.k=r.k LEFT JOIN (SELECT k,v FROM test.readings) d ON r.k=d.k WHERE {filter}");
+        let fields = describe_select_columns(db, &parse(&sql)).unwrap();
+        assert_eq!(
+            fields[0].source.flags & NOT_NULL_FLAG == 0,
+            nullable,
+            "{sql}"
+        );
+        assert_eq!(fields[1].source.flags & NOT_NULL_FLAG, 0, "{sql}");
+    }
+    engine
+        .execute("ALTER TABLE readings ADD COLUMN retired INT")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE readings DROP COLUMN retired")
+        .unwrap();
+    engine
+        .execute("ALTER TABLE readings ADD COLUMN head_col INT FIRST")
+        .unwrap();
+    let stmt =
+        parse("SELECT l.*,r.*,r.extra FROM test.readings l LEFT JOIN test.readings r ON l.k=r.k");
+    let fields = describe_select_columns(db, &stmt).unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["head_col", "k", "v", "head_col", "k", "v", "extra"]
+    );
+    trace::clear_connection(connection);
+}
+
+#[test]
+fn grouped_derived_extremum_reuses_finer_groups_and_rechecks_parameters() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let mut run =
+        |sql: &str| rows_of(support::execute_materialized(&e, &mut session, sql).unwrap());
+    e.execute(
+        "CREATE TABLE measurements(bucket INT, k VARCHAR(12) COLLATE utf8mb4_0900_ai_ci, v INT)",
+    )
+    .unwrap();
+    e.execute("INSERT INTO measurements VALUES (1,'a',-2),(1,'A',3),(1,'A',3),(1,'b',NULL),(1,NULL,8),(2,'a',42)").unwrap();
+    let sql="SELECT l.*,r.peak FROM (SELECT * FROM measurements WHERE bucket=1 GROUP BY bucket,k,v) l LEFT JOIN (SELECT k,MAX(v) AS peak FROM measurements WHERE bucket=1 GROUP BY k) r ON r.k=l.k";
+    let rows = run(sql);
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert_eq!(
+            row[3],
+            if row[1] == Value::Null || row[2] == Value::Null {
+                Value::Null
+            } else {
+                Value::Int(3)
+            },
+            "{row:?}"
+        );
+    }
+    assert_eq!(status.snapshot().value(SessionCounter::CreatedTmpTables), 1);
+    let minimum = run(&sql.replace("MAX(v)", "MIN(v)"));
+    assert_eq!(minimum.iter().filter(|r| r[3] == Value::Int(-2)).count(), 2);
+    let mut run = |sql: &str| support::execute_materialized(&e, &mut session, sql).unwrap();
+    run(&format!(
+        "PREPARE q FROM '{}'",
+        sql.replace("bucket=1", "bucket=?")
+    ));
+    for (other, expected) in [(1, 3), (2, 42), (1, 3)] {
+        run(&format!("SET @a=1,@b={other}"));
+        let rows = rows_of(run("EXECUTE q USING @a,@b"));
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter().filter(|r| r[3] == Value::Int(expected)).count(),
+            2
+        );
+    }
+    run("BEGIN");
+    run("INSERT INTO measurements VALUES (1,'a',50)");
+    assert_eq!(
+        rows_of(run(sql))
+            .iter()
+            .filter(|r| r[3] == Value::Int(50))
+            .count(),
+        3
+    );
+    run("ROLLBACK");
+    assert_eq!(rows_of(run(sql)), rows);
+}

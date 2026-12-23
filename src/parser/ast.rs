@@ -2603,6 +2603,9 @@ impl TryFrom<Statement> for QueryExpr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedOutput {
+    /// A join keeps the derived qualifier on the scan. Restore its inner
+    /// name for protocol origin metadata before publishing the outer alias.
+    pub inner_table: Option<String>,
     pub publish: bool,
     pub table: String,
     pub slots: Vec<(usize, std::sync::Arc<str>)>,
@@ -2633,7 +2636,7 @@ pub struct Select {
     /// Direct output slots whose derived source was removed by flattening.
     /// Recomputed for each query, never part of stored SQL definitions.
     #[serde(skip)]
-    pub merged_output: Option<std::sync::Arc<MergedOutput>>,
+    pub merged_output: Option<std::sync::Arc<[MergedOutput]>>,
     /// MySQL `SELECT STRAIGHT_JOIN`: keep this query block's FROM join order.
     pub straight_join: bool,
     pub joins: Vec<Join>,

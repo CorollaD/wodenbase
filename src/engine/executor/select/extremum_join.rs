@@ -4,6 +4,8 @@
 //! matching rows are exactly the tied winners of one bounded index scan.
 //! A restriction on the extremum column itself also holds for every winner.
 //! No assumption of uniqueness is made about the winning rows.
+pub(super) mod grouped;
+
 use super::*;
 use crate::parser::{BinaryOp, GroupByModifier, Join, JoinType, TableRef};
 use crate::storage::schema::{
