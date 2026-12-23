@@ -3521,6 +3521,7 @@ fn prepare_select_for_read(
     crate::planner::rewrite_enum_set_numeric_semantics(db, stmt);
     crate::planner::normalize_select_predicates(db, stmt);
     if crate::planner::decorrelate_enabled_external() {
+        crate::planner_decorrelate::derived::merge_join_inputs(db, stmt);
         crate::planner_decorrelate::scalar::decorrelate_scalar_subqueries(db, stmt);
         if consistent_read {
             crate::planner_decorrelate::derived::optimize_grouped_inputs(db, stmt);
@@ -3641,7 +3642,10 @@ pub(super) fn validate_cached_temporal_literals(
     })
 }
 
-fn validate_single_base_select_exprs(db: &Database, stmt: &Select) -> Result<(), QueryError> {
+pub(crate) fn validate_single_base_select_exprs(
+    db: &Database,
+    stmt: &Select,
+) -> Result<(), QueryError> {
     if !stmt.joins.is_empty() || stmt.derived.is_some() {
         return validate_scoped_temporal_literals(db, stmt);
     }
@@ -3669,7 +3673,15 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
     // Column-only predicates have no literal/conversion operand to validate;
     // keep ordinary name/collation validation, but avoid that metadata work.
     let needs_resolver = std::cell::Cell::new(false);
+    let needs_columns = std::cell::Cell::new(false);
     validate_select_collations_with(stmt, |expr| {
+        if !needs_columns.get()
+            && crate::parser::visit::any_expr(expr, |e| {
+                matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            })
+        {
+            needs_columns.set(true);
+        }
         if crate::parser::visit::any_expr(expr, |node| {
             !matches!(
                 node,
@@ -3713,7 +3725,10 @@ fn validate_scoped_temporal_literals(db: &Database, stmt: &Select) -> Result<(),
                 .iter()
                 .map(|join| (&join.table, join.derived.as_ref())),
         );
-    for (source, derived) in sources {
+    // A constant-only projection such as COUNT(1) has no source types
+    // to resolve. Still run the literal validators below, without costing
+    // every derived input just to build an unused column descriptor.
+    for (source, derived) in sources.filter(|_| needs_columns.get()) {
         // A CTE shadows a catalog table with the same name.
         let cte = derived
             .is_none()
@@ -4760,11 +4775,12 @@ pub(super) fn try_flatten_simple_derived_select(select: &Select) -> Option<Selec
         })
         .collect::<Option<Vec<_>>>()?;
     if !slots.is_empty() {
-        flat.merged_output = Some(Arc::new(crate::parser::MergedOutput {
+        flat.merged_output = Some(Arc::from([crate::parser::MergedOutput {
+            inner_table: None,
             table: derived_qualifier.to_owned(),
             publish,
             slots,
-        }));
+        }]));
     }
     flat.selection = combine_optional_filters(
         inner.selection.clone(),
@@ -6941,6 +6957,17 @@ fn bridge_join_derived_to_ctes(
     // Keep the collected view dependencies when resuming the parent.
     let parent = crate::engine::cache::take_query_hint();
     let mut additional = std::collections::HashMap::new();
+    // Only an already materialized, unspilled driver proves emptiness.
+    // Keep planning the full join (including aggregate and metadata binding).
+    let empty_driver = stmt.from.len() == 1
+        && stmt.joins.iter().all(|j| {
+            matches!(
+                j.join_type,
+                crate::parser::JoinType::Inner | crate::parser::JoinType::Left
+            )
+        })
+        && super::cte::lookup_cte(&stmt.from[0].name)
+            .is_some_and(|r| r.spill.is_none() && r.store.nrows() == 0);
     for (ordinal, join) in stmt.joins.iter_mut().enumerate() {
         let Some(derived) = join.derived.take() else {
             continue;
@@ -6956,21 +6983,31 @@ fn bridge_join_derived_to_ctes(
                 && child.from.len() == 1
                 && !crate::engine::executor::dispatch::select_has_window_functions(child)
         });
-        let mut inner = if let Some(parent) = parent.as_ref().filter(|_| simple) {
-            let mut hint = parent.clone();
-            hint.normalized_sql =
-                Arc::from(format!("{}:join-derived:{ordinal}", parent.normalized_sql));
-            crate::engine::cache::with_resumed_query_hint(hint, execute)?
+        let deferred = derived.as_select().filter(|s| {
+            empty_driver && crate::planner_decorrelate::derived::can_skip_producer(db, s)
+        });
+        let mut result = if let Some(child) = deferred {
+            prepare_select_for_planning(db, &mut child.clone())?;
+            let mut columns = describe_subquery_columns(db, &derived)?;
+            publish_derived_columns(&join.table, &derived, &stmt.query_hints, &mut columns)?;
+            crate::engine::api::CteResult::materialized(columns, Vec::new())
         } else {
-            execute()?
+            let mut inner = if let Some(parent) = parent.as_ref().filter(|_| simple) {
+                let mut hint = parent.clone();
+                hint.normalized_sql =
+                    Arc::from(format!("{}:join-derived:{ordinal}", parent.normalized_sql));
+                crate::engine::cache::with_resumed_query_hint(hint, execute)?
+            } else {
+                execute()?
+            };
+            rename_derived_response(&join.table, &derived, &stmt.query_hints, &mut inner)?;
+            materialize_response_with_spill(inner, db.data_dir().to_path_buf())?
         };
-        rename_derived_response(&join.table, &derived, &stmt.query_hints, &mut inner)?;
         let alias = join
             .table
             .alias
             .clone()
             .unwrap_or_else(|| join.table.name.clone());
-        let mut result = materialize_response_with_spill(inner, db.data_dir().to_path_buf())?;
         if let SubQuery::Select(body) = &derived {
             result.join_keys = planner::derived_join_keys(db, body, result.columns.len());
         }

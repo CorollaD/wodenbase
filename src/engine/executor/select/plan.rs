@@ -1028,11 +1028,16 @@ pub(super) fn apply_merged_output(stmt: &Select, mut response: QueryResponse) ->
             QueryResponse::StreamingResultSet(result) => result.columns.as_mut_slice(),
             _ => return response,
         };
-        for (index, name) in &output.slots {
-            if let Some(column) = columns.get_mut(*index) {
-                column
-                    .source
-                    .publish_derived(&output.table, Arc::clone(name), output.publish);
+        for output in output.iter() {
+            for (index, name) in &output.slots {
+                if let Some(column) = columns.get_mut(*index) {
+                    if let Some(inner) = &output.inner_table {
+                        column.source.table.clone_from(inner);
+                    }
+                    column
+                        .source
+                        .publish_derived(&output.table, Arc::clone(name), output.publish);
+                }
             }
         }
     }

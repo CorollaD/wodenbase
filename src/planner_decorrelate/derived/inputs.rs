@@ -5,6 +5,7 @@ use crate::parser::visit;
 use crate::planner;
 
 pub(super) mod grouped;
+pub(super) mod merge;
 pub(super) mod page;
 
 /// Bare references are retained on every candidate (including references

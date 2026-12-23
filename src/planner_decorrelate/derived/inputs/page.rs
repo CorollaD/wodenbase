@@ -11,6 +11,10 @@ type Columns = HashMap<String, Domain>;
 type Scope = HashMap<String, Columns>;
 
 fn ordinary(s: &Select) -> bool {
+    s.order_by.is_empty() && ordinary_block(s)
+}
+
+pub(super) fn ordinary_block(s: &Select) -> bool {
     s.from.len() == 1
         && s.values.is_none()
         && s.json_table.is_none()
@@ -25,7 +29,6 @@ fn ordinary(s: &Select) -> bool {
         && s.named_windows.is_empty()
         && s.query_hints.is_empty()
         && s.hint_warnings.is_empty()
-        && s.order_by.is_empty()
         && s.having.is_none()
         && s.grouping_sets.is_empty()
         && s.group_by_modifier == crate::parser::GroupByModifier::None

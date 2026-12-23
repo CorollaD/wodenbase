@@ -41,6 +41,7 @@ use crate::storage::Database;
 
 mod inputs;
 pub(crate) use inputs::grouped::optimize as optimize_grouped_inputs;
+pub(crate) use inputs::merge::{can_skip_producer, merge_join_inputs};
 pub(crate) use inputs::page::bound_left_join_driver;
 
 /// Apply derived-table predicate pushdown to `select` in place. Returns

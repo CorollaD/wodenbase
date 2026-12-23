@@ -1647,3 +1647,184 @@ fn prepare_join_metadata_rebinds_schema_and_preserves_name_errors() {
         describe(&format!("{query} ORDER BY r.id")).unwrap()
     );
 }
+
+#[test]
+fn derived_join_merge_preserves_null_extension_duplicates_and_rebinding() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE origin(id INT PRIMARY KEY,k INT)",
+        "CREATE TABLE detail(id INT PRIMARY KEY,k INT,kind INT)",
+        "INSERT INTO origin VALUES(1,1),(2,2),(3,NULL),(4,1)",
+        "INSERT INTO detail VALUES(5,1,1),(6,1,1),(7,2,2),(8,NULL,1)",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let sql="SELECT d.id,x.id AS ref_id FROM (SELECT * FROM origin WHERE k=?) d LEFT JOIN (SELECT b.id,b.k FROM detail b WHERE kind=?) x ON d.k=x.k ORDER BY d.id,x.id";
+    let mut session = SessionContext::default();
+    e.execute_with_session(&mut session, &format!("PREPARE p FROM '{sql}'"))
+        .unwrap();
+    for (k, kind) in [("1", 1), ("2", 1), ("NULL", 2), ("2", 2), ("1", 1)] {
+        e.execute_with_session(&mut session, &format!("SET @k={k},@kind={kind}"))
+            .unwrap();
+        let rows = rows_of(
+            support::execute_materialized(&e, &mut session, "EXECUTE p USING @k,@kind").unwrap(),
+        );
+        let expected=rows_of(e.execute(&format!("SELECT d.id,x.id AS ref_id FROM origin d LEFT JOIN detail x ON d.k=x.k AND x.kind={kind} WHERE d.k={k} ORDER BY d.id,x.id")).unwrap());
+        assert_eq!(rows, expected);
+    }
+    let q = sql.replacen('?', "1", 2);
+    let QueryResponse::ResultSet(r) = e.execute(&q).unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.rows.len(), 4);
+    assert_eq!(r.columns[0].source.table, "d");
+    assert_eq!(r.columns[1].source.table, "x");
+    assert_eq!(r.columns[1].name, "ref_id");
+    let crate::parser::Statement::Select(mut plan) = crate::parser::parse_statement(
+        &q.replace("FROM origin", "FROM test.origin")
+            .replace("FROM detail", "FROM test.detail"),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    crate::engine::executor::select::prepare_select_for_planning(e.db_for_tests(), &mut plan)
+        .unwrap();
+    assert!(
+        plan.derived.is_none() && plan.joins[0].derived.is_none(),
+        "{plan:?}"
+    );
+    let mut terms = vec![];
+    crate::parser::boolean::collect_expr_conjuncts(
+        plan.joins[0].condition.as_ref().unwrap(),
+        &mut terms,
+    );
+    assert_eq!(terms.len(), 3, "{terms:?}");
+    assert!(e
+        .execute("SELECT x.kind FROM origin d LEFT JOIN (SELECT b.k FROM detail b) x ON d.k=x.k")
+        .is_err());
+}
+
+#[test]
+fn derived_join_count_respects_cardinality_and_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE lhs(k INT)",
+        "CREATE TABLE rhs(k INT,flag INT)",
+        "INSERT INTO lhs VALUES(1),(2),(NULL)",
+        "INSERT INTO rhs VALUES(1,1),(1,1),(2,0),(NULL,1)",
+    ] {
+        e.execute(sql).unwrap();
+    }
+    let block="SELECT l.k,IF(d.flag=1,1,0) AS present FROM lhs l LEFT JOIN (SELECT * FROM rhs WHERE flag=1) d ON l.k=d.k ORDER BY l.k";
+    for (input, n) in [
+        (block.to_owned(), 4),
+        (format!("{block} LIMIT 2"), 2),
+        (block.replace("SELECT l.k", "SELECT DISTINCT l.k"), 3),
+        (block.replace("flag=1)", "flag=1 LIMIT 1)"), 3),
+    ] {
+        let sql = format!("SELECT COUNT(1) AS total FROM ({input}) z");
+        assert_eq!(
+            rows_of(e.execute(&sql).unwrap()),
+            vec![vec![Value::Int(n)]],
+            "{sql}"
+        );
+    }
+    let sql = format!("SELECT COUNT(*) FROM ({block}) z")
+        .replace("FROM lhs", "FROM test.lhs")
+        .replace("FROM rhs", "FROM test.rhs");
+    let crate::parser::Statement::Select(mut plan) = crate::parser::parse_statement(&sql).unwrap()
+    else {
+        panic!()
+    };
+    crate::engine::executor::select::prepare_select_for_planning(e.db_for_tests(), &mut plan)
+        .unwrap();
+    assert!(
+        plan.derived.is_none() && plan.order_by.is_empty() && plan.joins.len() == 1,
+        "{plan:?}"
+    );
+    assert!(e
+        .execute(&format!(
+            "SELECT COUNT(*) FROM ({}) z",
+            block.replace("d.flag", "d.absent")
+        ))
+        .is_err());
+}
+
+#[test]
+fn derived_join_empty_driver_skips_grouped_scan_but_validates_columns() {
+    use crate::engine::status_counters::{SessionCounter, SessionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    for sql in ["CREATE TABLE lhs(k INT)", "CREATE TABLE rhs(k INT,v INT)"] {
+        e.execute(sql).unwrap();
+    }
+    e.execute(&format!(
+        "INSERT INTO rhs VALUES {}",
+        (0..512)
+            .map(|n| format!("(1,{n})"))
+            .collect::<Vec<_>>()
+            .join(",")
+    ))
+    .unwrap();
+    let sql="SELECT l.k,r.mv FROM (SELECT k FROM lhs GROUP BY k) l LEFT JOIN (SELECT k,MAX(v) mv FROM rhs GROUP BY k) r ON l.k=r.k";
+    let status = SessionStatus::new_untracked();
+    let mut session = SessionContext {
+        status: Some(status.clone()),
+        ..Default::default()
+    };
+    let read = |session: &mut SessionContext| {
+        rows_of(support::execute_materialized(&e, session, sql).unwrap())
+    };
+    assert!(read(&mut session).is_empty());
+    assert!(status.snapshot().value(SessionCounter::HandlerReadRndNext) < 512);
+    assert!(e
+        .execute(&sql.replace("MAX(v)", "MAX(unknown_col)"))
+        .is_err());
+    e.execute("INSERT INTO lhs VALUES(1),(2)").unwrap();
+    let rows = read(&mut session);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&vec![Value::Int(1), Value::Int(511)]));
+    assert!(rows.contains(&vec![Value::Int(2), Value::Null]));
+}
+
+#[test]
+fn derived_join_guards_collation_hints_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_test_engine(dir.path());
+    e.execute("CREATE TABLE a(k VARCHAR(20) COLLATE utf8mb4_bin)")
+        .unwrap();
+    e.execute("CREATE TABLE b(k VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, n INT)")
+        .unwrap();
+    let prepare = |sql: &str| {
+        let crate::parser::Statement::Select(mut plan) =
+            crate::parser::parse_statement(sql).unwrap()
+        else {
+            panic!()
+        };
+        crate::engine::executor::select::prepare_select_for_planning(e.db_for_tests(), &mut plan)
+            .unwrap();
+        plan
+    };
+    let base="SELECT x.k FROM (SELECT * FROM test.a WHERE k='one') x LEFT JOIN (SELECT * FROM test.b WHERE n=1) y ON x.k=y.k";
+    let plan = prepare(base);
+    assert!(plan.derived.is_none() && plan.joins[0].derived.is_none());
+    let mut terms = vec![];
+    crate::parser::boolean::collect_expr_conjuncts(
+        plan.joins[0].condition.as_ref().unwrap(),
+        &mut terms,
+    );
+    assert_eq!(terms.len(), 2, "{terms:?}");
+    for q in [
+        base.replacen("SELECT", "SELECT /*+ NO_MERGE(y) */", 1),
+        base.replace("n=1", "n=1 ORDER BY k LIMIT 2"),
+        base.replace("n=1", "RAND()>0.25"),
+    ] {
+        assert!(prepare(&q).joins[0].derived.is_some(), "{q}");
+    }
+    for projection in ["1/y.n", "IF(y.k=1,1,0)", "RAND()"] {
+        let q=format!("SELECT COUNT(1) FROM (SELECT {projection} AS v FROM test.a x LEFT JOIN (SELECT * FROM test.b) y ON x.k=y.k ORDER BY x.k) d");
+        assert!(prepare(&q).derived.is_some(), "{q}");
+    }
+}
