@@ -337,7 +337,13 @@ pub(in crate::engine::executor::select) fn empty_result_columns_from_fields(
             .collect(),
         group: None,
         agg_values: None,
-        schema: PlanRow::empty_schema(),
+        // Wide metadata projections resolve many identifiers against one
+        // immutable schema. Build the existing lookup lazily, once per bind.
+        schema: if stmt.projection.len() > super::super::row_schema::LOOKUP_THRESHOLD {
+            RowSchema::empty().into()
+        } else {
+            PlanRow::empty_schema()
+        },
     };
     projection_result_columns(stmt, &sample, |expr, alias| {
         projected_expr_column(expr, alias, &sample)

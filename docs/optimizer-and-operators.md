@@ -433,6 +433,17 @@ the merge order of partials within a group. They do not split a single group.
 these paths. The latter counts partitions with a positive scheduling
 estimate and can differ from the number of partitions written to disk.
 
+## Prepared Result Metadata
+
+For a direct column projection over a base table and inner or cross joins
+with independent derived inputs, PREPARE can bind result metadata without
+choosing a physical join order. It validates column references and static
+collations, describes each input and preserves aliases, catalog origins,
+wire types and flags. Wide projections share a column lookup for the
+duration of that binding. Preparing the statement again resolves the
+current schema. Outer joins, LATERAL references and merged USING or
+NATURAL columns continue to use their existing binding paths.
+
 ## Reusable Plans and the Plan Cache
 
 A cached plan retains the normalized query, physical operators, object

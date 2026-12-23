@@ -1567,3 +1567,83 @@ fn grouped_key_filter_preserves_multiplicity_and_snapshot_for_prepared_reads() {
     run("ROLLBACK");
     assert_eq!(rows_of(run(execute)), second);
 }
+
+#[test]
+fn prepare_join_metadata_avoids_costing_and_matches_physical_binding() {
+    use crate::engine::cbo::trace;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE observations (id BIGINT UNSIGNED PRIMARY KEY, region VARCHAR(20), seq INT, rank_no INT, amount DECIMAL(12,3), details VARCHAR(30) INVISIBLE, KEY k(region,seq))").unwrap();
+    let mut session = SessionContext::default();
+    let connection = u32::MAX - 1223;
+    let _trace = trace::activate(connection, true);
+    let domain = " FROM observations r, (SELECT MAX(m.rank_no) AS peak FROM observations m WHERE m.region=?) d WHERE r.region=? AND r.rank_no=d.peak";
+    for projection in [
+        "id,region,seq,rank_no,amount,r.ID AS k,r.region,r.seq,r.rank_no,d.peak AS high",
+        "r.*,d.*",
+        "r.id, d.peak",
+    ] {
+        let sql = format!("SELECT {projection}{domain} AND r.seq=(SELECT MAX(r.seq){domain})");
+        let mut describe = |s: &str| {
+            trace::begin(s);
+            let columns = engine.describe_prepared_statement(&mut session, s).unwrap();
+            trace::complete_statement();
+            let events = trace::rows()[0][1].to_display_string();
+            // Both paths emit plan_selected. Only the planner publishes a
+            // cost and physical properties. Require a complete trace too.
+            assert!(events.contains("plan_selected"), "{events}");
+            (columns, events.contains("physical_properties"))
+        };
+        let (fast, planned) = describe(&sql);
+        // An ordering clause requires the full binder. It cannot affect
+        // output type, nullability, display name or catalog provenance.
+        let (reference, costed) = describe(&format!("{sql} ORDER BY r.id"));
+        assert!(costed, "missing physical-plan control");
+        assert_eq!(fast, reference, "{projection}");
+        assert!(
+            !planned,
+            "metadata-only projection was costed: {projection}"
+        );
+    }
+    trace::clear_connection(connection);
+}
+
+#[test]
+fn prepare_join_metadata_rebinds_schema_and_preserves_name_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    engine.execute("CREATE TABLE events (id INT PRIMARY KEY, k INT, payload VARCHAR(10), hidden_value INT INVISIBLE)").unwrap();
+    let mut session = SessionContext::default();
+    let mut describe = |s: &str| engine.describe_prepared_statement(&mut session, s);
+    let source =
+        " FROM events r JOIN (SELECT k,MIN(id) AS low_id FROM events GROUP BY k) d ON r.k=d.k";
+    let query = format!("SELECT r.*, r.hidden_value AS extra, d.low_id{source}");
+    let columns = describe(&query).unwrap();
+    assert_eq!(
+        columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["id", "k", "payload", "extra", "low_id"]
+    );
+    let general = describe(&format!("{query} ORDER BY r.id")).unwrap();
+    assert_eq!(columns, general);
+    for bad in [
+        format!("SELECT k{source}"),
+        format!("SELECT r.absent{source}"),
+        format!("SELECT events.id{source}"),
+        format!("SELECT d.low_id{source} WHERE r.k=(SELECT MAX(absent) FROM events)"),
+        format!("SELECT r.id{}", source.replace("d.k", "d.absent")),
+    ] {
+        let err = describe(&bad).unwrap_err();
+        let general = describe(&format!("{bad} ORDER BY r.id")).unwrap_err();
+        assert_eq!(err.to_string(), general.to_string(), "{bad}");
+    }
+    engine
+        .execute("ALTER TABLE events ADD COLUMN fresh BIGINT")
+        .unwrap();
+    let refreshed = describe(&query).unwrap();
+    assert_eq!(refreshed.len(), columns.len() + 1);
+    assert_eq!(refreshed[3].name, "fresh");
+    assert_eq!(
+        refreshed,
+        describe(&format!("{query} ORDER BY r.id")).unwrap()
+    );
+}

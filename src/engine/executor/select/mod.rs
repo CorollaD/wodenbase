@@ -5269,6 +5269,109 @@ fn validate_prepared_dml_names(
     planner::validate_select_column_references(db, &query)
 }
 
+/// The PREPARE caller has already validated names (including nested scopes)
+/// and static collations. Plain inner joins do not change the nullability or
+/// type of a source column. Describe their inputs directly without inventing
+/// CTE identities, cloning the whole query and costing a physical join.
+fn describe_prepared_join(db: &Database, stmt: &Select) -> Result<Option<Vec<Column>>, QueryError> {
+    use crate::parser::JoinType;
+    if !stmt.joins.iter().any(|join| join.derived.is_some())
+        || stmt.from.len() != 1
+        || stmt.derived.is_some()
+        || stmt.values.is_some()
+        || stmt.json_table.is_some()
+        || stmt.rls_security_context.is_some()
+        || stmt.rls_expression_settings.is_some()
+        || stmt.merged_output.is_some()
+        || stmt.inlined_cte
+        || stmt.no_merge
+        || stmt.straight_join
+        || stmt.distinct
+        || stmt.for_update
+        || stmt.lock_clause.is_some()
+        || !stmt.query_hints.is_empty()
+        || !stmt.hint_warnings.is_empty()
+        || stmt.limit.is_some()
+        || stmt.offset.is_some()
+        || !stmt.group_by.is_empty()
+        || !stmt.grouping_sets.is_empty()
+        || stmt.group_by_modifier != crate::parser::GroupByModifier::None
+        || stmt.having.is_some()
+        || !stmt.named_windows.is_empty()
+        || !stmt.order_by.is_empty()
+        || stmt.joins.iter().any(|j| {
+            !matches!(j.join_type, JoinType::Inner | JoinType::Cross)
+                || j.natural
+                || j.lateral
+                || j.straight
+                || !j.using_columns.is_empty()
+        })
+        || !stmt.projection.iter().all(|item| match item {
+            SelectItem::Expr {
+                expr: Expr::Identifier(name),
+                ..
+            } => !name.eq_ignore_ascii_case("rowid"),
+            SelectItem::Expr {
+                expr: Expr::CompoundIdentifier(parts),
+                ..
+            } => parts
+                .last()
+                .is_some_and(|n| !n.eq_ignore_ascii_case("rowid")),
+            SelectItem::QualifiedWildcard(_) | SelectItem::Wildcard => true,
+            _ => false,
+        })
+        || planner::shared_alias::has_collision(stmt)
+    {
+        return Ok(None);
+    }
+    let inputs = std::iter::once((&stmt.from[0], None))
+        .chain(stmt.joins.iter().map(|j| (&j.table, j.derived.as_ref())));
+    let mut sources = Vec::with_capacity(1 + stmt.joins.len());
+    for (source, derived) in inputs {
+        if source.name == "$nested_join_preserve"
+            || source.has_table_function()
+            || source.system_time.is_some()
+            || source.sample.is_some()
+            || !source.index_hints.is_empty()
+            || !source.partitions.is_empty()
+        {
+            return Ok(None);
+        }
+        let schema = if derived.is_some() {
+            None
+        } else {
+            if is_system_table_query(&source.name) || super::cte::lookup_cte(&source.name).is_some()
+            {
+                return Ok(None);
+            }
+            let table = db.table(&source.name)?;
+            if table.system || table.row_security.enabled {
+                return Ok(None);
+            }
+            Some(table)
+        };
+        sources.push((source, derived, schema));
+    }
+
+    let mut fields = Vec::new();
+    for (source, derived, schema) in sources {
+        if let Some(query) = derived {
+            let mut columns = describe_subquery_columns(db, query)?;
+            publish_derived_columns(source, query, &stmt.query_hints, &mut columns)?;
+            let alias = source.alias.as_deref().unwrap_or(&source.name);
+            fields.extend(
+                columns
+                    .iter()
+                    .map(|c| join_source_column_meta(c, &source.name, &source.name, alias)),
+            );
+        } else if let Some(schema) = schema {
+            let table = planner::PlanTable::new(schema.id, schema, source.alias.clone());
+            plan::push_table_fields(&mut fields, &table, None);
+        }
+    }
+    plan::empty_result_columns_from_fields(stmt, fields).map(Some)
+}
+
 pub(super) fn describe_statement_columns<'q>(
     db: &Database,
     session: &SessionContext,
@@ -5300,6 +5403,9 @@ pub(super) fn describe_statement_columns<'q>(
                         crate::engine::expr::validate_expr_collations(expr, &table)
                     })?;
                 }
+            }
+            if let Some(columns) = describe_prepared_join(db, stmt)? {
+                return Ok(columns);
             }
             describe_select_columns(db, stmt)
         }
