@@ -7267,3 +7267,41 @@ fn sip_preserves_direct_unique_probes_but_filters_nonunique_targets() {
     );
     assert_eq!(targets("SELECT d.* FROM driver d JOIN dim m IGNORE INDEX (xy) ON m.x=d.a AND m.y=d.b WHERE d.sel=1"), ["m.x"]);
 }
+
+#[test]
+fn dict_kernel_frequency_comparisons_match_executor_domains() {
+    let short =
+        |v: &str| Value::SmallString(crate::types::SmallStringBuf::from_slice(v.as_bytes()));
+    let values = [
+        Value::String("Á".into()),
+        short("a"),
+        short("A "),
+        short("a\0"),
+        Value::String("1".into()),
+        short("01"),
+        Value::Int(1),
+        Value::Null,
+        Value::Bytes(b"a".to_vec()),
+    ];
+    for collation in [
+        "utf8mb4_0900_ai_ci",
+        "utf8mb4_bin",
+        "utf8mb4_0900_as_cs",
+        "binary",
+    ] {
+        let id = crate::charset::collation_id(collation);
+        crate::engine::expr::with_compare_collation(Some(id), || {
+            for left in &values {
+                for right in &values {
+                    let expected = crate::engine::expr::compare_values(left, right)
+                        .is_ok_and(|ord| ord.is_eq());
+                    assert_eq!(
+                        stats_values_equal(left, right),
+                        expected,
+                        "{collation}: {left:?}, {right:?}"
+                    );
+                }
+            }
+        });
+    }
+}

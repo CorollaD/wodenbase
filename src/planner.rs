@@ -14853,7 +14853,14 @@ fn choose_scan_checked(
             .as_ref()
             .map(|(access, _)| estimate_index_access_rows(&table.schema, access, total_rows))
             .unwrap_or(total_rows);
-        let intersection_reduces_heap = matches!(&merge.node, IndexMergeNode::Intersection { .. })
+        // The independence estimate alone is weak evidence for paying
+        // extra to sort unordered RowIds when the single-index candidates
+        // fit in one page worth of rows. Still allow a cheaper intersection,
+        // ordered streams, large heap reductions and explicit hints.
+        let intersection_reduces_heap = matches!(&merge.node,
+            IndexMergeNode::Intersection { children }
+                if children.iter().all(IndexMergeNode::is_row_id_ordered)
+                    || single_access_rows * table_pages > total_rows)
             && merge.rows * 4.0 < single_access_rows;
         let scan_cost = anticipated_seq_scan_cost_parts(
             table,
@@ -17085,6 +17092,16 @@ fn selectivity_signature_impl(
 /// predicate that will actually run and prevents an existing heavy value from
 /// being mistaken for an absent residual value.
 fn stats_values_equal(left: &Value, right: &Value) -> bool {
+    // Use the executor's borrowed text lane under the active column
+    // collation. Numeric coercion and raw bytes still need compare_values.
+    if let (Some(l), Some(r)) = (
+        crate::types::value_str(left),
+        crate::types::value_str(right),
+    ) {
+        if let Some(ordering) = crate::engine::expr::compare_borrowed_strings(l, r) {
+            return ordering.is_eq();
+        }
+    }
     crate::engine::expr::compare_values(left, right)
         .is_ok_and(|ordering| ordering == std::cmp::Ordering::Equal)
 }

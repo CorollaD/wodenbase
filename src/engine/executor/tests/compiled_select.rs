@@ -2595,3 +2595,173 @@ fn quoted_text_select_rebinds_utf8_preserves_constants_and_warnings() {
     session.sql_mode = "NO_BACKSLASH_ESCAPES".to_string();
     assert!(engine.cached_text_statement(&session, first).is_none());
 }
+
+#[test]
+fn dict_kernel_text_in_rebinds_each_list_and_trailing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE tags(id INT PRIMARY KEY, tag VARCHAR(32), flag VARCHAR(8))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO tags VALUES(1,'甲','a'),(2,'乙','b'),(3,'z','c'),(4,NULL,'c')")
+        .unwrap();
+    let first = "SELECT id FROM tags WHERE tag IN ('x','x','甲') AND flag NOT IN ('x','y','y','y','b') AND flag != 'z' ORDER BY id";
+    assert_eq!(
+        rows_of(engine.execute_with_session(&mut session, first).unwrap()),
+        vec![vec![Value::Int(1)]]
+    );
+    let (parsed, _, _) = engine
+        .cached_text_statement(&session, first)
+        .expect("verified exact arity");
+    let qualified = std::sync::Arc::new(
+        engine
+            .prepare_statement_template(&mut session, first, (*parsed).clone())
+            .unwrap(),
+    );
+    let mut state = PreparedSelectMemoState::default();
+    for (last, excluded, tail, expected) in [
+        ("乙", "a", "c", Some(2)),
+        ("甲", "a", "b", None),
+        ("z", "a", "c", None),
+        ("z", "a", "b", Some(3)),
+    ] {
+        let sql = format!("SELECT id FROM tags WHERE tag IN ('x','x','{last}') AND flag NOT IN ('x','y','y','y','{excluded}') AND flag != '{tail}' ORDER BY id");
+        let (source, params, shape) = engine.cached_text_statement(&session, &sql).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&source, &parsed));
+        assert_eq!(params.len(), 9);
+        let actual = crate::engine::params::with_auto_params_slice(&params, || {
+            compiled(&engine, &mut session, &mut state, &qualified, &sql, &params)
+        })
+        .unwrap()
+        .unwrap();
+        let rows = expected
+            .map(|id| vec![vec![Value::Int(id)]])
+            .unwrap_or_default();
+        assert_eq!(rows_of(actual), rows);
+        assert_eq!(
+            rows_of(
+                engine
+                    .execute_parsed_with_params(&mut session, &sql, source, params, shape)
+                    .unwrap()
+            ),
+            rows
+        );
+    }
+    let null = first.replace("'b')", "NULL)");
+    assert!(rows_of(engine.execute_with_session(&mut session, &null).unwrap()).is_empty());
+}
+
+#[test]
+fn dict_kernel_text_in_preserves_limit_slots_and_arity_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE ints(id INT PRIMARY KEY)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO ints VALUES(1),(2),(3)")
+        .unwrap();
+    for n in [3, 4, 11, 63, 64, 65] {
+        let list = (1..=n).map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id FROM ints WHERE id IN ({list}) ORDER BY id LIMIT 2 OFFSET 1");
+        let expected = rows_of(engine.execute_with_session(&mut session, &sql).unwrap());
+        assert_eq!(expected, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+        let cached = engine.cached_text_statement(&session, &sql);
+        if n > 64 {
+            // A literal-only fallback may be cached by exact SQL, but the
+            // oversized list must not publish a shared parameter template.
+            assert!(cached.is_none_or(|(_, params, _)| params.is_empty()));
+            let changed = sql.replace("(1,2,3,", "(1,0,3,");
+            assert_eq!(
+                rows_of(engine.execute_with_session(&mut session, &changed).unwrap()),
+                vec![vec![Value::Int(3)]]
+            );
+            continue;
+        }
+        let (source, params, shape) = cached.unwrap_or_else(|| panic!("arity {n}"));
+        assert_eq!(params.len(), n + 2);
+        assert_eq!(
+            rows_of(
+                engine
+                    .execute_parsed_with_params(&mut session, &sql, source, params, shape)
+                    .unwrap()
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn dict_kernel_selectivity_rechecks_changed_values_and_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE freq(id INT PRIMARY KEY, v VARCHAR(32), KEY kv(v))")
+        .unwrap();
+    engine
+        .execute("INSERT INTO freq VALUES(1,'rare'),(2,'x'),(3,'x'),(4,'x'),(5,NULL)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE freq").unwrap();
+    let sql = "SELECT id FROM freq WHERE v=? ORDER BY id";
+    let parsed = engine.prepare_cached(&mut session, sql, 1).unwrap();
+    let mut state = PreparedSelectMemoState::default();
+    let rare = Value::String("rare".into());
+    let hot = Value::String("x".into());
+    let first = compiled(
+        &engine,
+        &mut session,
+        &mut state,
+        &parsed,
+        sql,
+        std::slice::from_ref(&rare),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rows_of(first), vec![vec![Value::Int(1)]]);
+    let PreparedSelectMemoState::Ready(memo) = &state else {
+        panic!("prepared memo")
+    };
+    let check = |value: &Value| {
+        let mut suffix = None;
+        let valid = crate::engine::executor::compiled_select::memo_matches_execution(
+            engine.db_for_tests(),
+            memo,
+            engine.plan_cache().current_epoch(),
+            &session,
+            std::slice::from_ref(value),
+            &mut suffix,
+        );
+        (valid, suffix.is_some())
+    };
+    assert_eq!(check(&rare), (true, false));
+    assert_eq!(check(&hot), (false, true));
+    assert!(!check(&Value::Int(1)).0);
+    engine
+        .execute("UPDATE freq SET v='rare' WHERE id IN (2,3,4)")
+        .unwrap();
+    engine.execute("ANALYZE TABLE freq").unwrap();
+    assert!(!check(&rare).0);
+    for value in [rare, hot, Value::Null, Value::String("z".repeat(4096))] {
+        let values = [value];
+        let expected = rows_of(legacy(&engine, &mut session, &parsed, sql, &values).unwrap());
+        let response = compiled(&engine, &mut session, &mut state, &parsed, sql, &values)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows_of(response), expected);
+        if matches!(&values[0], Value::String(v) if v.len() > 2048) {
+            let mut fresh = PreparedSelectMemoState::default();
+            let response = compiled(&engine, &mut session, &mut fresh, &parsed, sql, &values)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows_of(response), expected);
+            let PreparedSelectMemoState::Ready(memo) = fresh else {
+                panic!("prepared memo")
+            };
+            assert!(memo.selectivity_sample.is_none());
+        }
+    }
+}

@@ -5115,6 +5115,7 @@ fn walk_plan_tables<F: FnMut(&PlanTable)>(plan: &PhysicalPlan, f: &mut F) {
         | PhysicalPlan::ParallelSampleScan { table, .. }
         | PhysicalPlan::ZoneMapScan { table, .. }
         | PhysicalPlan::IndexLookup { table, .. }
+        | PhysicalPlan::IndexMerge { table, .. }
         | PhysicalPlan::IndexMultiLookup { table, .. }
         | PhysicalPlan::IndexRangeScan { table, .. }
         | PhysicalPlan::IndexFastScan { table, .. }

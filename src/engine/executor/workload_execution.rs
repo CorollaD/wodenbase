@@ -815,6 +815,7 @@ impl StorageQueryEngine {
                 // their ordinary execution path. Prepared inputs are already
                 // numbered and must retain the client's bindings.
                 let auto;
+                let published_params;
                 if parsed.is_none() && owned_params.as_ref().is_none_or(Vec::is_empty) {
                     let mode = if !self.plan_cache_enabled {
                         crate::engine::auto_param::AutoParameterizeMode::Off
@@ -836,10 +837,13 @@ impl StorageQueryEngine {
                         // Preparation must publish the same parser-proven text
                         // vehicle as execution. A cached literal AST otherwise
                         // diverts COM_QUERY into one compiled plan per value.
-                        if let Some(published) =
+                        if let Some((published, bindings)) =
                             self.cache_text_statement_shape(session, sql, &statement, &auto)
                         {
                             statement = (*published).clone();
+                            // The text vehicle can omit synthetic IN padding.
+                            published_params = bindings;
+                            bound = &published_params;
                             memo_source = published;
                             published_vehicle = true;
                         }

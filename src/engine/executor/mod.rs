@@ -7653,7 +7653,7 @@ impl StorageQueryEngine {
         sql: &str,
         statement: &Statement,
         auto_result: &crate::engine::auto_param::AutoParamResult,
-    ) -> Option<Arc<Statement>> {
+    ) -> Option<(Arc<Statement>, Vec<Value>)> {
         if auto_result.fingerprint.is_none() {
             if sql.len() <= 4096
                 && !matches!(
@@ -7683,7 +7683,10 @@ impl StorageQueryEngine {
                                 && scanned == params
                                 && parse_statement(&key.sql).ok().as_ref() == Some(&template)
                             {
-                                return Some(self.statement_cache.insert(key, Arc::new(template)));
+                                return Some((
+                                    self.statement_cache.insert(key, Arc::new(template)),
+                                    scanned,
+                                ));
                             }
                         }
                     }
@@ -7705,18 +7708,48 @@ impl StorageQueryEngine {
         // every extracted value, its position and the complete template.
         let proven =
             |(key, mut scanned): (crate::engine::cache::ParsedStatementKey, Vec<Value>)| {
-                (normalize_text_limit_params(statement, &mut scanned)
-                    && scanned == auto_result.params
-                    && parse_statement(&key.sql).ok().as_ref() == Some(statement))
-                .then_some(key)
+                if scanned.len() == auto_result.params.len() {
+                    return (normalize_text_limit_params(statement, &mut scanned)
+                        && scanned == auto_result.params
+                        && parse_statement(&key.sql).ok().as_ref() == Some(statement))
+                    .then(|| {
+                        (
+                            self.statement_cache
+                                .insert(key, Arc::new(statement.clone())),
+                            scanned,
+                        )
+                    });
+                }
+                // IN padding belongs to the ordinary plan-cache fingerprint.
+                // Publish only the parser-proven, unpadded text shape. Never
+                // infer padding by dropping equal values: genuine duplicates
+                // and later predicates must keep their own parameter slots.
+                if scanned.len() > auto_result.params.len()
+                    || !matches!(statement, Statement::Select(_))
+                {
+                    return None;
+                }
+                let raw =
+                    self.statement_cache
+                        .get(&crate::engine::cache::ParsedStatementKey::new(
+                            sql,
+                            parser_mode_bits,
+                        ))?;
+                let (template, params) =
+                    crate::engine::auto_param::exact_text_select_template((*raw).clone())?;
+                (normalize_text_limit_params(&template, &mut scanned)
+                    && scanned == params
+                    && parse_statement(&key.sql).ok().as_ref() == Some(&template))
+                .then(|| {
+                    (
+                        self.statement_cache.insert(key, Arc::new(template)),
+                        scanned,
+                    )
+                })
             };
-        let key = text_shape_key_and_params(sql, parser_mode_bits)
+        text_shape_key_and_params(sql, parser_mode_bits)
             .and_then(proven)
-            .or_else(|| quoted_select_shape(sql, parser_mode_bits).and_then(proven))?;
-        Some(
-            self.statement_cache
-                .insert(key, Arc::new(statement.clone())),
-        )
+            .or_else(|| quoted_select_shape(sql, parser_mode_bits).and_then(proven))
     }
 
     /// COM_QUERY inline route: the session obtains the exact cached AST and

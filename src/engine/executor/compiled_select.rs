@@ -378,7 +378,14 @@ pub(super) fn compile_prepared_select_from_memo(
         let fingerprint = crate::engine::auto_param::structural_fingerprint(&semantic_statement);
         (Arc::new(normalized), Arc::<str>::from(fingerprint))
     };
-    let selectivity = crate::planner::parameter_selectivity_signature(db, &normalized, params);
+    let catalog_epoch = db.catalog_publication_epoch();
+    let selectivity_vector_dependency = std::sync::OnceLock::new();
+    let selectivity = crate::planner::parameter_selectivity_signature_memoized(
+        db,
+        &normalized,
+        params,
+        &selectivity_vector_dependency,
+    );
     let mut parameter_plan_signature =
         crate::engine::auto_param::parameter_plan_signature(&normalized, params);
     let mut typed_fingerprint = structural_fingerprint.to_string();
@@ -433,7 +440,13 @@ pub(super) fn compile_prepared_select_from_memo(
         let mdl_requests = prepared_statement_mdl_requests(db, session, &statement);
         compiled.initialize_execution_envelope(required_privileges.into(), mdl_requests.into());
     }
+    let mut selectivity_sample = None;
     if !has_parameter_independent_cardinality(&compiled) {
+        // Vector crossover also depends on session search settings.
+        if !selectivity.is_empty() && selectivity_vector_dependency.get() == Some(&false) {
+            selectivity_sample =
+                capture_selectivity_sample(catalog_epoch, parameter_plan_signature.len(), params);
+        }
         parameter_plan_signature.push_str(&selectivity);
     }
     let workload_cost = (!super::workload_execution::select_has_residual_subqueries(&normalized))
@@ -450,7 +463,8 @@ pub(super) fn compile_prepared_select_from_memo(
         authorized_auth_epoch: std::sync::atomic::AtomicU64::new(0),
         alternates: parking_lot::Mutex::new(Vec::new()),
         selectivity_static: std::sync::OnceLock::new(),
-        selectivity_vector_dependency: std::sync::OnceLock::new(),
+        selectivity_sample,
+        selectivity_vector_dependency,
     })
 }
 
@@ -524,6 +538,48 @@ pub(super) fn memo_is_current(
         && memo_catalog_is_valid(db, memo, current_epoch)
 }
 
+/// Keep at most one small input per memo. Decline floating-point and
+/// complex values whose equality may not imply identical cost inputs.
+fn capture_selectivity_sample(
+    catalog_epoch: u64,
+    suffix_start: usize,
+    params: &[crate::types::Value],
+) -> Option<Box<crate::engine::api::SelectivitySample>> {
+    use super::mem_budget;
+    use crate::engine::api::SelectivitySample;
+    use crate::types::Value;
+    const MAX_BYTES: usize = 2048;
+    if params.len() > MAX_BYTES / std::mem::size_of::<Value>()
+        || !params.iter().all(|v| {
+            matches!(
+                v,
+                Value::Null
+                    | Value::Int(_)
+                    | Value::UInt(_)
+                    | Value::String(_)
+                    | Value::SmallString(_)
+            )
+        })
+    {
+        return None;
+    }
+    let bytes = mem_budget::estimate_row_bytes(params)
+        .saturating_add(std::mem::size_of::<SelectivitySample>());
+    if bytes > MAX_BYTES {
+        return None;
+    }
+    let charge = mem_budget::ControlledMemoryCharge::try_new_optional(
+        mem_budget::ControlledMemoryCategory::DerivedCache,
+        bytes,
+    )?;
+    Some(Box::new(SelectivitySample {
+        catalog_epoch,
+        suffix_start,
+        bindings: params.to_vec(),
+        _charge: charge,
+    }))
+}
+
 /// The signature `memo` would record for `params`. The selectivity tier is
 /// computed at most once per EXECUTE and shared by every candidate memo.
 fn current_parameter_signature_matches(
@@ -532,10 +588,17 @@ fn current_parameter_signature_matches(
     params: &[crate::types::Value],
     selectivity: &mut Option<String>,
 ) -> bool {
-    let suffix = if has_parameter_independent_cardinality(&memo.compiled)
+    // Catalog and session guards have already passed. Reuse only the
+    // selectivity tier, still checking domain and LIMIT/OFFSET classes.
+    let suffix = if let Some(sample) = memo.selectivity_sample.as_ref().filter(|sample| {
+        sample.catalog_epoch == db.catalog_publication_epoch() && sample.bindings == params
+    }) {
+        &memo.parameter_plan_signature[sample.suffix_start..]
+    } else if has_parameter_independent_cardinality(&memo.compiled)
         || *memo.selectivity_static.get_or_init(|| {
             crate::planner::parameter_selectivity_is_static(db, &memo.presentation_select)
-        }) {
+        })
+    {
         ""
     } else {
         selectivity

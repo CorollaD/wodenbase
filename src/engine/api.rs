@@ -1977,6 +1977,24 @@ impl QueryResponse {
     }
 }
 
+/// Optional handle-local proof for reusing just the selectivity suffix.
+/// These values never supply execution bindings or enter the shared plan.
+pub(crate) struct SelectivitySample {
+    pub(crate) catalog_epoch: u64,
+    pub(crate) suffix_start: usize,
+    pub(crate) bindings: Vec<Value>,
+    pub(crate) _charge: crate::engine::executor::mem_budget::ControlledMemoryCharge,
+}
+
+impl std::fmt::Debug for SelectivitySample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectivitySample")
+            .field("catalog_epoch", &self.catalog_epoch)
+            .field("arity", &self.bindings.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Per-prepared-handle L0 memo. It borrows the immutable cross-session
 /// compiled plan and retains only handle-local presentation plus its last
 /// authorized catalog epoch. Privilege/MDL recipes live on the shared plan;
@@ -2015,6 +2033,7 @@ pub struct PreparedSelectMemo {
     /// `presentation_select`; valid for as long as the memo's catalog
     /// dependencies, which are revalidated first on every EXECUTE.
     pub(crate) selectivity_static: std::sync::OnceLock<bool>,
+    pub(crate) selectivity_sample: Option<Box<SelectivitySample>>,
     /// `has_vector_cost_dependency(presentation_select)`, memoized for the
     /// per-EXECUTE selectivity signature.
     pub(crate) selectivity_vector_dependency: std::sync::OnceLock<bool>,
