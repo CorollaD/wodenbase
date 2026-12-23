@@ -176,6 +176,18 @@ payload. At runtime, a Bloom filter, an exact integer set, or a key set can be
 injected into the probe scan; the parent join always remains the final
 correctness check.
 
+When a selective input can probe a complete unique B-tree key on a
+direct join, the optimizer can skip generating a redundant single-column
+`IN` subquery. Other join edges remain eligible for filter propagation.
+The optimizer still costs the available join algorithms and retains the
+original join conditions.
+
+A small, deterministic query projecting one table's columns with
+`alias.*` can finish on the current worker when the expanded columns fit
+the query budget. The executor checks column ownership and limits the
+probe to 256 rows. If the estimate is too low, it discards the provisional
+rows and diagnostics and streams the query using the same read view.
+
 For repeated batches of exact unique-index probes, an index can retain
 up to four sorted runs of positive key-to-row-ID mappings within a
 256 KiB budget charged to the derived cache. Reuse requires matching

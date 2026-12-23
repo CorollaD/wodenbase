@@ -1500,12 +1500,22 @@ fn execute_physical_select_inner(
                     SMALL_RESULT_PROBE_MAX_ROWS,
                 )? {
                     super::vec_bridge::NativePlanValues::Complete(native, mut rows) => {
+                        let width = native.len();
                         // Present exactly the result metadata the streaming
                         // response would have used (declared precision,
                         // origins, flags), not the batch template's.
-                        let columns = empty_result_columns(stmt, plan)
-                            .or_else(|_| super::describe_select_columns(db, stmt))?;
-                        if columns.len() == native.len() {
+                        // The qualified wildcard was checked slot by slot
+                        // against the compiled input before opening the probe.
+                        let columns = if matches!(
+                            stmt.projection.as_slice(),
+                            [SelectItem::QualifiedWildcard(_)]
+                        ) {
+                            native
+                        } else {
+                            empty_result_columns(stmt, plan)
+                                .or_else(|_| super::describe_select_columns(db, stmt))?
+                        };
+                        if columns.len() == width {
                             let normalizer = super::stream::SelectResultNormalizer::new(
                                 &columns,
                                 &stmt.projection,
@@ -1688,7 +1698,8 @@ const SMALL_RESULT_PROBE_MAX_ROWS: usize = 256;
 /// oversized result, executed again for streaming. That requires a small
 /// estimated result and a statement whose evaluation has no observable side
 /// effects or volatility beyond diagnostics: only explicit plain column/
-/// constant/parameter expressions and the standard aggregates, no wildcards,
+/// constant/parameter expressions, bounded qualified projections and the
+/// standard aggregates. Exclude source-order-dependent wildcards,
 /// subqueries, variables, window functions, row locks or FOUND_ROWS
 /// bookkeeping.
 fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan) -> bool {
@@ -1706,13 +1717,18 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
         || stmt.json_table.is_some()
         || !stmt.named_windows.is_empty()
         || plan_contains_cte_scan(plan)
-        // Views and CTEs carry their own expressions; only base tables keep
-        // every evaluated expression visible in this statement.
+        // Replaying a probe must not resample inputs or re-evaluate
+        // expressions hidden in a derived source or security policy.
+        || stmt.joins.iter().any(|join| join.derived.is_some())
         || !stmt
             .from
             .iter()
             .chain(stmt.joins.iter().map(|join| &join.table))
-            .all(|table| db.table(&table.name).is_ok())
+            .all(|table| {
+                table.sample.is_none()
+                    && table.system_time.is_none()
+                    && db.table(&table.name).is_ok_and(|schema| !schema.row_security.enabled)
+            })
     {
         return false;
     }
@@ -1733,17 +1749,29 @@ fn small_result_probe_allowed(db: &Database, stmt: &Select, plan: &PhysicalPlan)
             | Expr::Like { .. }
             | Expr::Case { .. }
             | Expr::Tuple(_) => false,
-            Expr::Function { name, .. } => !["COUNT", "SUM", "MIN", "MAX", "AVG"]
+            Expr::Function { name, .. } => !["COUNT", "SUM", "MIN", "MAX", "AVG", "ISNULL"]
                 .iter()
-                .any(|aggregate| name.eq_ignore_ascii_case(aggregate)),
+                .any(|builtin| name.eq_ignore_ascii_case(builtin)),
             _ => true,
         })
     }
-    // Wildcards keep the streaming path's source-order expansion.
-    stmt.projection.iter().all(|item| match item {
-        SelectItem::Expr { expr, .. } => pure(expr),
-        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
-    }) && stmt.selection.as_ref().is_none_or(pure)
+    // A qualified wildcard preserves one relation's column order even
+    // after join reordering. Require the native binding to agree on its
+    // qualifier (an alias can shadow another table name), and bound the
+    // expanded payload before opening the probe. Bare * needs SQL order.
+    let projection_safe = match stmt.projection.as_slice() {
+        [SelectItem::QualifiedWildcard(qualifier)] => {
+            super::vec_bridge::qualified_output_layout(plan, qualifier).is_some_and(|layout| {
+                bounded_projection_bytes(layout.output_fields(), SMALL_RESULT_PROBE_MAX_ROWS)
+                    .is_some()
+            })
+        }
+        items => items
+            .iter()
+            .all(|item| matches!(item, SelectItem::Expr { expr, .. } if pure(expr))),
+    };
+    projection_safe
+        && stmt.selection.as_ref().is_none_or(pure)
         && stmt.having.as_ref().is_none_or(pure)
         && stmt.group_by.iter().all(pure)
         && stmt.order_by.iter().all(|order| pure(&order.expr))
@@ -1868,6 +1896,10 @@ fn bounded_native_projection_bytes(
         return None;
     }
     let template = super::vec_bridge::preflight_query_output_template(plan).ok()??;
+    bounded_projection_bytes(&template, rows)
+}
+
+fn bounded_projection_bytes(template: &[PlanField], rows: usize) -> Option<usize> {
     let bytes = template.iter().try_fold(0usize, |bytes, field| {
         let heap = match field.column_type {
             crate::types::ColumnType::VarString => {

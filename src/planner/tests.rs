@@ -7224,3 +7224,46 @@ fn leading_range_has_no_equality_discount_in_index_join() {
         );
     }
 }
+
+#[test]
+fn sip_preserves_direct_unique_probes_but_filters_nonunique_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    for sql in [
+        "CREATE TABLE driver (a INT, b INT, sel INT)",
+        "CREATE TABLE dim (x INT, y INT, UNIQUE KEY xy(x,y))",
+        "CREATE TABLE detail (k INT, v INT, KEY by_k(k))",
+        "INSERT INTO driver VALUES (1,1,1),(2,2,0),(3,3,0),(4,4,0)",
+        "INSERT INTO dim VALUES (1,1),(1,2),(2,2),(3,3),(4,4)",
+        "INSERT INTO detail VALUES (1,1),(1,2),(2,2),(3,3),(4,4),(5,5)",
+        "ANALYZE TABLE driver",
+        "ANALYZE TABLE dim",
+        "ANALYZE TABLE detail",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    let targets = |sql: &str| {
+        let Statement::Select(mut select) = parse_statement(sql).unwrap() else {
+            unreachable!()
+        };
+        propagate_sideways_dimension_filters(engine.db_for_tests(), &mut select);
+        let mut parts = Vec::new();
+        split_conjuncts(select.selection.as_ref().unwrap(), &mut parts);
+        parts
+            .into_iter()
+            .filter_map(|expr| match expr {
+                Expr::InSubquery { expr, .. } => match *expr {
+                    Expr::CompoundIdentifier(parts) => Some(parts.join(".")),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets("SELECT d.* FROM driver d JOIN dim m ON m.y=d.b AND d.a=m.x JOIN detail t ON t.k=m.x WHERE d.sel=1"), ["t.k"]);
+    assert_eq!(
+        targets("SELECT d.* FROM driver d JOIN dim m ON m.x=d.a WHERE d.sel=1"),
+        ["m.x"]
+    );
+    assert_eq!(targets("SELECT d.* FROM driver d JOIN dim m IGNORE INDEX (xy) ON m.x=d.a AND m.y=d.b WHERE d.sel=1"), ["m.x"]);
+}

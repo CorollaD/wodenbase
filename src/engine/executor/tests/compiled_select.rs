@@ -2370,3 +2370,138 @@ fn prepared_unique_pair_rechecks_join_keys_and_declines_residuals() {
         }
     }
 }
+
+#[test]
+fn small_qualified_join_reuses_native_projection_and_matches_streaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    for sql in [
+        "CREATE TABLE jobs(id INT PRIMARY KEY, tag VARCHAR(24), slot INT, note VARCHAR(24), hidden INT INVISIBLE)",
+        "CREATE TABLE flags(tag VARCHAR(24), slot INT, flag INT, UNIQUE KEY pair_key(tag,slot))",
+        "INSERT INTO jobs(id,tag,slot,note) VALUES (1,'Alpha',1,NULL),(2,'Alpha',2,'other'),(3,'Beta',1,'off'),(4,'Alpha',NULL,NULL)",
+        "INSERT INTO flags VALUES ('Alpha',1,1),('Alpha',2,NULL),('Beta',1,0),('X',1,1),('Y',2,1)",
+        "ANALYZE TABLE jobs", "ANALYZE TABLE flags",
+    ] {
+        engine.execute(sql).unwrap();
+    }
+    for (tag, expected) in [
+        ("Alpha", true),
+        ("missing", false),
+        ("Beta", false),
+        ("Alpha", true),
+    ] {
+        let sql = format!("SELECT j.* FROM jobs j LEFT JOIN flags f ON j.tag=f.tag AND j.slot=f.slot WHERE j.tag='{tag}' AND !ISNULL(f.flag) AND f.flag<>0");
+        let response = QueryEngine::execute(&engine, &mut session, &sql).unwrap();
+        let QueryResponse::ResultSet(actual) = response else {
+            panic!("small qualified projection should complete without a worker");
+        };
+        let reference = engine.execute_streaming_for_test(&sql).unwrap();
+        assert!(matches!(reference, QueryResponse::StreamingResultSet(_)));
+        let QueryResponse::ResultSet(reference) = reference.materialize().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(actual.columns, reference.columns);
+        assert_eq!(actual.rows, reference.rows);
+        assert_eq!(actual.columns.len(), 4);
+        assert_eq!(actual.rows.len(), usize::from(expected));
+        if expected {
+            assert_eq!(actual.rows[0][0], Value::Int(1));
+            assert_eq!(actual.rows[0][3], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn small_qualified_probe_reverts_to_streaming_on_underestimate() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE items(id INT PRIMARY KEY, bucket INT)")
+        .unwrap();
+    engine.execute("INSERT INTO items VALUES (0,0)").unwrap();
+    engine.execute("ANALYZE TABLE items").unwrap();
+    let sql = "SELECT i.* FROM items i WHERE i.bucket=0";
+    let small = QueryEngine::execute(&engine, &mut session, sql).unwrap();
+    assert!(matches!(&small, QueryResponse::ResultSet(_)));
+    assert_eq!(rows_of(small).len(), 1);
+    let values = (1..=320)
+        .map(|id| format!("({id},0)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    engine
+        .execute(&format!("INSERT INTO items VALUES {values}"))
+        .unwrap();
+    let response = QueryEngine::execute(&engine, &mut session, sql).unwrap();
+    assert!(matches!(response, QueryResponse::StreamingResultSet(_)));
+    let mut rows = rows_of(response);
+    rows.sort_by_key(|row| {
+        if let Value::Int(id) = row[0] {
+            id
+        } else {
+            unreachable!()
+        }
+    });
+    assert_eq!(
+        rows,
+        (0..=320)
+            .map(|i| vec![Value::Int(i), Value::Int(0)])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn small_qualified_outer_join_preserves_nullable_metadata_on_miss_and_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_test_engine(dir.path());
+    let mut session = SessionContext::default();
+    engine
+        .execute("CREATE TABLE queue_jobs (k INT, active INT)")
+        .unwrap();
+    engine
+        .execute("CREATE TABLE owners (id INT PRIMARY KEY, label VARCHAR(8) NOT NULL)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO queue_jobs VALUES (1,1),(9,2)")
+        .unwrap();
+    engine
+        .execute("INSERT INTO owners VALUES (1,'a'),(2,'b'),(3,'c')")
+        .unwrap();
+    let not_null = crate::mysql::protocol::NOT_NULL_FLAG;
+    for (key, expected) in [(2, Value::Null), (1, Value::Int(1)), (2, Value::Null)] {
+        let sql = format!(
+            "SELECT r.* FROM queue_jobs q LEFT JOIN owners r ON r.id=q.k WHERE q.active={key}"
+        );
+        let QueryResponse::ResultSet(actual) =
+            QueryEngine::execute(&engine, &mut session, &sql).unwrap()
+        else {
+            panic!("expected a synchronous outer join");
+        };
+        let QueryResponse::ResultSet(reference) = engine
+            .execute_streaming_for_test(&sql)
+            .unwrap()
+            .materialize()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(actual.columns, reference.columns);
+        assert_eq!(actual.rows, reference.rows);
+        assert_eq!(actual.rows.len(), 1);
+        assert_eq!(actual.rows[0][0], expected);
+        assert!(actual
+            .columns
+            .iter()
+            .all(|c| c.source.flags & not_null == 0));
+    }
+    let QueryResponse::ResultSet(base) = engine
+        .execute("SELECT o.* FROM owners o WHERE o.id=1")
+        .unwrap()
+        .materialize()
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(base.columns.iter().all(|c| c.source.flags & not_null != 0));
+}

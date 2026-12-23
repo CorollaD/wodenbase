@@ -59,6 +59,7 @@ mod scan;
 pub(crate) use scan::*;
 mod column_output;
 use column_output::current_column_output_layout;
+pub(super) use column_output::qualified_output_layout;
 pub(crate) use column_output::{
     compile_column_output_layout, enter_column_output_layout, ColumnOutputLayout,
 };
@@ -588,20 +589,32 @@ fn plan_output_template(plan: &PhysicalPlan) -> Vec<PlanField> {
         ..
     } = plan
     {
+        use crate::parser::JoinType;
         if matches!(
             join_type,
-            crate::parser::JoinType::Inner
-                | crate::parser::JoinType::Semi
-                | crate::parser::JoinType::Anti
+            JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti
         ) {
             let mut fields = plan_output_template(left);
-            if matches!(join_type, crate::parser::JoinType::Inner) {
-                fields.extend(cached_table_template(
+            if matches!(join_type, JoinType::Inner | JoinType::Left) {
+                let mut right = cached_table_template(
                     right_table,
                     right_projected_columns
                         .as_deref()
                         .map(|columns| columns.as_slice()),
-                ));
+                );
+                // Mirror mark_outer_join_fields without rebuilding the entire
+                // left spine or mutating the base table's shared metadata.
+                if *join_type == JoinType::Left {
+                    let flag = crate::mysql::protocol::NOT_NULL_FLAG;
+                    for field in &mut right {
+                        if field.source.flags & flag != 0 {
+                            let mut meta = (*field.meta).clone();
+                            meta.source.flags &= !flag;
+                            field.meta = super::plan::intern_col_meta(meta);
+                        }
+                    }
+                }
+                fields.extend(right);
             }
             return fields;
         }
@@ -5431,18 +5444,23 @@ impl BatchOperator for InljMrrBatchOperator<'_> {
             return Ok(None);
         }
         let target = self.batch_rows;
-        let mut accumulators: Vec<ColumnAccumulator> = self
-            .schema
-            .fields()
-            .iter()
-            .map(|field| ColumnAccumulator::for_field(field, target))
-            .collect();
+        let mut accumulators = Vec::new();
         let mut rows = 0usize;
         while rows < target {
             let Some(row) = self.input.next()? else {
                 self.finished = true;
                 break;
             };
+            // Empty joins and the final pull of a full batch need no
+            // per-column buffers. Keep the normal width for long streams.
+            if rows == 0 {
+                accumulators = self
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|field| ColumnAccumulator::for_field(field, target))
+                    .collect();
+            }
             for (column, accumulator) in accumulators.iter_mut().enumerate() {
                 accumulator.push(
                     row.fields
