@@ -1,0 +1,26 @@
+name: Fork freshness
+on:
+  push:
+    branches: [fork-freshness]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  freshness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: {seed: [431, 1, 2, 3]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-base
+          path: bin
+          run-id: 51498929856
+          github-token: ${{ github.token }}
+      - run: chmod +x bin/* && python3 -m pip install --break-system-packages pymysql==1.1.2 cryptography
+      - run: python3 scripts/test_transaction_read_freshness.py --binary bin/wodenbase --output /tmp/fresh --seconds 60 --seed ${{ matrix.seed }}
+      - if: always()
+        run: tail -30 /tmp/fresh/server.log
