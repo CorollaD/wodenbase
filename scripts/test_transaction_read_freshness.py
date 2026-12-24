@@ -20,6 +20,8 @@ import time
 
 import pymysql
 
+MODE = os.environ.get('DIAG_MODE', 'all')
+
 PASSWORD = "freshness-only"
 COLUMNS = "id, serial_number, testing_times, version, state, note"
 
@@ -38,7 +40,7 @@ def connect(port, autocommit=False):
 
 def start(binary, output, port):
     env = {key: value for key, value in os.environ.items() if not key.startswith("WB_")}
-    env.update(WB_ROOT_PASSWORD=PASSWORD, WB_MEMORY_TARGET="512M")
+    env.update({k[5:]: v for k, v in os.environ.items() if k.startswith('DIAG_WB_')}); env.update(WB_ROOT_PASSWORD=PASSWORD, WB_MEMORY_TARGET="512M")
     log = (output / "server.log").open("w")
     server = subprocess.Popen([str(binary), "--host", "127.0.0.1", "--port", str(port),
                                "--data-dir", str(output / "data")],
@@ -107,11 +109,11 @@ class Checker:
         with conn, conn.cursor() as cur:
             while not self.stop.is_set():
                 batch = rng.sample(owned, min(len(owned), rng.choice((1, 1, 2, 5))))
-                rollback = rng.random() < 0.15
+                rollback = MODE != 'norollback' and rng.random() < 0.15
                 for row in batch:
                     version = self.committed[row] + 1
-                    note = "x" * rng.choice((0, 10, 400, 3000))
-                    if rng.random() < 0.2:
+                    note = 'x' * (10 if MODE == 'smallnote' else rng.choice((0, 10, 400, 3000)))
+                    if MODE == 'deletes' or (MODE != 'updates' and rng.random() < 0.2):
                         cur.execute("DELETE FROM c_model WHERE id = %s", (row,))
                         cur.execute(f"INSERT INTO c_model ({COLUMNS}) VALUES (%s, %s, 1, %s, %s, %s)",
                                     (row, serial(row), version, version % 3, note))
@@ -138,7 +140,12 @@ class Checker:
         result = cur.fetchall()
         self.counts["reads_" + path] += 1
         if len(result) != 1 or result[0][0] != row:
-            self.fail(kind="row_count", path=path, row=row, floor=floor, result=result)
+            again = []
+            for _ in range(3):
+                cur.execute(sql, arguments(row)); again.append(len(cur.fetchall()))
+            cur.execute("SELECT @@transaction_isolation"); iso = cur.fetchone()[0]
+            cur.execute("SELECT id,version FROM c_model WHERE id=%s", (row,)); pk = cur.fetchall()
+            self.fail(kind="row_count", path=path, row=row, floor=floor, result=result, again=again, iso=iso, pk=pk)
             return None, floor
         return result[0][1], floor
 
@@ -193,6 +200,14 @@ def prepare(port, rows):
                         [(row, serial(row)) for row in range(1, rows + 1)])
 
 
+def plans(port):
+    conn = connect(port)
+    with conn, conn.cursor() as cur:
+        for name, (sql, arguments) in READS.items():
+            cur.execute("EXPLAIN FORMAT=TREE " + sql, arguments(7))
+            print(name, cur.fetchall()[0][0], flush=True)
+
+
 def run(port, rows, seconds, writers, readers, seed):
     checker = Checker(port, rows, seed)
     # Every writer needs rows, and the readers' hot set covers all of them.
@@ -230,6 +245,7 @@ def main():
     server = start(args.binary.resolve(), args.output.resolve(), port)
     try:
         prepare(port, args.rows)
+        plans(args_port := port)
         result = run(port, args.rows, args.seconds, args.writers, args.readers, args.seed)
     finally:
         server.terminate()
@@ -239,7 +255,9 @@ def main():
             server.kill()
             server.wait()
     (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps(result, indent=2)[:6000])
+    print(MODE, result['counts'], result['errors'])
+    print('SUMMARY', MODE, dict(collections.Counter((f['kind'], f.get('path'), f.get('iso'), tuple(f.get('again', ()))) for f in result['failures'])))
+    for f in result['failures'][:12]: print(f)
     raise SystemExit(0 if result["passed"] else 1)
 
 

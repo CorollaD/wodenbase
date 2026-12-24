@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix: {seed: [431, 1, 2, 3]}
+      matrix: {mode: [all, updates, deletes, norollback, smallnote]}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -21,6 +21,7 @@ jobs:
           run-id: 51498929856
           github-token: ${{ github.token }}
       - run: chmod +x bin/* && python3 -m pip install --break-system-packages pymysql==1.1.2 cryptography
-      - run: python3 scripts/test_transaction_read_freshness.py --binary bin/wodenbase --output /tmp/fresh --seconds 60 --seed ${{ matrix.seed }}
+      - env: {DIAG_MODE: '${{ matrix.mode }}'}
+        run: python3 scripts/test_transaction_read_freshness.py --binary bin/wodenbase --output /tmp/fresh --seconds 40 --seed 5
       - if: always()
-        run: tail -30 /tmp/fresh/server.log
+        run: grep -v 'ms$' /tmp/fresh/server.log | tail -8
