@@ -1715,6 +1715,11 @@ pub(crate) fn decorrelate_enabled_external() -> bool {
 }
 
 pub fn plan_select(db: &Database, select: &Select) -> Result<PlannedSelect, QueryError> {
+    // Derived/view rewrites may expand a parser-admitted query block.
+    if select.from.len().saturating_add(select.joins.len()) > 128 {
+        return Err(crate::error::catalog::ER_TOO_MANY_TABLES
+            .error("Too many tables; wodenbase supports at most 128 sources per query block"));
+    }
     if let Some(settings) = &select.rls_expression_settings {
         if !settings.matches_current() {
             return crate::engine::expr::with_policy_query_settings(settings, || {
@@ -6056,7 +6061,12 @@ fn scope_table_for_ref(
         return Ok(ScopeTable {
             base_schema: None,
             canonical_metadata_names: MetadataNamePolicy::QuerySpelling,
-            name: table.name.clone(),
+            // Match the physical GenerateSeries leaf even for older stored
+            // view bodies whose intrinsic name was catalog-qualified.
+            name: table
+                .alias
+                .clone()
+                .unwrap_or_else(|| "generate_series".to_string()),
             alias: table.alias.clone(),
             wildcard_columns: Default::default(),
             columns: columns.into(),

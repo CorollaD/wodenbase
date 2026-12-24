@@ -2478,6 +2478,19 @@ impl NativeVecCompiler {
         plan: &'a PhysicalPlan,
         unordered_distinct: bool,
     ) -> Result<NativeCompileOutcome<'a>, QueryError> {
+        crate::util::stack::with_stack(
+            crate::engine::executor::mem_budget::ControlledMemoryCategory::Executor,
+            || Self::compile_inner(db, txn, plan, unordered_distinct),
+        )?
+    }
+
+    #[inline(never)]
+    fn compile_inner<'a>(
+        db: &'a Arc<Database>,
+        txn: TxnView,
+        plan: &'a PhysicalPlan,
+        unordered_distinct: bool,
+    ) -> Result<NativeCompileOutcome<'a>, QueryError> {
         let _sample_consumer = super::sampling::full_percent_consumer_scope(plan);
         if super::plan::is_sql_rowid_direct_scan(db, plan)? {
             return Ok(NativeCompileOutcome::Native(

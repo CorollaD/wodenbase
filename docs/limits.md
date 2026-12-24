@@ -410,7 +410,9 @@ There is no separate parser byte/token-count cap on ordinary SQL text. On the
 wire, `max_allowed_packet` bounds the command; nesting, complexity, and memory
 guards still apply, as do the additional encoding limits when saving a view.
 
-There is no explicit JOIN source-count rejection. Inner-join dynamic
+Each parsed query block supports at most 128 FROM/JOIN sources; excess
+sources return `ER_TOO_MANY_TABLES` before planning. Native vector compilation
+uses memory-accounted stack segments for recursive plan trees. Inner-join dynamic
 programming is limited to at most 12 relations and a planning work budget;
 13–31 relations use the multi-start incumbent, and 32 or more use a greedy
 fallback. These are optimizer routing thresholds, not SQL table-count caps.
@@ -578,3 +580,5 @@ above):
 5. `max_relay_log_size` is a display-only compatibility setting. Binlog
    rotation has real startup and runtime controls: `WB_BINLOG_ROTATE_BYTES`
    and `max_binlog_size`.
+
+Uncorrelated IN membership sets are retained within query and process memory limits. If a reusable set cannot be admitted, the statement returns an out-of-memory error rather than rescanning its producer for each input row. Equality ANY comparisons share this membership path. Tuple membership uses hashing within compatible equality domains and preserves row-comparison semantics for NULL and mixed domains. Volatile subqueries retain their per-row evaluation semantics.

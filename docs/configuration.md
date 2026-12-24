@@ -125,8 +125,9 @@ backups and copies of these files with the same permissions. Channel passwords
 are not encrypted at rest.
 
 Writable startup verifies metadata directory permissions before recovery.
-Server-owned data-root and `system` directories have group/other write bits
-removed; private replication directories are secured to `0700`. Permission
+The server-owned data root is secured to `0700`; `system` directories have
+group/other write bits removed. Private replication directories are also
+secured to `0700`. New Unix server files use a process umask of at least `0077`. Permission
 changes must actually take effect. Wrong ownership and unsafe credential files
 remain errors. See [Running wodenbase on WSL](wsl.md) for Windows-mounted drives,
 DrvFS `metadata`, and troubleshooting.

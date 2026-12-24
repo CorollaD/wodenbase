@@ -37,6 +37,12 @@ const WB_BANNER: &str = r#"
 "#;
 
 fn main() -> std::io::Result<()> {
+    // Set once before any workers start; new data and WAL files are private.
+    #[cfg(unix)]
+    unsafe {
+        let previous = libc::umask(0o077);
+        libc::umask(previous | 0o077);
+    }
     let startup_started = Instant::now();
     let mut args = std::env::args_os().skip(1);
     let first_arg = args.next();

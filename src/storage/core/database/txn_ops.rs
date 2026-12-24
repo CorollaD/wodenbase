@@ -1074,13 +1074,13 @@ impl Database {
         resolved_scn: u64,
         visible_scn: u64,
     ) -> Result<(), QueryError> {
-        let lsn = self.append_wal(
+        let lsn = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| self.append_wal(
             0,
             WalPayload::CommitVisibility {
                 resolved_scn,
                 visible_scn,
             },
-        )?;
+        ))?;
         if self.config.durability == DurabilityMode::Strict {
             LogManager::sync_durable_to(&self.log, lsn)?;
         }
@@ -4148,7 +4148,10 @@ impl Database {
             .iter()
             .flat_map(|(_, keys)| keys.iter().cloned())
             .collect();
-        let result = (|| -> Result<Option<(u64, u64)>, QueryError> {
+        // These records belong to admitted writes with deferred dirty pages.
+        // Use the bounded emergency slice to finish their WAL drain; ordinary
+        // admission pressure must not strand the database in fail-stop.
+        let result = crate::engine::executor::mem_budget::with_critical_memory_reservations(|| -> Result<Option<(u64, u64)>, QueryError> {
             #[cfg(test)]
             if FAIL_TXN_WAL_BUFFER_FLUSH.with(|fail| fail.replace(false)) {
                 return Err(crate::util::io_error::map_io_error(
@@ -4265,7 +4268,7 @@ impl Database {
             let owed = self.buffer_pool.finalize_deferred_batch(&finalize)?;
             self.log_owed_page_images(&owed)?;
             Ok(final_lsn)
-        })();
+        });
         match result {
             Ok(lsn) => Ok(lsn),
             Err(err) => {

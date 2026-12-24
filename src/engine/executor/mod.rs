@@ -2557,7 +2557,7 @@ fn text_shape_key_and_params(
     }
     let (shape, params) = scan_literal_normalized_dml(sql, false)?;
     Some((
-        crate::engine::cache::ParsedStatementKey::new(&shape, parser_mode_bits),
+        crate::engine::cache::ParsedStatementKey::literal_shape(&shape, parser_mode_bits),
         params,
     ))
 }

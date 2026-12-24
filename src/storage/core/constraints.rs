@@ -2542,6 +2542,14 @@ fn format_decimal(
     // with more than ~15-17 significant digits (e.g. 123456789012345678.99
     // became 123456789012345680.00). Excess fractional digits are truncated,
     // matching the DecimalCompact path's existing MySQL-style semantics.
+    if raw.trim().is_empty() {
+        let condition = crate::error::catalog::ER_TRUNCATED_WRONG_VALUE_FOR_FIELD;
+        let message = format!("Incorrect decimal value: '{}' for column '{column}' at row 1", raw);
+        if coercion_strict() {
+            return Err(condition.error(message));
+        }
+        crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning, condition, message);
+    }
     let parsed = parse_decimal_string_to_magnitude(raw, target_scale);
     if let Err(original) = &parsed {
         // Keep the u128 parser as the normal path. Only values wider than 38
@@ -4081,6 +4089,12 @@ fn coerce_value_with_unsigned(
                         && text.as_bytes().get(4) == Some(&b'-')
                         && text.as_bytes()[..4].iter().all(u8::is_ascii_digit) =>
                 {
+                    let condition = crate::error::catalog::WARN_DATA_TRUNCATED;
+                    let message = format!("Data truncated for column '{column}' at row 1");
+                    if coercion_strict() {
+                        return Err(condition.error(message));
+                    }
+                    crate::engine::api::push_statement_warning(crate::error::ConditionLevel::Warning, condition, message);
                     text[..4].parse::<i64>().map_err(|_| {
                         error(
                             crate::error::catalog::ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,
