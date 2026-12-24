@@ -1,0 +1,58 @@
+name: Fork validation
+on:
+  push:
+    branches: [fork-validate]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Release build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: base, lto: 'false', cgu: '16', inc: '1'}
+          - {name: thin, lto: 'thin', cgu: '16', inc: '0'}
+          - {name: thin1, lto: 'thin', cgu: '1', inc: '0'}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.cgu }}
+      CARGO_INCREMENTAL: ${{ matrix.inc }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: |
+          /usr/bin/time -v -o time.txt cargo build --release --locked --features tools --bin wodenbase --bin sql_bench
+          mkdir out && cp target/release/{wodenbase,sql_bench} out/
+          { echo "### ${{ matrix.name }}"; grep -E 'Elapsed|Maximum resident' time.txt; stat -c 'bytes %s' out/wodenbase; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: {name: 'bin-${{ matrix.name }}', path: out, retention-days: 3}
+  freshness:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: {seed: [431, 1, 2, 3]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: bin-base, path: bin}
+      - run: chmod +x bin/* && python3 -m pip install --break-system-packages pymysql==1.1.2 cryptography
+      - run: python3 scripts/test_transaction_read_freshness.py --binary bin/wodenbase --output /tmp/fresh --seconds 240 --seed ${{ matrix.seed }}
+      - if: always()
+        run: tail -30 /tmp/fresh/server.log
+  bench:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'bin-*', path: bins}
+      - run: chmod +x bins/*/* && python3 -m pip install --break-system-packages pymysql==1.1.2 cryptography
+      - run: python3 .validate/bench.py /tmp/bench base=$PWD/bins/bin-base thin=$PWD/bins/bin-thin thin1=$PWD/bins/bin-thin1
