@@ -734,6 +734,55 @@ fn index_repair_batch_clear_releases_directory_and_retries_old_point_probes() {
 }
 
 #[test]
+fn entry_probes_retry_when_a_rollback_overlaps_the_physical_read() {
+    type Probe = fn(&Database, &TableSchema, &IndexSchema, IndexKey, TxnView) -> usize;
+    let probes: [(&str, Probe); 3] = [
+        ("exact", |db, table, index, key, txn| {
+            db.lookup_index_entries_visible(table, index, key, txn)
+                .unwrap()
+                .len()
+        }),
+        ("prefix", |db, table, index, key, txn| {
+            db.prefix_index_entries_visible(table, index, key, txn)
+                .unwrap()
+                .len()
+        }),
+        ("batched", |db, table, index, key, txn| {
+            let handle = db.cached_index_handle(table.id, &index.name).unwrap();
+            db.lookup_index_entries_many_visible_with_handle(&handle, table, index, &[key], txn)
+                .unwrap()
+                .len()
+        }),
+    ];
+    let dir = test_dir();
+    let engine = open_engine(dir.path(), DurabilityMode::Memory);
+    seed(&engine, 40);
+    let db = engine.database();
+    let table = db.table("test.rb").unwrap();
+    let primary = table.indexes.iter().find(|index| index.primary).unwrap();
+    for (name, probe) in probes {
+        let key = IndexKey::from(vec![crate::storage::schema::KeyPart::Int(17)]);
+        let snapshot = TxnView {
+            isolation: IsolationLevel::RepeatableRead,
+            ..db.begin_txn().unwrap()
+        };
+        let writer = db.begin_txn().unwrap();
+        db.delete_rows(writer, "test.rb", None, |_| Ok(true))
+            .unwrap();
+        let hook_db = db.clone();
+        index_repair_cleanup_test_hook::AFTER_POINT_PROBE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                hook_db.rollback_txn(writer.txn_id).unwrap();
+            }));
+        });
+        assert_eq!(probe(db, &table, primary, key, snapshot), 1, "{name}");
+        index_repair_cleanup_test_hook::AFTER_POINT_PROBE
+            .with(|hook| assert!(hook.borrow().is_none(), "{name} did not reach the hook"));
+        db.rollback_txn(snapshot.txn_id).unwrap();
+    }
+}
+
+#[test]
 fn rollback_batches_preserve_savepoint_mixed_dml_and_lob_ownership() {
     let _limit = BatchRecordLimit::scoped(CRASH_BATCH_RECORDS);
     for durability in [DurabilityMode::Memory, DurabilityMode::Strict] {

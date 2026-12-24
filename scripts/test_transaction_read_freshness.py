@@ -60,15 +60,22 @@ def serial(row):
     return f"SN{row:06d}"
 
 
-# Each path returns (id, version) for one row through a different plan.
+# Each path returns (id, version) through a different plan: one row, or for
+# "batch" SPAN rows, which is enough for the batched index nested loop join.
+SPAN = 16
 READS = {
     "primary": ("SELECT id, version FROM c_model WHERE id = %s", lambda row: (row,)),
     "secondary": ("SELECT id, version FROM c_model WHERE serial_number = %s AND testing_times = %s",
                   lambda row: (serial(row), 1)),
     "covering": ("SELECT id, version FROM c_model FORCE INDEX (k_state) WHERE state IN (0, 1, 2) AND id = %s",
                  lambda row: (row,)),
+    "range": ("SELECT id, version FROM c_model FORCE INDEX (k_state) WHERE state BETWEEN 0 AND 2 AND id = %s",
+              lambda row: (row,)),
     "join": ("SELECT m.id, m.version FROM c_model m JOIN c_login l ON m.serial_number = l.serial_number"
              " WHERE l.id = %s", lambda row: (row,)),
+    "batch": ("SELECT /*+ NO_HASH_JOIN(l, m) */ m.id, m.version FROM c_login l STRAIGHT_JOIN c_model m"
+              " FORCE INDEX (k_serial) ON m.serial_number = l.serial_number WHERE l.id BETWEEN %s AND %s",
+              lambda row: (row, row + SPAN - 1)),
     "derived": ("SELECT d.id, d.version FROM (SELECT id, serial_number, MAX(version) AS version"
                 " FROM c_model GROUP BY id, serial_number) d WHERE d.serial_number = %s",
                 lambda row: (serial(row),)),
@@ -137,10 +144,11 @@ class Checker:
         cur.execute(sql, arguments(row))
         result = cur.fetchall()
         self.counts["reads_" + path] += 1
-        if len(result) != 1 or result[0][0] != row:
+        expected = range(row, row + SPAN) if path == "batch" else [row]
+        if sorted(found for found, _ in result) != list(expected):
             self.fail(kind="row_count", path=path, row=row, floor=floor, result=result)
             return None, floor
-        return result[0][1], floor
+        return dict(result)[row], floor
 
     def committed_reader(self, number):
         rng = random.Random(self.seed * 2000 + number)
@@ -191,6 +199,7 @@ def prepare(port, rows):
                         [(row, serial(row)) for row in range(1, rows + 1)])
         cur.executemany("INSERT INTO c_login VALUES (%s, %s)",
                         [(row, serial(row)) for row in range(1, rows + 1)])
+        cur.execute("ANALYZE TABLE c_model, c_login")
 
 
 def run(port, rows, seconds, writers, readers, seed):
@@ -220,7 +229,7 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path, help="new directory for data and results")
     parser.add_argument("--seconds", type=float, default=30)
-    parser.add_argument("--rows", type=int, default=200)
+    parser.add_argument("--rows", type=int, default=400)
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--readers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=431)

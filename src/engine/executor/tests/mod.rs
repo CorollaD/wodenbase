@@ -442,6 +442,7 @@ mod hybrid_search;
 mod in_subquery_semi;
 mod index_merge;
 mod index_range_fetch_optimization;
+mod index_snapshot_probes;
 mod inlj_probe_bloom;
 mod insert;
 mod insert_select_review;

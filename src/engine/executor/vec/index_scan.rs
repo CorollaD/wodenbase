@@ -1986,25 +1986,13 @@ impl IndexBatchStream {
                 probes.dedup_by(|left, right| left.0 == right.0);
                 let mut seen = HashSet::new();
                 if self.covering {
-                    let mut values = Vec::new();
-                    for (_, key) in probes {
-                        let entries = if exact {
-                            self.db.lookup_index_entries_visible(
-                                &self.table.schema,
-                                &self.index,
-                                key,
-                                self.txn,
-                            )?
-                        } else {
-                            self.db.prefix_index_entries_visible(
-                                &self.table.schema,
-                                &self.index,
-                                key,
-                                self.txn,
-                            )?
-                        };
-                        values.extend(entries.into_iter().filter(|entry| seen.insert(entry.1)));
-                    }
+                    let values = self.db.probe_index_entries_visible(
+                        &self.table.schema,
+                        &self.index,
+                        probes.into_iter().map(|(_, key)| key),
+                        exact,
+                        self.txn,
+                    )?;
                     ScanState::Entries {
                         values,
                         offset: 0,
