@@ -4072,7 +4072,17 @@ fn execute_select_inner(
     if !txn.dirty_read {
         crate::planner_decorrelate::derived::bound_left_join_driver(db, &mut stmt);
     }
-    if crate::engine::expr::session_join_size_limit().is_some() {
+    // Derived sources are planned by the materialization route below. Each
+    // executable physical plan validates its own intermediate cardinalities.
+    if crate::engine::expr::session_join_size_limit().is_some()
+        && stmt.derived.is_none()
+        && stmt.joins.iter().all(|join| join.derived.is_none())
+        && stmt
+            .from
+            .iter()
+            .chain(stmt.joins.iter().map(|join| &join.table))
+            .all(|table| !super::cte::has_cte(&table.name))
+    {
         let planned = planner::plan_select(db, &stmt)?;
         plan::validate_join_size(&planned.physical)?;
     }

@@ -508,6 +508,7 @@ pub struct ParsedStatementKey {
     // A parsed statement containing '?' is not evidence that the parser
     // extracted only string literals, leaving planning constants intact.
     quoted_select: bool,
+    literal_shape: bool,
 }
 
 impl ParsedStatementKey {
@@ -517,6 +518,16 @@ impl ParsedStatementKey {
             sql_len: sql.len(),
             parser_sql_mode_bits,
             quoted_select: false,
+            literal_shape: false,
+        }
+    }
+
+    /// Only parser-proven literal templates may populate this namespace.
+    /// A binary PREPARE containing '?' carries different projection labels.
+    pub(crate) fn literal_shape(sql: &str, bits: u16) -> Self {
+        Self {
+            literal_shape: true,
+            ..Self::new(sql, bits)
         }
     }
 

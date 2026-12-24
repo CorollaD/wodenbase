@@ -6312,8 +6312,19 @@ pub fn handle_admin_sql(sql: &str) -> Result<QueryResponse, QueryError> {
     }
     if upper.starts_with("STOP REPLICA") || upper.starts_with("STOP SLAVE") {
         let (channel, sel) = parse_stop_replica(trimmed, &["STOP REPLICA", "STOP SLAVE"])?;
-        let channel = channel.unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
-        manager.stop_channel_threads(&channel, sel)?;
+        let names = match channel {
+            Some(channel) => vec![channel],
+            None => manager
+                .channels
+                .lock()
+                .map_err(|_| poisoned_lock("replication channels lock poisoned"))?
+                .keys()
+                .cloned()
+                .collect(),
+        };
+        for channel in names {
+            manager.stop_channel_threads(&channel, sel)?;
+        }
         return Ok(QueryResponse::Ok);
     }
     if upper.starts_with("RESET REPLICA") || upper.starts_with("RESET SLAVE") {
@@ -6336,12 +6347,23 @@ pub fn handle_admin_sql(sql: &str) -> Result<QueryResponse, QueryError> {
         } else {
             trimmed.to_string()
         };
-        let channel = parse_channel_only(normalized.trim(), &["RESET REPLICA", "RESET SLAVE"])?
-            .unwrap_or_else(|| DEFAULT_CHANNEL.to_string());
-        if is_all {
-            manager.reset_channel_all(&channel)?;
-        } else {
-            manager.reset_channel(&channel)?;
+        let names = match parse_channel_only(normalized.trim(), &["RESET REPLICA", "RESET SLAVE"])?
+        {
+            Some(channel) => vec![channel],
+            None => manager
+                .channels
+                .lock()
+                .map_err(|_| poisoned_lock("replication channels lock poisoned"))?
+                .keys()
+                .cloned()
+                .collect(),
+        };
+        for channel in names {
+            if is_all {
+                manager.reset_channel_all(&channel)?;
+            } else {
+                manager.reset_channel(&channel)?;
+            }
         }
         return Ok(QueryResponse::Ok);
     }
@@ -8160,7 +8182,7 @@ fn replication_dir(data_dir: &Path) -> PathBuf {
 /// Writable process startup calls this under the data-directory lock before
 /// recovery, so unsupported filesystem permissions fail before expensive I/O.
 pub fn prepare_private_metadata_directory(data_dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(data_dir)?;
+    crate::util::file::prepare_private_data_root(data_dir)?;
     private_metadata::ChannelDirectory::prepare_replication(data_dir)
 }
 

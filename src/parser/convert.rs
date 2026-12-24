@@ -2945,6 +2945,17 @@ fn convert_select(
     // Set-operation siblings release the guard between branches; only query
     // blocks nested through subqueries and derived tables accumulate.
     let _nesting = RecursionGuard::enter(RecursionKind::Select)?;
+    let sources = select
+        .from
+        .iter()
+        .map(|source| 1 + source.joins.len())
+        .sum::<usize>();
+    if sources > 128 {
+        return Err(numeric_spec_error(
+            crate::error::catalog::ER_TOO_MANY_TABLES,
+            "Too many tables; wodenbase supports at most 128 sources per query block",
+        ));
+    }
     let SqlSelect {
         select_token: _,
         optimizer_hint: _,
@@ -3222,7 +3233,7 @@ fn convert_select(
         order_by,
         limit,
         offset,
-        distinct: select.distinct.is_some(),
+        distinct: matches!(select.distinct, Some(sqlparser::ast::Distinct::Distinct)),
         for_update,
         lock_clause,
         sql_calc_found_rows: select
@@ -6813,6 +6824,17 @@ fn convert_quantified_comparison(
             )
         }
     };
+    let op = convert_binary_op(compare_op)?;
+    if op == BinaryOp::Eq && quantifier == SubqueryQuantifier::Any {
+        let QuantifiedComparisonRight::Subquery(subquery) = right else {
+            unreachable!()
+        };
+        return Ok(Expr::InSubquery {
+            expr: Box::new(convert_expr(left)?),
+            subquery,
+            negated: false,
+        });
+    }
     Ok(Expr::QuantifiedComparison {
         left: Box::new(convert_expr(left)?),
         op: convert_binary_op(compare_op)?,

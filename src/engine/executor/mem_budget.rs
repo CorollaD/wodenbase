@@ -503,6 +503,23 @@ fn record_controlled_rejection(
     CONTROLLED_REJECTIONS_BY_CATEGORY[category_slot(category)].fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ORDINARY_STORAGE_PRESSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_ordinary_storage_pressure<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ORDINARY_STORAGE_PRESSURE.with(|p| p.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_ORDINARY_STORAGE_PRESSURE.with(|p| p.replace(true)));
+    f()
+}
+
 fn charge_controlled_once(
     category: ControlledMemoryCategory,
     bytes: usize,
@@ -513,6 +530,14 @@ fn charge_controlled_once(
         return Ok(());
     }
     let critical = honor_critical_scope && critical_memory_reservations_active();
+    #[cfg(test)]
+    if !critical
+        && category == ControlledMemoryCategory::StorageScratch
+        && TEST_ORDINARY_STORAGE_PRESSURE.with(|pressure| pressure.get())
+    {
+        return Err(crate::error::catalog::ER_OUTOFMEMORY
+            .error("injected ordinary storage memory admission pressure"));
+    }
     let is_buffer = category == ControlledMemoryCategory::BufferRaw;
     if is_buffer {
         let limit = controlled_buffer_limit_bytes();

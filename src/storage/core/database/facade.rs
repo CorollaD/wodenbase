@@ -280,6 +280,7 @@ impl Database {
         runtime_directory: Option<PathBuf>,
     ) -> Result<Self, QueryError> {
         crate::backup::validate_restore_startup(&data_dir)?;
+        crate::util::file::prepare_private_data_root(&data_dir).map_err(io_err)?;
         crate::storage::fulltext::tokenizer::validate_defaults()?;
         // Fixtures bypass main.rs, which configures this before opening storage.
         // Match the server's process limits before bootstrap or replica recovery.

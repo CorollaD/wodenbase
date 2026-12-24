@@ -372,11 +372,8 @@ pub(super) fn qualify_select_tables(
         }
     }
     for table in &mut stmt.from {
-        if table.graph_table.is_some() || stmt.derived.is_some() {
-            continue;
-        }
-        if db.is_system_table_name(&session.current_database, &table.name) {
-            table.name = qualify_table_name(session, &table.name);
+        if table.graph_table.is_some() || table.generate_series.is_some() || stmt.derived.is_some()
+        {
             continue;
         }
         if super::cte::has_cte(&table.name) {
@@ -393,7 +390,7 @@ pub(super) fn qualify_select_tables(
         table.name = qualify_table_name(session, &table.name);
     }
     for join in &mut stmt.joins {
-        if join.table.graph_table.is_some() {
+        if join.table.graph_table.is_some() || join.table.generate_series.is_some() {
             continue;
         }
         if join.table.system_time.is_some() && super::cte::has_cte(&join.table.name) {
