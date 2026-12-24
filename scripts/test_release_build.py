@@ -211,7 +211,9 @@ class RuntimeSetupTests(unittest.TestCase):
                 self.assertTrue((output / name).is_file(), name)
             release = next(c for c in call.call_args_list if c.args[0][:2] == ['cargo', 'build'])
             archive = next(c for c in call.call_args_list if c.args[0][0] == 'cargo-nextest')
-            self.assertNotIn('env', release.kwargs)
+            # The shipped binaries use the release profile whatever the archive overrides.
+            self.assertEqual(release.kwargs['env'], {**archive.kwargs['env'], **builder.RELEASE_PROFILE})
+            self.assertNotIn('CARGO_PROFILE_RELEASE_LTO', archive.kwargs['env'])
             self.assertEqual(archive.kwargs['env']['CARGO_INCREMENTAL'], '0')
             runtime = tomllib.loads((output / 'nextest-runtime.toml').read_text())
             original = tomllib.loads(config)

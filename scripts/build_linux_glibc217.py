@@ -182,6 +182,13 @@ def build_release_notices(source, artifacts):
                         extra_lockfiles=[source / 'clients/wodenbase-cli/Cargo.lock'])
 
 
+# Cross-crate optimization for the shipped executables only. Developer release
+# builds and the test archive keep the faster profile from Cargo.toml.
+RELEASE_PROFILE = {'CARGO_PROFILE_RELEASE_LTO': 'thin',
+                   'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '1',
+                   'CARGO_INCREMENTAL': '0'}
+
+
 def inside(args):
     (args.output / 'build-manifest.json').unlink(missing_ok=True)
     if subprocess.check_output(['getconf', 'GNU_LIBC_VERSION'], text=True).strip() != 'glibc 2.17':
@@ -212,9 +219,10 @@ def inside(args):
     command = ['cargo', 'build', '--release', *common]
     for binary in binaries:
         command.extend(['--bin', binary])
-    call(command, cwd=args.source)
+    release_env = {**os.environ, **RELEASE_PROFILE}
+    call(command, cwd=args.source, env=release_env)
     call(['cargo', 'build', '--manifest-path', 'clients/wodenbase-cli/Cargo.toml', '--release',
-          '--locked', *(['--offline'] if args.offline else [])], cwd=args.source)
+          '--locked', *(['--offline'] if args.offline else [])], cwd=args.source, env=release_env)
     binaries.append('wodenbase-cli')
     artifacts = args.output / 'bin'
     artifacts.mkdir(exist_ok=True)
@@ -252,7 +260,8 @@ def inside(args):
                 'image': args.image, 'rust': rust, 'perl': perl, 'gcc': subprocess.check_output(['gcc', '--version'], text=True),
                 'source_sha256': fingerprint, 'cargo_lock_sha256': hashlib.sha256((args.source / 'Cargo.lock').read_bytes()).hexdigest(),
                 'client_cargo_lock_sha256': file_sha256(args.source / 'clients/wodenbase-cli/Cargo.lock'),
-                'features': ['default', 'tools'], 'profile': 'release', 'build_timezone': 'UTC',
+                'features': ['default', 'tools'], 'profile': 'release',
+                'release_profile': RELEASE_PROFILE, 'build_timezone': 'UTC',
                 'release_binaries': ['wodenbase', 'wodenbase-backup', 'wodenbase-cli'],
                 'executable_sizes_bytes': executable_sizes,
                 'test_artifacts': test_artifacts,
