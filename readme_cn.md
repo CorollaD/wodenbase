@@ -65,7 +65,7 @@ Windows 上在 PowerShell 中运行对应命令：
 .\wodenbase.exe --data-dir ./data --port 8738
 ```
 
-wodenbase 默认监听 `0.0.0.0:8738`（所有 IPv4 网络接口）。以上命令将数据存放在 `./data`。请保持终端打开。
+wodenbase 默认监听 `127.0.0.1:8738`，如需远程连接请设置 `--host`。以上命令将数据存放在 `./data`。请保持终端打开。
 
 ### 连接并尝试 SQL
 

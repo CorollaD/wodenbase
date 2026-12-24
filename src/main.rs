@@ -552,7 +552,7 @@ impl Config {
         let host = startup_config::var("WB_HOST")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let port = startup_config::var("WB_PORT")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -598,7 +598,7 @@ fn print_help() {
          \x20      wodenbase graph-import MANIFEST --data-dir NEW_DIRECTORY [--workers N]\n\
          \nStartup configuration:\n\
          \x20 --config PATH                  Read one explicit MySQL-style option file\n\
-         \x20 --host ADDRESS                 Listen address (default 0.0.0.0)\n\
+         \x20 --host ADDRESS                 Listen address (default 127.0.0.1)\n\
          \x20 --port PORT                    MySQL protocol port (default {default_port})\n\
          \x20 --data-dir PATH                Data directory (default ./data)\n\
          \x20 --init-connect SQL             SQL initialization for new client connections\n\

@@ -125,10 +125,10 @@ point:
 | Logging | `--slow-sql-ms`, `--general-log`, `--slow-query-log`, `--log-output` |
 | binlog source | `--log-bin`, `--server-id`, `--binlog-checksum`, `--sync-binlog` |
 
-The SQL service listens on `0.0.0.0` by default (all IPv4 interfaces). This can
+The SQL service listens on `127.0.0.1` by default (loopback only). This can
 be overridden with `--host`, the `host` option in the config file (alias
-`bind_address`), or the environment variable `WB_HOST`. For local-only
-connections, choose a loopback address.
+`bind_address`), or the environment variable `WB_HOST`. To accept remote
+connections, choose a reachable address or `0.0.0.0` for all IPv4 interfaces.
 
 The default administrator for a fresh data directory is `'root'@'localhost'`,
 which may only log in through the loopback address; this does not affect remote

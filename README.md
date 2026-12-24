@@ -75,7 +75,7 @@ On Windows, run the equivalent command in PowerShell:
 .\wodenbase.exe --data-dir ./data --port 8738
 ```
 
-By default, wodenbase listens on `0.0.0.0:8738` (all IPv4 interfaces).
+By default, wodenbase listens on `127.0.0.1:8738`. Use `--host` to accept remote connections.
 These commands store data in `./data`. Leave this terminal open.
 
 ### Connect and try SQL

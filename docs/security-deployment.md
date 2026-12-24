@@ -1,6 +1,7 @@
 # Security Deployment
 
-The default MySQL listener binds all IPv4 interfaces on port 8738.
+The default MySQL listener binds loopback on port 8738. The Docker image
+configures all IPv4 interfaces so that published ports work.
 Account matching and listener binding are separate controls. A fresh root account
 accepts loopback connections; Docker bridge connections need a separate account.
 
