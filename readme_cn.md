@@ -88,7 +88,8 @@ mysql -h127.0.0.1 -P8738 -uroot -p test
 ```
 
 新的数据目录会创建 `test` 数据库和仅允许本机回环连接的 `root@localhost` 账户。
-提示输入密码时，输入 `root` 或首次启动前通过 `WB_ROOT_PASSWORD` 设置的密码。
+首次启动时，服务端会在第一个终端打印随机初始密码，提示输入密码时填写它。
+也可以在首次启动前通过 `WB_ROOT_PASSWORD` 指定密码。
 该变量不会更改已有账户的密码。忘记密码时参见[密码恢复](docs/password-recovery.md)，
 开放远程访问前请阅读[安全部署指南](docs/security-deployment.md)。
 

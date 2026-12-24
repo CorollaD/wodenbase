@@ -132,10 +132,11 @@ connections, choose a loopback address.
 
 The default administrator for a fresh data directory is `'root'@'localhost'`,
 which may only log in through the loopback address; this does not affect remote
-connections from other authorized accounts. The default password is `root`; the
-initial password can be set with `WB_ROOT_PASSWORD`. This default does not
-modify accounts already stored in an existing data directory. Change the default
-password before exposing the listener beyond loopback; see
+connections from other authorized accounts. The initial
+password can be set with `WB_ROOT_PASSWORD`. If it is unset, the server generates
+a random password and prints it once to standard error while initializing the
+directory. Neither modifies accounts already stored in an existing data directory.
+Treat the startup log as sensitive until you change a generated password; see
 [Security Deployment](security-deployment.md).
 
 The slow query log is enabled by default (`slow_query_log=ON`) and writes to the

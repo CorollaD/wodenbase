@@ -240,6 +240,7 @@ fn import_graph(args: &[String]) -> std::io::Result<()> {
         .map(PathBuf::from)
         .ok_or_else(|| std::io::Error::other("graph-import requires an explicit --data-dir"))?;
     configure_open_files_limit();
+    wodenbase::engine::auth::enable_generated_root_password();
     let statistics = wodenbase::graph::import_database(
         &data_dir,
         std::path::Path::new(manifest),
@@ -369,6 +370,7 @@ async fn async_main(startup: StartupConfig, startup_started: Instant) -> std::io
         (!snapshot && config.binlog.enabled).then(wodenbase::binlog::startup::begin_server_open);
     #[cfg(windows)]
     wodenbase::windows_service::starting()?;
+    wodenbase::engine::auth::enable_generated_root_password();
     let engine = if let Some(runtime) = runtime {
         StorageQueryEngine::open_backup_image(
             data_dir.clone(),

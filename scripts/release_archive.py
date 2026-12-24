@@ -108,9 +108,10 @@ Open another terminal in the same directory and connect locally.
 {client} --no-config -h127.0.0.1 -P8738 -uroot -p test
 ```
 
-A fresh data directory creates the loopback-only `root@localhost` account with
-password `root`. Set the `WB_ROOT_PASSWORD` environment variable before the
-first startup to choose a different password. TLS is advertised by default.
+A fresh data directory creates the loopback-only `root@localhost` account. The
+server prints its random initial password in the first terminal. Set the
+`WB_ROOT_PASSWORD` environment variable before the first startup to choose the
+password. TLS is advertised by default.
 
 At the SQL prompt, check your connection and try a vector distance calculation.
 
