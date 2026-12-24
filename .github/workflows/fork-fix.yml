@@ -1,0 +1,21 @@
+name: Fork fix validation
+on:
+  push:
+    branches: [fork-fix]
+permissions:
+  contents: read
+jobs:
+  regression:
+    name: regression (${{ matrix.source }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {source: [fixed, unfixed]}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 3}
+      - if: matrix.source == 'unfixed'
+        run: git checkout HEAD~2 -- src/engine/executor/select/plan src/engine/executor/select/plan.rs src/engine/executor/vec/index_scan.rs src/storage/core/database/index_access.rs
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: mkdir -p /tmp/mydb && cargo test --locked --lib -- --test-threads=2 index_snapshot_probes entry_probes_retry
