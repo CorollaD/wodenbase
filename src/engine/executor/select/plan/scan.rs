@@ -4991,17 +4991,8 @@ pub(in crate::engine::executor::select) fn execute_index_multi_lookup_entries(
     keys: &[IndexKey],
     exact: bool,
 ) -> Result<Vec<(IndexKey, RowId)>, QueryError> {
-    ordered_multi_lookup(
-        keys,
-        |key| {
-            if exact {
-                db.lookup_index_entries_visible(table, index, key, txn)
-            } else {
-                db.prefix_index_entries_visible(table, index, key, txn)
-            }
-        },
-        |entry| entry.1,
-    )
+    let keys = runtime_ordered_multi_lookup_keys(keys)?;
+    db.probe_index_entries_visible(table, index, keys.iter().cloned(), exact, txn)
 }
 
 /// Return multi-lookup probes in index-key order after resolving prepared
@@ -5050,9 +5041,8 @@ pub(in crate::engine::executor::select) fn execute_index_in_lookup_entries(
     // composite index needs a prefix scan, not an exact seek, or the
     // covering IN-lookup returns zero entries.
     let exact = key_prefix.0.len() + 1 >= index.columns.len();
-    let mut entries = Vec::new();
+    let mut keys = Vec::new();
     let mut seen_values = HashSet::new();
-    let mut seen_row_ids = HashSet::new();
     for row in result.rows {
         let Some(value) = row.first() else {
             continue;
@@ -5071,19 +5061,9 @@ pub(in crate::engine::executor::select) fn execute_index_in_lookup_entries(
             continue;
         };
         parts.push(part);
-        let key = IndexKey::from(parts);
-        let key_entries = if exact {
-            db.lookup_index_entries_visible(table, index, key, txn)?
-        } else {
-            db.prefix_index_entries_visible(table, index, key, txn)?
-        };
-        for entry in key_entries {
-            if seen_row_ids.insert(entry.1) {
-                entries.push(entry);
-            }
-        }
+        keys.push(IndexKey::from(parts));
     }
-    Ok(entries)
+    db.probe_index_entries_visible(table, index, keys, exact, txn)
 }
 
 pub(in crate::engine::executor::select) fn push_table_fields(

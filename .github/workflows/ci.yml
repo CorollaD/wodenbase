@@ -197,6 +197,7 @@ jobs:
       - run: python scripts/test_auth_management.py --binary target/debug/wodenbase
       - run: python clients/wodenbase-cli/tests/acceptance.py --cli clients/wodenbase-cli/target/debug/wodenbase-cli --server-binary target/debug/wodenbase --output /tmp/mydb/cli-acceptance-ci
       - run: python scripts/test_native_readiness.py --binary target/debug/wodenbase --output /tmp/mydb/native-readiness-ci
+      - run: python scripts/test_transaction_read_freshness.py --binary target/debug/wodenbase --output /tmp/mydb/transaction-read-freshness-ci --seconds 45
       - run: python scripts/test_backup_recovery.py --profile debug --rows 1000 --pairs 1
       - run: python scripts/test_backup_recovery.py --profile debug --rows 1000 --pairs 1 --encrypted
       - run: python scripts/test_sm_crypto.py --binary target/debug/wodenbase --backup-binary target/debug/wodenbase-backup --output /tmp/mydb/sm-crypto-ci

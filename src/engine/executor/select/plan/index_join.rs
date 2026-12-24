@@ -1856,11 +1856,13 @@ pub(super) fn execute_index_nested_loop_join_from_left_rows_inner(
                         Arc::clone(cached)
                     } else {
                         let (low, high) = bounds.clone();
-                        let new = db.range_index_bounds_with_handle(
+                        let new = db.range_index_bounds_visible_with_handle(
                             &index_handle,
+                            &right_table.schema,
                             right_index,
                             low,
                             high,
+                            txn,
                         )?;
                         let arc = Arc::new(new);
                         ids_cache.insert(
@@ -2127,6 +2129,7 @@ pub(super) fn inlj_probe_bloom_config() -> InljProbeBloomConfig {
 ///
 /// Design notes:
 /// - No visibility filtering: the bloom only promises a "definitely absent" verdict; visibility is left to the subsequent real lookup
+/// - Leaves no longer hold keys retired by newer writers, which older snapshots still need; skip the bloom while any are registered
 /// - Return None immediately once the `max_build_pages` cap is reached (a half-built bloom yields false negatives)
 /// - `expected_entries` takes the larger of the inner row count and the leaf-page estimate, keeping FPR ≈ 1%
 pub(super) fn try_build_inlj_probe_bloom(
@@ -2136,6 +2139,7 @@ pub(super) fn try_build_inlj_probe_bloom(
     index_handle: &IndexHandle,
     eq_prefix_len: usize,
     outer_distinct_keys: usize,
+    txn: TxnView,
 ) -> Result<Option<BloomFilter>, QueryError> {
     let cfg = inlj_probe_bloom_config();
     if matches!(cfg.mode, InljProbeBloomMode::Off) {
@@ -2183,6 +2187,11 @@ pub(super) fn try_build_inlj_probe_bloom(
         .max(outer_distinct_keys)
         .min(10_000_000);
 
+    let (table_id, index_name) = (right_table.schema.id, &right_index.name);
+    let repair_version = db.index_repair_scope_version(table_id, index_name);
+    if txn.historical || db.has_pending_index_repairs_for(table_id, index_name) {
+        return Ok(None);
+    }
     let mut bloom = BloomFilter::new(expected_entries);
     let mut inserted = 0usize;
     let completed = db.for_each_index_leaf_key_prefix_with_handle(
@@ -2196,6 +2205,10 @@ pub(super) fn try_build_inlj_probe_bloom(
             inserted += 1;
         },
     )?;
+    if db.index_repair_scope_version(table_id, index_name) != repair_version {
+        // A key retired during the walk may be missing from the bloom.
+        return Ok(None);
+    }
     if !completed {
         // Page cap hit mid-scan — the bloom is incomplete; drop it to avoid false negatives
         return Ok(None);
@@ -2565,6 +2578,7 @@ pub(super) fn execute_batched_inlj_covering(
         &index_handle,
         eq_len,
         lookup_keys.len(),
+        txn,
     )?;
     if let Some(bloom) = probe_bloom.as_ref() {
         apply_inlj_probe_bloom_grouped(bloom, &mut lookup_keys, &mut left_for_key);
@@ -4541,6 +4555,7 @@ pub(super) fn execute_batched_inlj_noncovering(
         &index_handle,
         plan.eq_exprs.len(),
         lookup_keys.len(),
+        txn,
     )?;
     if let Some(bloom) = probe_bloom.as_ref() {
         apply_inlj_probe_bloom_grouped(bloom, &mut lookup_keys, &mut left_for_key);
